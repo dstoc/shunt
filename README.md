@@ -4,7 +4,7 @@ Shunt is a self-hosted work orchestrator in Rust. It moves issues through workfl
 
 [Run an issue locally](docs/local-tracer.md). Start the loopback server and runner, execute a trusted command in a fresh Git checkout, then restart the server and read the result from SQLite with `shunt issue show`.
 
-The built-in Linux runner has one slot and uses the `local-command` model with `fixed` effort. [Explicit project, workflow, and state settings](docs/local-tracer.md#declare-capacity-and-launch-an-agent) let eligible projects share that slot. The [two-project local trial](tests/tracer/two_project_pickup.rs#L94) exercised one shared workflow with separate repository context, project pause and archive, and held restore.
+For one trusted command, the Linux runner uses one slot and the `local-command/fixed` model and effort pair. Use [runner TOML](docs/local-tracer.md#declare-capacity-and-launch-an-agent) to configure multiple harness profiles, their project scopes, and their shared daemon capacity.
 
 Live Codex execution and provider behavior remain unverified. The [Codex transport test](tests/fixtures/codex_transport/README.md) uses a synthetic peer.
 

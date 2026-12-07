@@ -16,11 +16,62 @@ use crate::store::agents::AgentInputs;
 
 pub(crate) const USAGE_PARENT: &str = "SHUNT_EXECUTOR_USAGE_PARENT";
 
-#[derive(clap::Args)]
+#[derive(clap::Args, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommandConfig {
     /// Trusted local command and arguments. The harness receives the launch JSON on stdin.
     #[arg(last = true, required = true, num_args = 1..)]
     pub command: Vec<OsString>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExecutorConfig {
+    pub(crate) command: CommandConfig,
+    pub(crate) wrapper: Option<Vec<OsString>>,
+}
+
+impl ExecutorConfig {
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.command.validate()?;
+        if let Some(wrapper) = &self.wrapper {
+            ensure!(
+                wrapper
+                    .first()
+                    .is_some_and(|path| Path::new(path).is_absolute()),
+                "supply an absolute path to the executor wrapper"
+            );
+        }
+        // Leave room in the 64 KiB supervisor envelope for the selected
+        // assignment and runner identity. Count actual encoded argv bytes.
+        ensure!(
+            serde_json::to_vec(self)
+                .map_err(|_| anyhow::anyhow!("cannot encode executor configuration"))?
+                .len()
+                <= 32 * 1024,
+            "encoded executor configuration exceeds 32 KiB"
+        );
+        Ok(())
+    }
+}
+
+/// Runner-to-executor stdin. Credentials belong only in the process environment.
+#[derive(serde::Serialize, serde::Deserialize, ts_rs::TS)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExecutorInput {
+    pub(crate) run_id: Uuid,
+    pub(crate) model: String,
+    pub(crate) effort: String,
+}
+
+impl From<&Assignment> for ExecutorInput {
+    fn from(assignment: &Assignment) -> Self {
+        Self {
+            run_id: assignment.run_id,
+            model: assignment.model.clone(),
+            effort: assignment.effort.clone(),
+        }
+    }
 }
 
 impl CommandConfig {
@@ -37,11 +88,16 @@ impl CommandConfig {
 
 pub fn execute(endpoint: &str, config: CommandConfig) -> Result<()> {
     config.validate()?;
-    let assignment: Assignment =
-        serde_json::from_slice(&read_bounded(std::io::stdin().lock(), 8192)?)?;
+    let key = crate::api_key::read()?;
+    ensure!(
+        crate::api_key::Kind::of(&key) == Some(crate::api_key::Kind::Run),
+        "SHUNT_API_KEY must be a run key for execute"
+    );
+    let assignment: ExecutorInput =
+        serde_json::from_slice(&read_bounded(std::io::stdin().lock(), 8192)?)
+            .map_err(|_| anyhow::anyhow!("invalid executor input"))?;
     let api = Api::new(endpoint)?;
     let route = format!("/v1/runs/{}", assignment.run_id);
-    let key = &assignment.run_key;
     let start = Start {
         execution_id: Uuid::new_v4(),
     };
@@ -49,9 +105,9 @@ pub fn execute(endpoint: &str, config: CommandConfig) -> Result<()> {
     // before admission so death during an ambiguous start can be reconciled.
     writeln!(std::io::stdout().lock(), "{}", start.execution_id)?;
     std::io::stdout().flush()?;
-    until_acknowledged(api.post(&format!("{route}/start"), key, &start))?;
+    until_acknowledged(api.post(&format!("{route}/start"), &key, &start))?;
     let launch: AgentInputs = serde_json::from_slice(&until_acknowledged(
-        api.get(&format!("{route}/launch"), key)
+        api.get(&format!("{route}/launch"), &key)
             .query(&[("execution_id", start.execution_id)]),
     )?)?;
     ensure!(
@@ -98,11 +154,11 @@ pub fn execute(endpoint: &str, config: CommandConfig) -> Result<()> {
         execution_id: start.execution_id,
         report: Finish { process, usage },
     };
-    let finish = api.post(&format!("{route}/finish"), key, &report);
+    let finish = api.post(&format!("{route}/finish"), &key, &report);
     for chunk in logs {
         until_acknowledged(api.post(
             &format!("{route}/logs"),
-            key,
+            &key,
             &ExecutionReport {
                 execution_id: start.execution_id,
                 report: chunk,

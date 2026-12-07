@@ -41,6 +41,7 @@ pub(crate) struct AgentHistory {
     repositories: Vec<FrozenRepository>,
     runner: String,
     runner_name: String,
+    profile: String,
     harness: String,
     model: String,
     effort: String,
@@ -60,6 +61,31 @@ struct HistoryClaim {
     state_entry: i64,
     outcome: Option<String>,
     handoff: Option<Handoff>,
+}
+
+/// Assignment metadata is frozen by revision, including on lost-response replay.
+pub(super) fn assignment_names(
+    db: &Connection,
+    project: &str,
+    state: &str,
+    definition: u32,
+) -> Result<(String, String, String)> {
+    let instance: String = if crate::deployment::attached(db)? {
+        db.query_row(
+            "SELECT instance_id FROM deployment_instance_binding WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?
+    } else {
+        "local".into()
+    };
+    let (workflow_name, state_name) = db.query_row(
+        "SELECT d.name,s.name FROM workflow_definitions d
+         JOIN workflow_states s ON s.revision=d.revision WHERE d.revision=?1 AND s.id=?2",
+        params![definition, state],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok((format!("{instance}/{project}"), workflow_name, state_name))
 }
 
 impl AgentLaunch {
@@ -439,7 +465,7 @@ impl Store {
         let previous = tx
             .query_row(
                 "SELECT id, agent_workflow=?2 AND agent_state=?3 AND agent_project=?6 AND runner_credential=?7,
-                    recovery IS NULL AND finish IS NULL, launch
+                    recovery IS NULL AND finish IS NULL, launch, capacity_group
              FROM runs WHERE runner=?4 AND agent_launch_request=?1 AND seed_id=?5",
                 params![
                     request.to_string(),
@@ -456,19 +482,26 @@ impl Store {
                         row.get::<_, bool>(1)?,
                         row.get::<_, bool>(2)?,
                         row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((id, exact, live, launch)) = previous {
+        if let Some((id, exact, live, launch, profile)) = previous {
             return if exact && live {
                 let run_id = parse_id(&id)?;
                 let launch: AgentLaunch = serde_json::from_str(&launch)?;
+                let (project, workflow, state) =
+                    assignment_names(&tx, project, state, launch.workflow_revision)?;
                 Ok(Assignment {
                     run_id,
                     run_key: self.keys.issue(run_id),
                     model: launch.model,
                     effort: launch.effort,
+                    profile,
+                    project,
+                    workflow,
+                    state,
                 })
             } else {
                 Err(Error::Conflict(
@@ -509,24 +542,29 @@ impl Store {
                 runner_user, credential.generation],
         )?;
         run_event(&tx, "agent_registered", &runner, &id.to_string())?;
+        let (project, workflow, state) = assignment_names(&tx, project, state, workflow_revision)?;
         tx.commit()?;
         Ok(Assignment {
             run_id: id,
             run_key: self.keys.issue(id),
             model: pair.model.into(),
             effort: pair.effort.into(),
+            profile: group.into(),
+            project,
+            workflow,
+            state,
         })
     }
 
     pub(super) fn registered_capability(
         db: &Connection,
         run: &str,
-    ) -> Result<(String, String, String)> {
+    ) -> Result<(String, String, String, String)> {
         Ok(db.query_row(
             "SELECT json_extract(launch,'$.model'), json_extract(launch,'$.effort'),
-                    json_extract(launch,'$.harness') FROM runs WHERE id=?",
+                    json_extract(launch,'$.harness'), capacity_group FROM runs WHERE id=?",
             [run],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?)
     }
 
@@ -1405,14 +1443,14 @@ impl Store {
             "SELECT agent_workflow,agent_state,agent_activity_cutoff,receipt,recovery,stop_pending,
                     settlement_sequence,execution_id IS NOT NULL,runner,
                     json_extract(launch,'$.model'),json_extract(launch,'$.effort'),
-                    json_extract(launch,'$.workflow_revision'),launch,agent_project
+                    json_extract(launch,'$.workflow_revision'),launch,agent_project,capacity_group
              FROM runs WHERE id=? AND issue_id IS NULL AND runner IN (SELECT id FROM runners WHERE owner=?)",
             params![id,principal.id()],
             |row| Ok((
                 row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,Option<i64>>(2)?,
                 row.get::<_,Option<String>>(3)?, row.get::<_,Option<String>>(4)?, row.get::<_,bool>(5)?,
                 row.get::<_,Option<i64>>(6)?, row.get::<_,bool>(7)?, row.get::<_,String>(8)?,
-                row.get::<_,String>(9)?, row.get::<_,String>(10)?, row.get::<_,u32>(11)?, row.get::<_,String>(12)?, row.get::<_,String>(13)?,
+                row.get::<_,String>(9)?, row.get::<_,String>(10)?, row.get::<_,u32>(11)?, row.get::<_,String>(12)?, row.get::<_,String>(13)?, row.get::<_,String>(14)?,
             )),
         ).optional()?.ok_or(Error::Missing)?;
         let (
@@ -1430,6 +1468,7 @@ impl Store {
             workflow_revision,
             launch,
             project_id,
+            profile,
         ) = run_record;
         let launch: AgentLaunch = serde_json::from_str(&launch)?;
         let launch_context = cutoff
@@ -1482,6 +1521,7 @@ impl Store {
             repositories: launch.repositories,
             runner,
             runner_name: launch.runner_name,
+            profile,
             harness: launch.harness,
             model,
             effort,

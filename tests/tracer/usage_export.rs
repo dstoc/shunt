@@ -349,6 +349,7 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
         "repositories": [],
         "runner": registered["id"],
         "runner_name": "fixture runner",
+        "profile": "local",
         "harness": "local-command",
         "model": offer["model"],
         "effort": offer["effort"],

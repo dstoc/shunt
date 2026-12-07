@@ -97,20 +97,14 @@ class Deployment:
                          "name": name, "position": position, "payload": payload,
                      }})
 
-    def runner_scope(self):
-        pickup = self.owner_cli("--project", PROJECT_REF, "project", "show")
-        workflow = pickup["default_workflow_id"]
-        graph = self.owner_cli("--instance", INSTANCE, "workflow", "definition", "show", workflow)
-        return f"{PROJECT_REF}/{workflow}/{graph['initial_state_id']}"
 
-
-def attempt(case, code, root, revision, deployment, scope, policy_revision):
+def attempt(case, code, root, revision, deployment, policy_revision):
     ready = root / (case + ".ready")
     issue = deployment.owner_cli("--project", PROJECT_REF, "issue", "create", "--title",
                                  "No-op protocol rehearsal.")["issue_id"]
     source = f'package shunt.routing\ndestination := {{"kind":"agent"}} if {{ input.issue.id == "{issue}" }}'
     deployment.policy(policy_revision, source)
-    args = ["runner", "--enable-agent", scope, "--", DRIVER, "--fixture-command", case, ready, issue]
+    args = ["runner", "--enable-agent", PROJECT_REF, "--", DRIVER, "--fixture-command", case, ready, issue]
     registered = ready.with_suffix(".agent")
     run_id = None
     with child(args, {"SHUNT_SERVER": deployment.origin, "SHUNT_API_KEY": RUNNER}) as runner:
@@ -199,16 +193,15 @@ def main(root, early_failure=False):
             "kind": "repository", "source": str(repo), "reference": revision, "checkout_dir": "source",
         })
         deployment.context("guidance", 1, {"kind": "prompt", "body": "Synthetic guidance"})
-        scope = deployment.runner_scope()
         if early_failure:
-            attempt("early-assertion", 70, root, revision, deployment, scope, 1)
+            attempt("early-assertion", 70, root, revision, deployment, 1)
             raise AssertionError("missed the live peer")
         policy_revision = 1
         for case, code in [("completed", 0), ("failed", 1), ("interrupted", 130), ("unsupported", 2),
                            ("drop", 70), ("stale", 0), ("stale-only", 70), ("request", 70),
                            ("wrong-id", 70), ("oversize", 70), ("hang", 70), ("rpc-error", 70),
                            ("partial", 70), ("flood", 70)]:
-            attempt(case, code, root, revision, deployment, scope, policy_revision)
+            attempt(case, code, root, revision, deployment, policy_revision)
             policy_revision += 2
     assert sentinel.read_text() == "uncommitted source\n"
 

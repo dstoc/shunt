@@ -352,12 +352,11 @@ impl NamedAcceptance {
     }
 
     pub(super) fn runner(&self, script: &str, args: &[&Path]) -> Process {
-        let scope = format!("work/default/00000000-0000-0000-0000-000000000061/{WORK}");
         Process(
             runner_command(&self.origin)
                 .args([
                     "--enable-agent",
-                    &scope,
+                    "work/default",
                     "--",
                     "/bin/sh",
                     "-ec",

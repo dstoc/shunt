@@ -241,7 +241,7 @@ fn local_command_decomposes_then_owner_activates_and_actor_accepts() {
     .unwrap();
     let marker = root.path().join("handoff");
     let runner = Process(runner_command(origin)
-        .arg("--enable-agent").arg(agent_scope(workflow))
+        .args(["--enable-agent", "work/default"])
         .args(["--", "/bin/sh", "-ec",
 
         r#"
@@ -423,8 +423,7 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
     let marker = root.path().join("agent-run");
     let gate = root.path().join("release");
     let runner = Process(runner_command(origin)
-        .arg("--enable-agent").arg(format!("work/default/{}/{}", starter.workflow, starter.state))
-        .arg("--enable-agent").arg(agent_scope(workflow))
+        .args(["--enable-agent", "work/default"])
         .args(["--", "/bin/sh", "-ec",
 
         r#"

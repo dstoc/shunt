@@ -1,7 +1,9 @@
-use std::io::{BufRead, BufReader, Read, Write};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TrySendError, sync_channel};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -14,9 +16,9 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use shunt::protocol::*;
-use shunt::runner_declaration::{Declaration, EnabledAgent};
+use shunt::runner_declaration::{Declaration, Group, Pair, PickupScope};
 
-use crate::executor::{CommandConfig, USAGE_PARENT};
+use crate::executor::{CommandConfig, ExecutorConfig, ExecutorInput, USAGE_PARENT};
 use crate::restore::ActivationConflict;
 use crate::store::agent_work::{Availability, Register};
 
@@ -303,49 +305,104 @@ fn send(
 pub(crate) struct RunnerConfig {
     #[command(subcommand)]
     control: Option<crate::runner_pickup::Command>,
-    /// Enable pickup in this scope. Repeat to add scopes.
+    /// Read one runner and its named harness profiles from TOML.
+    #[arg(long, conflicts_with_all = ["enabled_agents", "command"])]
+    config: Option<PathBuf>,
+    /// Enable pickup in an instance or a project within it. Repeat to add scopes.
     #[arg(
         long = "enable-agent",
-        value_name = "INSTANCE_ID/PROJECT_ID/WORKFLOW_UUID/STATE_UUID"
+        value_name = "INSTANCE_ID[/PROJECT_ID]",
+        required_unless_present = "config"
     )]
-    enabled_agents: Vec<EnabledAgent>,
-    /// Read local capabilities and slot limits from a declaration file.
-    #[arg(long, conflicts_with = "enabled_agents")]
-    declaration: Option<PathBuf>,
-    #[command(flatten)]
-    command: CommandConfig,
+    enabled_agents: Vec<PickupScope>,
+    /// Trusted local harness command and arguments.
+    #[arg(last = true, required_unless_present = "config", num_args = 1..)]
+    command: Vec<OsString>,
 }
 
-impl RunnerConfig {
-    pub(crate) fn run(mut self, endpoint: &str) -> Result<()> {
-        match self.control.take() {
-            Some(control) => control.run(endpoint),
-            None => runner(endpoint, self),
+enum RunnerCommands {
+    Direct(ExecutorConfig),
+    Profiles(BTreeMap<String, ExecutorConfig>),
+}
+
+impl RunnerCommands {
+    fn selected(&self, assignment: &Assignment) -> Result<&ExecutorConfig> {
+        match self {
+            Self::Direct(command) => {
+                ensure!(
+                    assignment.profile == "local",
+                    "server selected an unknown direct profile"
+                );
+                Ok(command)
+            }
+            Self::Profiles(profiles) => profiles
+                .get(&assignment.profile)
+                .context("server selected an unconfigured runner profile"),
         }
     }
 }
 
-fn runner(endpoint: &str, config: RunnerConfig) -> Result<()> {
-    let declaration = match config.declaration {
-        Some(path) => {
-            let bytes = bounded_input(std::fs::File::open(path)?, 4096)?;
-            serde_json::from_slice::<Declaration>(&bytes)?
+impl RunnerConfig {
+    pub(crate) fn run<'a>(self, endpoint: impl FnOnce() -> Result<&'a str>) -> Result<()> {
+        if let Some(control) = self.control {
+            return control.run(endpoint()?);
         }
-        None => {
-            let enabled_agents =
-                (!config.enabled_agents.is_empty()).then_some(config.enabled_agents);
-            Declaration::local_command().with_enabled_agents(enabled_agents)
+        if let Some(path) = self.config {
+            let config = crate::runner_config::read(&path)?;
+            return runner(
+                &config.url,
+                config.key,
+                config.declaration,
+                RunnerCommands::Profiles(config.profiles),
+            );
         }
-    };
+        let config = ExecutorConfig {
+            command: CommandConfig {
+                command: self.command,
+            },
+            wrapper: None,
+        };
+        config.validate()?;
+        let declaration = direct_declaration(self.enabled_agents)?;
+        runner(
+            endpoint()?,
+            crate::api_key::read()?,
+            declaration,
+            RunnerCommands::Direct(config),
+        )
+    }
+}
+
+fn direct_declaration(scopes: Vec<PickupScope>) -> Result<Declaration> {
+    let fixed = shunt::protocol::FIXED_CHOICE;
+    Declaration::profiles(
+        1,
+        vec![Group::profile(
+            "local".into(),
+            1,
+            vec![Pair {
+                model: fixed.model.into(),
+                effort: fixed.effort.into(),
+                harness: shunt::runner_declaration::LOCAL_COMMAND_HARNESS.into(),
+            }],
+            scopes,
+        )],
+    )
+    .map_err(|e| anyhow::anyhow!("invalid runner declaration: {e:?}"))
+}
+
+fn runner(
+    endpoint: &str,
+    key: String,
+    declaration: Declaration,
+    config: RunnerCommands,
+) -> Result<()> {
     let slots = usize::from(declaration.total_slots());
     ensure!(
         serde_json::to_vec(&declaration)?.len() <= 4096,
         "runner declaration exceeds 4 KiB"
     );
-    let config = config.command;
-    config.validate()?;
     crate::supervisor::enable()?;
-    let key = crate::api_key::read()?;
     let api = Api::new(endpoint)?;
     crate::supervisor::stop_descendants().context("runner capacity held pending local stop")?;
     let holds = until_acknowledged(api.get("/v1/runner/holds", &key))?;
@@ -375,7 +432,8 @@ fn runner(endpoint: &str, config: RunnerConfig) -> Result<()> {
             let Some(assignment) = register(&api, &key, available) else {
                 continue;
             };
-            run_assignment(&api, &key, &config, &assignment, None)?;
+            let profile = config.selected(&assignment)?;
+            run_assignment(&api, &key, profile, &assignment, None)?;
         }
     }
     listener
@@ -388,8 +446,9 @@ fn register(api: &Api, key: &str, available: Availability) -> Option<Assignment>
         request: Uuid::new_v4(),
         available,
     };
-    let result = request(api.post("/v1/agent-launches", key, &registration))
-        .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?));
+    let result = request(api.post("/v1/agent-launches", key, &registration)).and_then(|bytes| {
+        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid runner assignment"))
+    });
     match result {
         Ok(assignment) => Some(assignment),
         Err(error) => {
@@ -402,7 +461,7 @@ fn register(api: &Api, key: &str, available: Availability) -> Option<Assignment>
 fn run_assignment(
     api: &Api,
     key: &str,
-    config: &CommandConfig,
+    config: &ExecutorConfig,
     assignment: &Assignment,
     parent: Option<u32>,
 ) -> Result<()> {
@@ -413,7 +472,12 @@ fn run_assignment(
         if parent.is_some_and(|pid| !crate::supervisor::has_parent(pid)) {
             return None;
         }
-        match spawn_executor(api, config, assignment.run_id) {
+        let target = ExecutorTarget {
+            project: &assignment.project,
+            workflow: &assignment.workflow,
+            state: &assignment.state,
+        };
+        match spawn_executor(api, config, assignment, Some(target)) {
             Ok(spawned) => Some(spawned),
             Err(error) => {
                 eprintln!("executor spawn failed for {}: {error:#}", assignment.run_id);
@@ -440,12 +504,15 @@ fn run_assignment(
 }
 
 pub(crate) const SUPERVISE_RUN: &str = "--supervise-local-run";
+const SUPERVISION_LIMIT: usize = 64 * 1024;
 
 #[derive(Serialize, Deserialize)]
-struct Supervision {
+#[serde(deny_unknown_fields)]
+struct Supervision<C> {
     parent: u32,
     runner_key: String,
     assignment: Assignment,
+    config: C,
 }
 
 fn bounded_input(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
@@ -458,10 +525,13 @@ fn bounded_input(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn supervise_local_run(config: CommandConfig) -> Result<()> {
-    config.validate()?;
-    let work: Supervision =
-        serde_json::from_slice(&bounded_input(std::io::stdin().lock(), 16 * 1024)?)?;
+pub(crate) fn supervise_local_run() -> Result<()> {
+    let work: Supervision<ExecutorConfig> = serde_json::from_slice(&bounded_input(
+        std::io::stdin().lock(),
+        SUPERVISION_LIMIT as u64,
+    )?)
+    .map_err(|_| anyhow::anyhow!("invalid supervisor handoff"))?;
+    work.config.validate()?;
     ensure!(
         crate::supervisor::has_parent(work.parent),
         "runner exited before its supervisor started"
@@ -472,7 +542,7 @@ pub(crate) fn supervise_local_run(config: CommandConfig) -> Result<()> {
     run_assignment(
         &api,
         &work.runner_key,
-        &config,
+        &work.config,
         &work.assignment,
         Some(work.parent),
     )
@@ -481,21 +551,25 @@ pub(crate) fn supervise_local_run(config: CommandConfig) -> Result<()> {
 fn spawn_supervisor(
     api: &Api,
     key: &str,
-    config: &CommandConfig,
+    config: &ExecutorConfig,
     assignment: Assignment,
 ) -> Result<Child> {
     let work = Supervision {
         parent: std::process::id(),
         runner_key: key.to_owned(),
         assignment,
+        config,
     };
     let bytes = serde_json::to_vec(&work)?;
+    ensure!(
+        bytes.len() <= SUPERVISION_LIMIT,
+        "supervisor handoff exceeds limit"
+    );
     let mut child = Command::new(std::env::current_exe()?)
         .env_clear()
         .env("PATH", crate::path())
         .env(SERVER_ENV, &api.endpoint)
         .arg(SUPERVISE_RUN)
-        .args(&config.command)
         .stdin(Stdio::piped())
         .spawn()
         .context("start per-run supervisor")?;
@@ -511,7 +585,7 @@ fn spawn_supervisor(
 fn supervise_concurrently(
     api: &Api,
     key: &str,
-    config: &CommandConfig,
+    config: &RunnerCommands,
     offers: Receiver<Availability>,
     slots: usize,
 ) -> Result<()> {
@@ -556,7 +630,8 @@ fn supervise_concurrently(
                 let Some(assignment) = register(api, key, offer) else {
                     continue;
                 };
-                match spawn_supervisor(api, key, config, assignment) {
+                let profile = config.selected(&assignment)?;
+                match spawn_supervisor(api, key, profile, assignment) {
                     Ok(child) => children.push(child),
                     Err(error) => lost = Some(error),
                 }
@@ -626,32 +701,210 @@ fn receive(
     }
 }
 
+struct ExecutorTarget<'a> {
+    project: &'a str,
+    workflow: &'a str,
+    state: &'a str,
+}
+
+fn executor_command(
+    binary: &Path,
+    endpoint: &str,
+    capture: &Path,
+    config: &ExecutorConfig,
+    run_key: &str,
+    target: Option<ExecutorTarget<'_>>,
+) -> Result<Command> {
+    config.validate()?;
+    ensure!(
+        crate::api_key::Kind::of(run_key) == Some(crate::api_key::Kind::Run),
+        "executor assignment does not contain a run key"
+    );
+    let mut command = if let Some(wrapper) = &config.wrapper {
+        let (program, args) = wrapper.split_first().context("executor wrapper is empty")?;
+        ensure!(
+            target.is_some(),
+            "executor wrapper requires an assignment target"
+        );
+        let mut command = Command::new(program);
+        command.args(args).arg(binary);
+        command
+    } else {
+        Command::new(binary)
+    };
+    command
+        .env_clear()
+        .env("PATH", crate::path())
+        .env(USAGE_PARENT, capture)
+        .env(SERVER_ENV, endpoint)
+        .env(crate::api_key::ENV, run_key);
+    if let Some(target) = target {
+        command
+            .env("SHUNT_PROJECT", target.project)
+            .env("SHUNT_WORKFLOW", target.workflow)
+            .env("SHUNT_STATE", target.state);
+    }
+    command
+        .arg("execute")
+        .arg("--")
+        .args(&config.command.command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    Ok(command)
+}
+
 fn spawn_executor(
     api: &Api,
-    config: &CommandConfig,
-    run: Uuid,
+    config: &ExecutorConfig,
+    assignment: &Assignment,
+    target: Option<ExecutorTarget<'_>>,
 ) -> Result<(Child, tempfile::TempDir)> {
     let temp =
         std::path::absolute(std::env::temp_dir()).context("resolve runner temp directory")?;
     let capture = tempfile::Builder::new()
-        .prefix(&format!("shunt-usage-{run}-"))
+        .prefix(&format!("shunt-usage-{}-", assignment.run_id))
         .tempdir_in(temp)
         .context("create runner usage directory")?;
-    let mut command = Command::new(std::env::current_exe()?);
-    command
-        .env_clear()
-        .env("PATH", crate::path())
-        .env(USAGE_PARENT, capture.path())
-        .env(SERVER_ENV, &api.endpoint)
-        .arg("execute");
-    let child = command
-        .arg("--")
-        .args(&config.command)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("start executor process")?;
+    let child = executor_command(
+        &std::env::current_exe()?,
+        &api.endpoint,
+        capture.path(),
+        config,
+        &assignment.run_key,
+        target,
+    )?
+    .spawn()
+    .context("start executor process")?;
     Ok((child, capture))
+}
+
+fn before_execution_deadline(deadline: Instant, parent: Option<u32>) -> Result<()> {
+    ensure!(
+        parent.is_none_or(crate::supervisor::has_parent),
+        "runner exited before executor admission"
+    );
+    ensure!(
+        Instant::now() < deadline,
+        "executor admission handshake timed out"
+    );
+    Ok(())
+}
+
+struct ExecutorControl {
+    pipe: ChildStdout,
+    // One 36-byte ASCII UUID and its newline, including any bytes
+    // already read before a timeout or parent-loss decision.
+    line: [u8; 37],
+    size: usize,
+}
+
+impl ExecutorControl {
+    fn open(child: &mut Child) -> Result<Self> {
+        let pipe = child.stdout.take().context("open executor control pipe")?;
+        #[cfg(unix)]
+        rustix::io::ioctl_fionbio(&pipe, true)?;
+        Ok(Self {
+            pipe,
+            line: [0; 37],
+            size: 0,
+        })
+    }
+
+    fn parse(&self) -> Result<Option<Uuid>> {
+        if let Some(end) = self.line[..self.size]
+            .iter()
+            .position(|byte| *byte == b'\n')
+        {
+            ensure!(end == 36, "invalid executor control line");
+            let nonce = std::str::from_utf8(&self.line[..end])?;
+            return Ok(Some(
+                Uuid::parse_str(nonce).context("invalid executor control line")?,
+            ));
+        }
+        ensure!(self.size < self.line.len(), "invalid executor control line");
+        Ok(None)
+    }
+
+    fn try_nonce(&mut self) -> Result<Option<Uuid>> {
+        if let Some(nonce) = self.parse()? {
+            return Ok(Some(nonce));
+        }
+        match self.pipe.read(&mut self.line[self.size..]) {
+            Ok(0) => bail!("executor control pipe closed before admission"),
+            Ok(count) => {
+                self.size += count;
+                self.parse()
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Call only after this reaper has verified that the whole local tree
+    /// stopped. Never block, synthesize a nonce, or scan for a later line.
+    fn drain_stopped_nonce(&mut self) -> Option<Uuid> {
+        for _ in 0..self.line.len() {
+            match self.try_nonce() {
+                Ok(Some(nonce)) => return Some(nonce),
+                Ok(None) => (),
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+fn initial_execution(
+    child: &mut Child,
+    control: &mut ExecutorControl,
+    launch: &ExecutorInput,
+    parent: Option<u32>,
+    timeout: Duration,
+) -> Result<Uuid> {
+    let bytes = serde_json::to_vec(launch)?;
+    let mut pending = bytes.as_slice();
+    let mut input = child.stdin.take().context("open executor handoff")?;
+
+    // The outer wrapper is allowed to delay both reading stdin and exec.
+    // Bound the whole exchange, including time before it reads anything.
+    #[cfg(unix)]
+    rustix::io::ioctl_fionbio(&input, true)?;
+    #[cfg(not(unix))]
+    bail!("executor supervision requires Unix pipes");
+
+    let deadline = Instant::now() + timeout;
+    let pause = Duration::from_millis(10);
+    while !pending.is_empty() {
+        before_execution_deadline(deadline, parent)?;
+        match input.write(pending) {
+            Ok(0) => bail!("executor did not receive its launch input"),
+            Ok(count) => pending = &pending[count..],
+            // Preserve the chance to read a nonce already announced before
+            // the executor closed stdin.
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(pause);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    drop(input);
+
+    loop {
+        before_execution_deadline(deadline, parent)?;
+        if let Some(nonce) = control.try_nonce()? {
+            return Ok(nonce);
+        }
+        std::thread::sleep(pause);
+    }
 }
 
 fn handoff(
@@ -662,16 +915,20 @@ fn handoff(
     capture: &Path,
     parent: Option<u32>,
 ) -> Result<()> {
-    let mut input = child.stdin.take().context("open executor handoff")?;
-    let sent = serde_json::to_writer(&mut input, assignment)
-        .and_then(|()| input.flush().map_err(serde_json::Error::io));
-    drop(input);
-    let control = child.stdout.take().context("open executor control pipe")?;
-    let mut message = String::new();
-    BufReader::new(control).take(38).read_line(&mut message)?;
-    let execution = message
-        .strip_suffix('\n')
-        .and_then(|value| Uuid::parse_str(value).ok());
+    let mut control = ExecutorControl::open(&mut child)?;
+    let execution = match initial_execution(
+        &mut child,
+        &mut control,
+        &ExecutorInput::from(assignment),
+        parent,
+        Duration::from_secs(10),
+    ) {
+        Ok(id) => Some(id),
+        Err(error) => {
+            eprintln!("executor did not announce an execution ID: {error}");
+            None
+        }
+    };
     let route = format!("/v1/runs/{}/ownership", assignment.run_id);
     let report = |id, observation| {
         api.post(
@@ -710,8 +967,8 @@ fn handoff(
             std::thread::sleep(Duration::from_millis(40));
         }
     } else {
-        // No valid control message, so admission cannot be attributed to
-        // this invocation. Never submit local evidence for a guessed owner.
+        // Stop the process before attempting to recover any buffered
+        // control record. Never report stop for a guessed owner.
         child.kill()?;
         child.wait()?
     };
@@ -733,7 +990,10 @@ fn handoff(
             capture.display()
         );
     }
-    if let Some(id) = execution {
+    // The executor may have written its ID just before the deadline or
+    // parent-loss decision. Recover only a complete first record, and only
+    // after local stop was independently proved.
+    if let Some(id) = execution.or_else(|| control.drain_stopped_nonce()) {
         // Stopped also carries the exit evidence if the preceding report
         // was lost. Hold this slot until the exact report is acknowledged.
         loop {
@@ -745,13 +1005,217 @@ fn handoff(
             }
         }
     }
-    // Handoff or executor failure is reportable but does not undo the
-    // verified local cleanup and exact stop acknowledgment above.
-    if let Err(error) = sent {
-        eprintln!("executor did not receive the assignment: {error}");
-    }
+    // Executor failure does not undo the verified local cleanup and
+    // exact stop acknowledgment above.
     if !status.success() {
         eprintln!("executor did not acknowledge completion");
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod executor_handoff_tests {
+    use super::*;
+
+    fn input() -> ExecutorInput {
+        ExecutorInput {
+            run_id: Uuid::nil(),
+            model: "test-model".to_owned(),
+            effort: "fixed".to_owned(),
+        }
+    }
+
+    #[test]
+    fn trusted_wrapper_receives_only_run_key_and_frozen_target() {
+        let script = r#"
+test "$SHUNT_API_KEY" = sk-shr-wrapper-fixture
+test "$SHUNT_SERVER" = http://127.0.0.1:34343
+test "$SHUNT_PROJECT" = work/ops
+test "$SHUNT_WORKFLOW" = 'Review workflow'
+test "$SHUNT_STATE" = 'Ready for review'
+test "$SHUNT_EXECUTOR_USAGE_PARENT" = /tmp/uncreated-usage-fixture
+test -z "${HOME+x}"
+test "$#" = 5
+test "$1" = /absolute/shunt
+test "$2" = execute
+test "$3" = --
+test "$4" = /bin/true
+test "$5" = 'a single argument'
+payload=$(/bin/cat)
+test "$payload" = '{"run_id":"00000000-0000-0000-0000-000000000000","model":"test-model","effort":"fixed"}'
+printf '%s\n' '47c36ffa-0ffe-4898-b877-2dc2ba48d298'
+"#;
+        let config = ExecutorConfig {
+            command: CommandConfig {
+                command: ["/bin/true", "a single argument"].map(Into::into).to_vec(),
+            },
+            wrapper: Some(
+                ["/bin/sh", "-ec", script, "fixture"]
+                    .map(Into::into)
+                    .to_vec(),
+            ),
+        };
+        let target = ExecutorTarget {
+            project: "work/ops",
+            workflow: "Review workflow",
+            state: "Ready for review",
+        };
+        let mut child = executor_command(
+            Path::new("/absolute/shunt"),
+            "http://127.0.0.1:34343",
+            Path::new("/tmp/uncreated-usage-fixture"),
+            &config,
+            "sk-shr-wrapper-fixture",
+            Some(target),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+
+        let mut control = ExecutorControl::open(&mut child).unwrap();
+        let got = initial_execution(
+            &mut child,
+            &mut control,
+            &input(),
+            None,
+            Duration::from_secs(2),
+        );
+        if got.is_err() {
+            let _ = child.kill();
+        }
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            got.unwrap(),
+            Uuid::parse_str("47c36ffa-0ffe-4898-b877-2dc2ba48d298").unwrap()
+        );
+    }
+
+    #[test]
+    fn wrapper_must_have_a_target_and_a_run_credential() {
+        let config = ExecutorConfig {
+            command: CommandConfig {
+                command: vec!["/bin/true".into()],
+            },
+            wrapper: Some(vec!["/bin/true".into()]),
+        };
+        for (key, error) in [
+            ("sk-shn-fixture", "does not contain a run key"),
+            ("sk-shr-fixture", "requires an assignment target"),
+        ] {
+            let err = executor_command(
+                Path::new("/absolute/shunt"),
+                "http://127.0.0.1:34343",
+                Path::new("/tmp/uncreated-usage-fixture"),
+                &config,
+                key,
+                None,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(error));
+        }
+    }
+
+    #[test]
+    fn a_stalled_executor_cannot_block_the_control_handshake() {
+        let mut stalled = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut sibling = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let mut control = ExecutorControl::open(&mut stalled).unwrap();
+        let got = initial_execution(
+            &mut stalled,
+            &mut control,
+            &input(),
+            None,
+            Duration::from_millis(75),
+        );
+        stalled.kill().unwrap();
+        stalled.wait().unwrap();
+        let sibling_running = sibling.try_wait().unwrap().is_none();
+        sibling.kill().unwrap();
+        sibling.wait().unwrap();
+
+        assert!(got.unwrap_err().to_string().contains("timed out"));
+        assert!(control.drain_stopped_nonce().is_none());
+        assert!(sibling_running);
+    }
+
+    #[test]
+    fn a_missing_supervisor_parent_cannot_block_the_control_handshake() {
+        let mut stalled = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut control = ExecutorControl::open(&mut stalled).unwrap();
+        let obtained = initial_execution(
+            &mut stalled,
+            &mut control,
+            &input(),
+            Some(u32::MAX),
+            Duration::from_secs(30),
+        );
+        stalled.kill().unwrap();
+        stalled.wait().unwrap();
+
+        assert!(obtained.unwrap_err().to_string().contains("runner exited"));
+    }
+    #[test]
+    fn stop_recovery_preserves_valid_buffered_nonce_without_resyncing() {
+        const VALID: &str = "47c36ffa-0ffe-4898-b877-2dc2ba48d298";
+        let expected = Uuid::parse_str(VALID).unwrap();
+        let cases = [
+            (format!("{VALID}\n"), 0, Some(expected)),
+            (format!("{VALID}\n"), 17, Some(expected)),
+            (format!("invalid\n{VALID}\n"), 0, None),
+            (VALID.to_owned(), 0, None),
+        ];
+        for (payload, partial, expected) in cases {
+            let fixture = tempfile::tempdir().unwrap();
+            let marker = fixture.path().join("written");
+            let mut wrapper = Command::new("/bin/sh")
+                .args([
+                    "-ec",
+                    r#"printf '%s' "$1"; : >"$2"; exec /bin/sleep 30"#,
+                    "fixture",
+                ])
+                .arg(payload)
+                .arg(&marker)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut control = ExecutorControl::open(&mut wrapper).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !marker.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let buffered = marker.exists();
+            if buffered && partial != 0 {
+                // Simulate an earlier nonblocking read that consumed only the prefix.
+                control
+                    .pipe
+                    .read_exact(&mut control.line[..partial])
+                    .unwrap();
+                control.size = partial;
+            }
+            let initial = initial_execution(
+                &mut wrapper,
+                &mut control,
+                &input(),
+                Some(u32::MAX),
+                Duration::from_secs(30),
+            );
+            wrapper.kill().unwrap();
+            wrapper.wait().unwrap();
+
+            assert!(buffered, "wrapper did not write its control record");
+            assert!(initial.unwrap_err().to_string().contains("runner exited"));
+            assert_eq!(control.drain_stopped_nonce(), expected);
+        }
+    }
 }

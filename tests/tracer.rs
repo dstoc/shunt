@@ -92,6 +92,8 @@ mod runner_multiple;
 mod runner_pickup;
 #[path = "tracer/runner_registry.rs"]
 mod runner_registry;
+#[path = "tracer/runner_wrapper_profiles.rs"]
+mod runner_wrapper_profiles;
 #[path = "tracer/self_development.rs"]
 mod self_development;
 #[path = "tracer/shutdown.rs"]
@@ -286,6 +288,67 @@ fn runner_command(url: &str) -> Command {
     cmd
 }
 
+struct RunnerFixtureProfile<'a> {
+    name: &'a str,
+    slots: u16,
+    harness: &'a str,
+    scopes: &'a [&'a str],
+    pairs: &'a [(&'a str, &'a str)],
+    command: &'a [&'a str],
+}
+
+fn runner_config_command(
+    dir: &Path,
+    origin: &str,
+    slots: u16,
+    profiles: &[RunnerFixtureProfile<'_>],
+) -> Command {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    writeln!(
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(dir.join("runner.key"))
+            .unwrap(),
+        "{RUNNER}"
+    )
+    .unwrap();
+    let mut config = format!(
+        "[server]\nurl = {origin:?}\n[runner]\nkey_file = \"runner.key\"\nslots = {slots}\n"
+    );
+    for profile in profiles {
+        let pairs = profile
+            .pairs
+            .iter()
+            .map(|(model, effort)| format!("{{ model = {model:?}, effort = {effort:?} }}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        write!(
+            config,
+            "\n[profiles.{}]\nslots = {}\nharness = {:?}\nenabled_agents = {}\nmodels = [{pairs}]\ncommand = {}\n",
+            profile.name,
+            profile.slots,
+            profile.harness,
+            json!(profile.scopes),
+            json!(profile.command),
+        )
+        .unwrap();
+    }
+    let path = dir.join("runner.toml");
+    fs::write(&path, config).unwrap();
+    let mut cmd = runner_command(origin);
+    cmd.env_remove("SHUNT_SERVER")
+        .env_remove("SHUNT_API_KEY")
+        .arg("--config")
+        .arg(path);
+    cmd
+}
+
 fn sse_stream(
     route: &str,
     key: &str,
@@ -334,6 +397,21 @@ fn frame(input: &mut impl BufRead) -> Value {
     panic!("stream ended before expected data")
 }
 
+fn assert_default_assignment(assignment: &Value) {
+    assert_eq!(
+        assignment.as_object().unwrap().keys().collect::<Vec<_>>(),
+        [
+            "effort", "model", "profile", "project", "run_id", "run_key", "state", "workflow"
+        ]
+    );
+    assert_eq!(assignment["model"], "local-command");
+    assert_eq!(assignment["effort"], "fixed");
+    assert_eq!(assignment["profile"], "local");
+    assert_eq!(assignment["project"], "work/default");
+    assert_eq!(assignment["workflow"], "Starter");
+    assert_eq!(assignment["state"], "Implement");
+}
+
 #[test]
 fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
     let root = TempDir::new().unwrap();
@@ -354,8 +432,10 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         test "$(cat source/fixture)" = "committed fixture"
         test -z "${SHUNT_EXTERNAL_KEY-}${SHUNT_USER_KEY-}${SHUNT_RUNNER_KEY-}${SHUNT_SERVER_SEED-}"
         if test -r "/proc/$PPID/environ"; then
-            ! tr '\000' '\n' < "/proc/$PPID/environ" | grep -qE '^SHUNT_(USER_KEY|RUNNER_KEY|EXTERNAL_KEY|SERVER_SEED|API_KEY)=' || exit 90
-            ! tr '\000' '\n' < "/proc/$PPID/cmdline" | grep -qxE 'sk-shr-[0-9a-f]{64}' || exit 91
+            ! tr '\000' '\n' < "/proc/$PPID/environ" | grep -qE '^SHUNT_(USER_KEY|RUNNER_KEY|EXTERNAL_KEY|SERVER_SEED)=' || exit 90
+            parent_run_key=$(tr '\000' '\n' < "/proc/$PPID/environ" | sed -n 's/^SHUNT_API_KEY=//p')
+            test -n "$parent_run_key" && test "$parent_run_key" = "$SHUNT_API_KEY" || exit 90
+            ! tr '\000' '\n' < "/proc/$PPID/cmdline" | grep -qE 'sk-shr-[0-9a-f]{64}' || exit 91
         fi
         input=$(cat)
         case "$input" in *run_key*) exit 92;; esac
@@ -405,12 +485,7 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         assert_eq!(t.registrations.len(), 2);
         assert_eq!(t.registrations[0], t.registrations[1]);
         let a = &t.registrations[0];
-        assert_eq!(
-            a.as_object().unwrap().keys().collect::<Vec<_>>(),
-            ["effort", "model", "run_id", "run_key"]
-        );
-        assert_eq!(a["model"], "local-command");
-        assert_eq!(a["effort"], "fixed");
+        assert_default_assignment(a);
         assert_eq!(t.launches, 1);
         for operation in ["agent-launches", "start", "claims", "logs", "finish"] {
             assert_eq!(t.writes[operation].len(), 2);

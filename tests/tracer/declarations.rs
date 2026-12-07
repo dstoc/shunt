@@ -77,6 +77,78 @@ pub(super) fn claim_fixture(url: &str, run: &str, key: &str, execution: Uuid) ->
 }
 
 #[test]
+fn registration_replays_frozen_profile_and_assignment_names_after_rename() {
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    instance.issue(&["create", "--title", "freeze runner launch metadata"]);
+    let declared = json!({
+        "version": 1, "sequence": 1, "total_slots": 1,
+        "groups": [{
+            "id":"scoped", "slots":1,
+            "scopes":[{"instance_id":"work", "project_id":"default"}],
+            "pairs":[{"model":"local-command", "effort":"fixed", "harness":"local-command"}]
+        }]
+    });
+    let mut stream = BufReader::new(
+        connect_work(&instance.origin, RUNNER, &declared, WAIT)
+            .error_for_status()
+            .unwrap(),
+    );
+    let available = frame(&mut stream);
+    let request = Uuid::new_v4();
+    let first: Value = register(&instance.origin, request, &available)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(first["profile"], "scoped");
+    assert_eq!(first["project"], "work/default");
+
+    let workflow_id = available["workflow"].as_str().unwrap();
+    let state_id = available["state"].as_str().unwrap();
+    let endpoint = format!("{}/v1/workflows/{workflow_id}", instance.url);
+    let mut graph: Value = http()
+        .get(&endpoint)
+        .bearer_auth(&instance.owner)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(first["workflow"], graph["name"]);
+    graph["name"] = json!("Renamed workflow");
+    let state = graph["states"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|state| state["id"] == state_id)
+        .unwrap();
+    assert_eq!(first["state"], state["name"]);
+    state["name"] = json!("Renamed active state");
+    http()
+        .put(endpoint)
+        .bearer_auth(&instance.owner)
+        .json(&graph)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let replay: Value = register(&instance.origin, request, &available)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(replay, first);
+    assert_eq!(
+        instance.history(first["run_id"].as_str().unwrap())["profile"],
+        "scoped"
+    );
+}
+
+#[test]
 fn replacement_stream_fences_old_close_and_replays_only_the_frozen_capability() {
     let root = tempfile::tempdir().unwrap();
     let (server, instance) = NamedInstance::start(root.path(), "work");
@@ -142,7 +214,8 @@ fn replacement_stream_fences_old_close_and_replays_only_the_frozen_capability() 
         .unwrap()
         .json()
         .unwrap();
-    assert_eq!(original.as_object().unwrap().len(), 4);
+    assert_eq!(original["profile"], "shared");
+    assert_eq!(original["project"], "work/default");
     assert_eq!(original["model"], "local-command");
     assert_eq!(original["effort"], "fixed");
     let key = original["run_key"].as_str().unwrap();
@@ -433,11 +506,6 @@ fn restored_executor_permission_runs_the_original_assignment_once() {
     let (_server, instance) = NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
     let url = &instance.origin;
-    let scope = instance.default_scope();
-    let scope = format!(
-        "work/{}/{}/{}",
-        scope.project_id, scope.workflow, scope.state
-    );
     let binary = root.path().join("runner");
     let calls = root.path().join("calls");
     fs::copy(BIN, &binary).unwrap();
@@ -451,7 +519,7 @@ fn restored_executor_permission_runs_the_original_assignment_once() {
             .args([
                 "runner",
                 "--enable-agent",
-                &scope,
+                "work/default",
                 "--",
                 "/bin/sh",
                 "-ec",

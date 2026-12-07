@@ -44,17 +44,24 @@ async fn declare(
         if runner.retired {
             return Err(Error::Unauthorized);
         }
-        let mut declared_instances = BTreeSet::new();
-        for scope in declaration.enabled_agents().ok_or(Error::Invalid(
-            "deployment runners require instance-qualified agent scopes",
-        ))? {
-            let id: Id = scope
-                .instance_id
-                .as_deref()
-                .and_then(|id| id.parse().ok())
-                .ok_or(Error::Invalid("expected an instance-qualified agent scope"))?;
-            declared_instances.insert(id);
+        if !declaration.has_profiles() && declaration.enabled_agents().is_none() {
+            return Err(Error::Invalid(
+                "deployment runners require instance-qualified agent scopes",
+            ));
         }
+        if declaration
+            .enabled_agents()
+            .is_some_and(|scopes| scopes.iter().any(|s| s.instance_id.is_none()))
+        {
+            return Err(Error::Invalid("expected an instance-qualified agent scope"));
+        }
+        let declared_instances = declaration
+            .instance_ids()
+            .map(|id| {
+                id.parse::<Id>()
+                    .map_err(|_| Error::Invalid("expected an instance-qualified agent scope"))
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
         let mut sessions = sessions.lock().map_err(|_| Error::InvalidActivity)?;
         let prior = sessions.get(&runner.runner);
         let reservations = db.runner_reservations(runner.runner)?;
@@ -79,14 +86,11 @@ async fn declare(
         // the complete affected store set before publication so admission
         // observes either all old projections or all new projections.
         let mut affected = declared_instances.clone();
-        if let Some(scopes) = prior
-            .and_then(|p| p.connection.declaration())
-            .and_then(Declaration::enabled_agents)
-        {
+        if let Some(declaration) = prior.and_then(|prior| prior.connection.declaration()) {
             affected.extend(
-                scopes
-                    .iter()
-                    .filter_map(|s| s.instance_id.as_deref()?.parse::<Id>().ok()),
+                declaration
+                    .instance_ids()
+                    .filter_map(|id| id.parse::<Id>().ok()),
             );
         }
         let mut updates = Vec::new();
@@ -186,14 +190,12 @@ async fn next(
                 return Ok(Some(None));
             }
             let after = s.last_reserved.as_ref();
-            let scopes = s
+            let mut ids: Vec<_> = s
                 .connection
                 .declaration()
-                .and_then(Declaration::enabled_agents)
-                .unwrap_or_default();
-            let mut ids: Vec<_> = scopes
-                .iter()
-                .filter_map(|s| s.instance_id.as_deref()?.parse::<Id>().ok())
+                .into_iter()
+                .flat_map(Declaration::instance_ids)
+                .filter_map(|id| id.parse::<Id>().ok())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();

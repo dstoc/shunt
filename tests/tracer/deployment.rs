@@ -1315,12 +1315,9 @@ impl NamedInstance {
     }
 
     pub(super) fn runner(&self, origin: &str) -> Command {
-        let scope = self.default_scope();
         let mut cli = runner_command(origin);
-        cli.arg("--enable-agent").arg(format!(
-            "{}/{}/{}/{}",
-            self.id, scope.project_id, scope.workflow, scope.state
-        ));
+        cli.arg("--enable-agent")
+            .arg(format!("{}/default", self.id));
         cli
     }
 

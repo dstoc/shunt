@@ -142,16 +142,21 @@ assert all(f"\n  {field}:" in transition_help for field in receipt)
 denied_inspection(c["issue"])
 print(instruction["message"])
 "#;
-    let declaration = root.path().join("provenance-runner.json");
-    let mut capabilities = instance.default_declaration();
-    capabilities["groups"][0]["pairs"][0]["harness"] = json!("fixture-python");
-    fs::write(&declaration, serde_json::to_vec(&capabilities).unwrap()).unwrap();
+    let profile = RunnerFixtureProfile {
+        name: "provenance",
+        slots: 1,
+        harness: "fixture-python",
+        scopes: &["work/default"],
+        pairs: &[("local-command", "fixed")],
+        command: &[
+            "/usr/bin/python3",
+            "-c",
+            harness,
+            root.path().to_str().unwrap(),
+        ],
+    };
     let runner = Process(
-        runner_command(&instance.origin)
-            .arg("--declaration")
-            .arg(declaration)
-            .args(["--", "/usr/bin/python3", "-c", harness])
-            .arg(root.path())
+        runner_config_command(root.path(), &instance.origin, 1, &[profile])
             .spawn()
             .unwrap(),
     );
@@ -213,6 +218,7 @@ destination := {"kind":"agent"} if input.issue.task != "second candidate""#,
     drop(runner);
     let recorded = history(&instance);
     assert_eq!(recorded["harness"], "fixture-python");
+    assert_eq!(recorded["profile"], "provenance");
     assert_eq!(recorded["runner_name"], "fixture runner");
     assert_eq!(recorded["claims"].as_array().unwrap().len(), 1);
     assert_eq!(recorded["claims"][0]["outcome"], "transitioned");

@@ -99,7 +99,7 @@ Bootstrap the first owner locally. Manage key registrations, grants, rotation, a
 
 - **Integration.** Set the owner, allowed instance and project scope, one external actor name per key for the first release, and the granted capabilities. The workflow identifies the actor eligible for each action. For example, a `ci` key can follow `Check` and submit its configured CI action, while a `supervisor` key can approve or reject quarantined issues.
 
-- **Runner.** Register the runner under its owner with a stable ID and configured name. Configure enabled project and state agents, harnesses, and the concurrent agent-run cap on the daemon. The project supplies allowed model and effort pairs per state.
+- **Runner.** Register the runner under its owner with a stable ID and configured name. Configure named harness profiles, each with instance or project pickup scopes, model and effort pairs, and a slot cap. One daemon uses one runner key and a shared slot cap. The project supplies allowed model and effort pairs per state.
 
 - **Agent run.** Shunt issues the temporary key at launch and binds it to the run ID, runner, project, and workflow state. The executor receives that key for the session. Claim-scoped requests also carry the claim ID.
 
@@ -305,9 +305,9 @@ Check the claim ID and state entry on each claim-scoped write. Replaying a commi
 
 ### Runner capabilities and agent launch
 
-A runner discovers model and effort capabilities through its installed harnesses and reports updates. Each runner advertises a cap on its concurrent agent runs and can also report harness-specific caps. For example, a runner can launch a Codex Implement agent and an Antigravity Implement agent for the same project within those caps. One agent run consumes one runner slot and can hold multiple issue claims.
+A runner advertises configured model and effort pairs through named harness profiles. Each runner advertises a shared cap on concurrent agent runs and a cap per profile. For example, a runner can launch a Codex Implement agent and an Antigravity Implement agent for the same project within those caps. One agent run consumes one runner slot and can hold multiple issue claims.
 
-Record each launch under a durable agent run ID with project, workflow and state, harness, model, effort, runner ID, configured runner name at launch, and owner user ID. The executor fetches launch inputs using the temporary agent credential. The runner can supervise the executor locally or across an execution boundary. [Two-part executor architecture in Tines PR 352](https://github.com/tbuckley/tines/pull/352)
+Record each launch under a durable agent run ID with project, workflow and state, profile, harness, model, effort, runner ID, configured runner name at launch, and owner user ID. The executor fetches launch inputs using the temporary agent credential. The runner can supervise the executor locally or across an execution boundary. [Two-part executor architecture in Tines PR 352](https://github.com/tbuckley/tines/pull/352)
 
 ```mermaid
 sequenceDiagram

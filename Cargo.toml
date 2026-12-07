@@ -29,6 +29,7 @@ tower = { version = "0.5", features = ["util"] }
 # The input help states the deny_unknown_fields rule that Serde enforces at runtime.
 ts-rs = { version = "12.0.1", features = ["uuid-impl", "no-serde-warnings", "serde-json-impl"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 
 [workspace]
 members = ["policy"]

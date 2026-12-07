@@ -203,6 +203,7 @@ echo success-marker
         let mut executor = Process(
             command()
                 .env("SHUNT_SERVER", &instance.origin)
+                .env("SHUNT_API_KEY", registration["run_key"].as_str().unwrap())
                 .args(["execute", "--"])
                 .arg(&harness)
                 .stdin(Stdio::piped())
@@ -210,7 +211,11 @@ echo success-marker
                 .spawn()
                 .unwrap(),
         );
-        serde_json::to_writer(executor.0.stdin.take().unwrap(), &registration).unwrap();
+        serde_json::to_writer(
+            executor.0.stdin.take().unwrap(),
+            &super::blockers::executor_input(&registration),
+        )
+        .unwrap();
         let execution = executor.execution_id();
         assert!(executor.wait_for_exit().success());
         let before_stop = instance.history(run);

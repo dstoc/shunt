@@ -2,9 +2,7 @@ use std::{any::TypeId, collections::HashSet};
 
 use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, Command};
-use shunt::protocol::{
-    AgentHandoff, Assignment, ClaimWorkflow, Created, ExternalWorkflow, WorkflowView,
-};
+use shunt::protocol::{AgentHandoff, ClaimWorkflow, Created, ExternalWorkflow, WorkflowView};
 use shunt::workflow_graph::WorkflowDefinition;
 use ts_rs::{Config, TS, TypeVisitor};
 use uuid::Uuid;
@@ -13,6 +11,7 @@ use crate::{
     api_key::Kind,
     artifacts::{NamePage, Receipt, Version, VersionPage},
     cli_config::ConfigReport,
+    executor::ExecutorInput,
     integration_grant::GrantView,
     issue_comments::{CommentEditReceipt, CommentHistory, CommentPage, CommentReceipt},
     issue_list::IssuePage,
@@ -68,9 +67,9 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
             })
         })
         .mut_subcommand("execute", |execute| {
-            typed_help::<Assignment>(
+            typed_help::<ExecutorInput>(
                 execute,
-                "JSON Input (stdin)\nPass one assignment and close stdin.\nThe execution UUID is printed on stdout as plain text.",
+                "JSON Input (stdin)\nPass one launch input and close stdin.\nThe execution UUID is printed on stdout as plain text.",
                 None,
             )
         })
@@ -526,6 +525,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
         .mut_subcommands(|sub| {
             let visible = match sub.get_name() {
                 "config" | "help" => true,
+                "execute" => false,
                 "agent" => kind == Owner,
                 "issue" => matches!(kind, Owner | Run | Integration),
                 "workflow" | "context" | "journal" => matches!(kind, Owner | Integration),
@@ -543,6 +543,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
         .mut_subcommand("runner", |sub| {
             let sub = if kind == Owner {
                 sub.mut_arg("enabled_agents", |arg| arg.hide(true))
+                    .mut_arg("config", |arg| arg.hide(true))
                     .mut_arg("command", |arg| arg.hide(true))
                     .override_usage("shunt runner <COMMAND>")
             } else {
