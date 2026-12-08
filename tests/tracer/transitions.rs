@@ -323,7 +323,7 @@ fn terminal_transition_invalidates_old_availability_and_leaves_slot_free() {
     );
     named.set_policy(
         3,
-        "package shunt.routing\ndestination := {\"kind\":\"agent\"}",
+        "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}",
     );
     let next = blockers::named_new_issue(&named, "next issue");
     let (stream, registered) = named.launch_default_agent();
@@ -581,7 +581,7 @@ fn workflow_routes_enforce_credential_domains_and_reject_forged_authority() {
     named.set_policy(
         2,
         r#"package shunt.routing
-        destination := {"kind":"agent"} if input.issue.task == "agent fixture"
+        destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]} if input.issue.task == "agent fixture"
         destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task != "agent fixture"
     "#,
     );
@@ -737,7 +737,7 @@ fn simultaneous_claim_action_and_stale_actor_write_commit_one_entry() {
     let old = activation::named_observation(&named, &integration, &issue);
     named.set_policy(
         3,
-        "package shunt.routing\ndestination := {\"kind\":\"agent\"}",
+        "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}",
     );
     let (stream, registered) = named.launch_default_agent();
     let agent = Agent::registered(&registered);
@@ -809,7 +809,7 @@ fn issue_completed_before_pickup_stays_terminal_and_is_skipped_by_agents() {
     .unwrap();
     named.set_policy(
         3,
-        "package shunt.routing\ndestination := {\"kind\":\"agent\"}",
+        "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}",
     );
     let repo = root.path().join("repository");
     fixture_repository(&repo);

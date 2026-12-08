@@ -2091,7 +2091,7 @@ fn registered_agent_waits_for_a_current_route_and_matching_capability_before_adm
         base_revision,
         source: source.into(),
     };
-    let source = "package shunt.routing\ndestination := {\"kind\":\"agent\"}";
+    let source = "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}";
     store
         .install_destination("test-user", policy(1, source))
         .unwrap();
@@ -2802,7 +2802,7 @@ fn pause_first_archive_is_read_only_after_restore_and_leaves_sibling_open() -> a
             base_revision: 1,
             source: r#"package shunt.routing
 destination := {"kind":"external_actor","actor":"tracer"} if input.project.id == "default"
-destination := {"kind":"agent"} if input.project.id == "ops"
+destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]} if input.project.id == "ops"
 "#
             .into(),
         },
@@ -3172,7 +3172,7 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
                     db.execute(
                         "INSERT INTO agent_routes
                      SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,
-                            i.workflow_state,h.revision,p.revision,?2,'agent',NULL
+                            i.workflow_state,h.revision,p.revision,?2,'agent',NULL,'[{\"model\":\"local-command\",\"effort\":\"fixed\"}]'
                      FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
                      JOIN routing_policy p ON p.singleton=1 WHERE i.id=?1",
                         params![archived_issue.to_string(), Uuid::new_v4().to_string()],
@@ -3399,7 +3399,7 @@ fn restored_parallel_reservations_release_only_the_matching_execution() -> anyho
         ReplacePolicy {
             base_revision: 1,
             source: r#"package shunt.routing
-destination := {"kind":"agent"}"#
+destination := {"kind":"agent","pairs":[{"model":"a","effort":"high"},{"model":"b","effort":"low"}]}"#
                 .into(),
         },
     )?;
@@ -3431,6 +3431,19 @@ destination := {"kind":"agent"}"#
                 candidate,
             },
         )?;
+        if claims.is_empty() {
+            // Give the first live agent its quiet period before occupying slot two.
+            fixture.at(150);
+            store.ownership(
+                run.run_id,
+                RUNNER,
+                OwnershipReport {
+                    execution_id: execution,
+                    observation: Ownership::Live,
+                },
+            )?;
+            fixture.at(300);
+        }
         claims.push((run, execution, request));
     }
     assert!(store.availability(generation)?.is_none());
@@ -3747,12 +3760,12 @@ fn reported_runner_backoff_holds_fresh_state_agent_launches_until_server_expiry(
 
     let f = Fixture::new();
     let mut store = f.open();
-    issue(&mut store);
+    let issue = issue(&mut store);
     store.install_destination(
         "test-user",
         ReplacePolicy {
             base_revision: 1,
-            source: "package shunt.routing\ndestination := {\"kind\":\"agent\"}".into(),
+            source: "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}".into(),
         },
     )?;
     let work = store
@@ -3816,6 +3829,28 @@ fn reported_runner_backoff_holds_fresh_state_agent_launches_until_server_expiry(
     store.declare(RUNNER, Some(g), declaration(2, Some(20))?)?;
     assert!(store.availability(g)?.is_none());
     assert!(store.availability_for(other, g_other)?.is_some());
+    store.set_runner_pickup(
+        "test-user",
+        other,
+        crate::runner_pickup::SetPickup {
+            base_revision: 1,
+            paused: true,
+        },
+    )?;
+    // The two free-looking slots cannot actually launch: one runner is paused,
+    // the other is backing off and its pending reservation cannot start.
+    assert_eq!(
+        store.show("test-user", issue)?["pickup_hold_reason"],
+        "agent_pair_unavailable"
+    );
+    store.set_runner_pickup(
+        "test-user",
+        other,
+        crate::runner_pickup::SetPickup {
+            base_revision: 2,
+            paused: false,
+        },
+    )?;
     assert_eq!(reserve(&mut store, request)?.run_id, reserved.run_id);
     assert!(matches!(
         reserve(&mut store, Uuid::new_v4()),
@@ -3919,6 +3954,8 @@ fn reported_runner_backoff_holds_fresh_state_agent_launches_until_server_expiry(
     // An admitted worker can claim and settle normally during a later hold.
     store.declare(RUNNER, Some(g), declaration(2, Some(20))?)?;
     admission(&mut store)?;
+    assert!(store.availability(g)?.is_none());
+    assert!(store.show("test-user", issue)?["pickup_hold_reason"].is_null());
     let candidate = store
         .agent_candidates(&reserved.run_key, reserved.run_id, execution)?
         .remove(0);

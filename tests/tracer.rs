@@ -568,6 +568,12 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
     }
     let (_restarted, instance) = instance.reopen();
     instance.write_prompt(prompt, 1, "different guidance");
+    // The issue and its route survive restart. No runner is now connected,
+    // so only the live pickup diagnostics differ from the connected view.
+    let mut view = view;
+    view["status"] = json!("ready");
+    view["hold_reason"] = json!("agent_pair_unavailable");
+    view["pickup_hold_reason"] = json!("agent_pair_unavailable");
     assert_eq!(instance.issue(&["show", issue]), view);
     let api = http();
     let route = format!("{}/v1/runs/{run_id}", instance.origin);
@@ -1504,7 +1510,7 @@ fn server_checks_typed_bearers_against_the_requested_role() {
     register_fixture_runner_as(&instance.origin, &instance.owner, RUNNER).unwrap();
     instance.set_policy(
         2,
-        "package shunt.routing\ndestination := {\"kind\":\"agent\"}",
+        "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}",
     );
     let agent = blockers::Agent::admit(&instance.origin, instance.launch_default_agent());
     assert!(agent.key().starts_with("sk-shr-"));

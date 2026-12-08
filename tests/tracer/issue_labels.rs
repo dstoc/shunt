@@ -188,7 +188,7 @@ fn sibling_label_changes_the_current_human_action_route() {
         r#"package shunt.routing
 manual_check if "manual-check" in input.issue.labels
 destination := {"kind":"any_user"} if manual_check
-destination := {"kind":"agent"} if not manual_check"#,
+destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]} if not manual_check"#,
     );
     let actions = |project| get(&format!("/v1/projects/{project}/issues/1/workflow"));
     let set = |operation, version: i64| {

@@ -10,7 +10,7 @@ use shunt::workflow::WorkflowStateId;
 const ROUTES: &str = r#"package shunt.routing
 destination := {"kind":"unrecognized"} if input.issue.task == "invalid result"
 destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task == "ready for actor"
-destination := {"kind":"agent"} if input.issue.task == "eligible"
+destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]} if input.issue.task == "eligible"
 "#;
 
 #[test]

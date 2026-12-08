@@ -1,13 +1,15 @@
 //! A single declaration and launch budget per authenticated deployment runner.
 use super::*;
-use crate::store::{agent_work::Availability, runner_registry::Credential};
+use crate::store::{
+    agent_work::{Availability, GlobalRanking, RankedOffer},
+    runner_registry::Credential,
+};
 use shunt::runner_declaration::{Rejected, RunnerConnection};
 use std::collections::BTreeSet;
 
 pub(super) struct Session {
     connection: RunnerConnection,
     pub(super) credential_generation: i64,
-    last_reserved: Option<Id>,
 }
 
 fn valid_session(session: &Session, runner: Credential, generation: Uuid) -> bool {
@@ -112,13 +114,11 @@ async fn declare(
             store.project_deployment_runner(runner.runner, projection);
             app.wake.send_replace(());
         }
-        let last_reserved = prior.and_then(|s| s.last_reserved.clone());
         sessions.insert(
             runner.runner,
             Session {
                 connection,
                 credential_generation: runner.generation,
-                last_reserved,
             },
         );
         Ok((runner.runner, generation))
@@ -168,6 +168,35 @@ pub(super) fn clear_projections(
     Ok(())
 }
 
+fn best_offer(
+    instances: &BTreeMap<Id, (App, Router)>,
+    session: &Session,
+    runner: Uuid,
+    generation: Uuid,
+) -> Result<Option<(Id, RankedOffer)>, Error> {
+    let ids = session
+        .connection
+        .declaration()
+        .into_iter()
+        .flat_map(Declaration::instance_ids)
+        .filter_map(|id| id.parse::<Id>().ok())
+        .collect::<BTreeSet<_>>();
+    let mut best: Option<(Id, RankedOffer)> = None;
+    for id in ids {
+        let (app, _) = instances.get(&id).ok_or(Error::InvalidActivity)?;
+        let store = app.store.lock().map_err(|_| Error::InvalidActivity)?;
+        match store.ranked_availability_for(runner, generation) {
+            Ok(Some(offer)) if best.as_ref().is_none_or(|(_, old)| offer.rank < old.rank) => {
+                best = Some((id, offer));
+            }
+            // A grant withdrawn in one instance does not stop sibling pickup.
+            Ok(_) | Err(Error::Unauthorized) => (),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(best)
+}
+
 async fn next(
     deployment: &Deployment,
     key: String,
@@ -189,32 +218,13 @@ async fn next(
             if db.observe_runner_backoff(runner.runner, clock.now())? {
                 return Ok(Some(None));
             }
-            let after = s.last_reserved.as_ref();
-            let mut ids: Vec<_> = s
-                .connection
-                .declaration()
-                .into_iter()
-                .flat_map(Declaration::instance_ids)
-                .filter_map(|id| id.parse::<Id>().ok())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            ids.sort_unstable_by_key(|id| after.is_some_and(|after| id <= after));
-            for id in ids {
-                let (app, _) = instances.get(&id).ok_or(Error::InvalidActivity)?;
-                let store = app.store.lock().map_err(|_| Error::InvalidActivity)?;
-                match store.availability_for(runner.runner, generation) {
-                    Ok(Some(mut offer)) => {
-                        offer.instance_id = Some(id.to_string());
-                        return Ok(Some(Some(offer)));
-                    }
-                    // Removing a user's grant in one instance doesn't close
-                    // their runner stream or stop sibling availability.
-                    Ok(None) | Err(Error::Unauthorized) => {}
-                    Err(err) => return Err(err),
-                }
-            }
-            Ok(Some(None))
+            Ok(Some(
+                best_offer(&instances, s, runner.runner, generation)?.map(|(id, offer)| {
+                    let mut available = offer.available;
+                    available.instance_id = Some(id.to_string());
+                    available
+                }),
+            ))
         })
         .await
 }
@@ -295,29 +305,39 @@ pub(super) async fn reserve(
     Ok(Json(
         app.registry(move |db, keys| {
             let runner = db.authenticate_runner(keys, &bearer)?;
-            let mut sessions = sessions.lock().map_err(|_| Error::InvalidActivity)?;
+            let sessions = sessions.lock().map_err(|_| Error::InvalidActivity)?;
             let session = sessions
-                .get_mut(&runner.runner)
+                .get(&runner.runner)
                 .filter(|s| valid_session(s, runner, body.available.generation))
                 .ok_or(Error::CapabilityUnavailable)?;
             if session.connection.for_instance(id.as_str()).is_none() {
                 return Err(Error::CapabilityUnavailable);
             }
-            if db
-                .launch_instance(runner.runner, body.request)?
-                .is_some_and(|previous| previous != id)
-            {
-                return Err(Error::Conflict(
-                    "launch request changed or is no longer live",
-                ));
-            }
+            let expected_rank = match db.launch_instance(runner.runner, body.request)? {
+                Some(previous) if previous != id => {
+                    return Err(Error::Conflict(
+                        "launch request changed or is no longer live",
+                    ));
+                }
+                // Exact replay stays with the original instance and durable receipt.
+                Some(_) => GlobalRanking::Local,
+                None => match best_offer(
+                    &instances,
+                    session,
+                    runner.runner,
+                    body.available.generation,
+                )? {
+                    Some((winner, _)) if winner != id => return Err(Error::OfferProjectChanged),
+                    Some((_, winner)) => GlobalRanking::Winner(winner.rank),
+                    None => GlobalRanking::NoOffer,
+                },
+            };
             let (app, _) = instances.get(&id).ok_or(Error::Unauthorized)?;
             if app.stopped.is_stopped() {
                 return Err(Error::Conflict("server is stopping"));
             }
             let mut store = app.store.lock().map_err(|_| Error::InvalidActivity)?;
-            let result = store.register_available(&bearer, body)?;
-            session.last_reserved = Some(id);
+            let result = store.register_ranked_available(&bearer, body, expected_rank)?;
             app.wake.send_replace(());
             Ok(result)
         })

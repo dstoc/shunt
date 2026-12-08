@@ -81,7 +81,7 @@ fn registered_runner_survives_lost_ack_and_held_restore_with_exact_stop() {
 
     instance.set_policy(
         1,
-        "package shunt.routing\ndestination := {\"kind\":\"agent\"}",
+        "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}",
     );
     let issue = instance.issue(&["create", "--title", "Original run"])["issue_id"]
         .as_str()
@@ -314,7 +314,7 @@ fn rotation_retires_runner_authority_without_losing_stop_proof_on_restore() {
     let declaration = instance.default_declaration();
     instance.set_policy(
         1,
-        "package shunt.routing\ndestination := {\"kind\":\"agent\"}",
+        "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}",
     );
     let issue = instance.issue(&["create", "--title", "Settle without a strike"])["issue_id"]
         .as_str()

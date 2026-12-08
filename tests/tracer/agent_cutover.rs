@@ -46,16 +46,15 @@ fn real_runner_selects_second_issue_and_releases_exact_claim() {
             .is_success()
     );
 
-    let source = "package shunt.routing\ndestination := {\"kind\": \"agent\"}";
-    let both_routes_published = || {
-        wait_until(|| {
-            [&first, &second]
-                .iter()
-                .all(|issue| instance.issue(&["show", issue])["hold_reason"].is_null())
+    let source = "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}";
+    let both_routes_published = |second_kind: &str| {
+        wait_until_named("both issue destinations published", || {
+            instance.issue(&["show", &first])["route"]["kind"] == "agent"
+                && instance.issue(&["show", &second])["route"]["kind"] == second_kind
         });
     };
     instance.set_policy(1, source);
-    both_routes_published();
+    both_routes_published("agent");
     let harness = r#"
 import json, os, pathlib, subprocess, sys, time, uuid
 root = pathlib.Path(sys.argv[1])
@@ -175,13 +174,13 @@ print(instruction["message"])
         2,
         r#"package shunt.routing
 destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task == "second candidate"
-destination := {"kind":"agent"} if input.issue.task != "second candidate""#,
+destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]} if input.issue.task != "second candidate""#,
     );
-    both_routes_published();
+    both_routes_published("external_actor");
     fs::write(root.path().join("rerouted"), "").unwrap();
     wait_until(|| root.path().join("reroute-refused").exists());
     instance.set_policy(3, source);
-    both_routes_published();
+    both_routes_published("agent");
     fs::write(root.path().join("route-restored"), "").unwrap();
     let path = root.path().join("agent-claim");
     wait_until(|| path.exists());
@@ -483,10 +482,10 @@ fn harness_exit_settles_three_live_claims_once() {
     let origin = &instance.origin;
     let issues = ["first", "second", "third"].map(|task| named_new_issue(&instance, task));
     let show = |issue: &str| instance.issue(&["show", issue]);
-    wait_until(|| {
+    wait_until_named("all issues routed before connecting the runner", || {
         issues
             .iter()
-            .all(|issue| show(issue)["hold_reason"].is_null())
+            .all(|issue| show(issue)["route"]["kind"] == "agent")
     });
 
     let (_stream, offer) = instance.launch_default_agent();
@@ -597,10 +596,10 @@ fn repeated_executor_stalls_park_only_outstanding_claims_and_resume_one_issue() 
         let expected = if peer.is_some() { "3" } else { "2" };
         let mut targets = vec![first.as_str(), second.as_str()];
         targets.extend(peer.as_deref());
-        wait_until(|| {
+        wait_until_named("remaining issues routed before the next run", || {
             targets
                 .iter()
-                .all(|issue| show(issue)["hold_reason"].is_null())
+                .all(|issue| show(issue)["route"]["kind"] == "agent")
         });
 
         let (stream, offer) = instance.launch_default_agent();
@@ -779,7 +778,7 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
         3,
         &format!(
             r#"package shunt.routing
-default destination := {{"kind":"agent"}}
+default destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fixed"}}]}}
 destination := {{"kind":"external_actor","actor":"tracer"}} if input.issue.id == "{sentinel}""#
         ),
     );

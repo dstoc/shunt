@@ -157,7 +157,7 @@ fn one_local_slot_runs_two_explicit_projects_and_restores_exact_stop_hold() {
     instance.set_policy(
         1,
         r#"package shunt.routing
-destination := {"kind":"agent"} if input.issue.task != "actor-observation"
+destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]} if input.issue.task != "actor-observation"
 destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
 "#,
     );
@@ -191,7 +191,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     };
     explicit_no_work(origin);
     let default = create(&instance, "work/default", "default-complete");
-    let default_later = create(&instance, "work/default", "default-fifo");
+
     let mut pending_stream = connect(origin);
     let default_offer = frame(&mut pending_stream);
     assert_eq!(default_offer["instance_id"], "work");
@@ -206,6 +206,23 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     );
 
     assert_eq!(frame(&mut pending_stream)["project_id"], "default");
+    // Start a new sibling wait after the first default issue has become eligible.
+    // Wall-clock wait ages have one-second resolution. Do not depend on random UUID ties.
+    let change_sibling = |operation: &str| {
+        let version = instance.issue(&["show", "work/ops/1"])["version"]
+            .as_i64()
+            .unwrap()
+            .to_string();
+        let output = instance
+            .cli()
+            .args(["issue", operation, "work/ops/1", "--base-version", &version])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    change_sibling("park");
+    std::thread::sleep(Duration::from_secs(1));
+    change_sibling("resume");
     // Isolate the sibling attempt. Only its metadata changes after reservation.
     named_owner(&instance, &["project", "pause", "--base-revision", "1"]);
     drop(pending_stream);
@@ -214,6 +231,8 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     let available = frame(&mut pending_stream);
     assert_eq!(available["instance_id"], "work");
     assert_eq!(available["project_id"], "ops");
+    std::thread::sleep(Duration::from_secs(1));
+    let default_later = create(&instance, "work/default", "default-fifo");
     let pending_request = Uuid::new_v4();
     let pending: Value = register(origin, pending_request, &available)
         .error_for_status()
@@ -285,10 +304,10 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     wait_until(|| {
         [&default, &default_later]
             .into_iter()
-            .all(|issue| instance.issue(&["show", issue])["hold_reason"].is_null())
+            .all(|issue| instance.issue(&["show", issue])["route"]["kind"] == "agent")
     });
-    // Reuse the old sibling tuple under the current generation after its
-    // canceled reservation has rotated priority back to default.
+    // The first default issue has waited longest. A cancelled reservation
+    // on the sibling does not give it priority for the shared slot.
     let mut probe = connect(origin);
     let offer = frame(&mut probe);
     assert_eq!(offer["project_id"], "default");

@@ -721,7 +721,7 @@ fn imported_activation_and_handoff_freeze_distinct_attempts_and_isolate_same_nam
         &format!(
             r#"package shunt.routing
 destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id == "{intake}"
-destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
+destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fixed"}}]}} if input.state.id != "{intake}""#
         ),
     );
     let created = instance.issue(&["create", "--title", "imported"]);
@@ -1331,9 +1331,9 @@ fn first_admission_rejects_a_registration_from_an_old_workflow_revision() {
     let (server, instance) = instance.reopen_on_same_origin();
     let url = &instance.origin;
     let stream = instance.availability(RUNNER, WAIT);
-    wait_until(|| {
+    wait_until_named("issue routed at the new workflow revision", || {
         let view = instance.issue(&["show", &issue]);
-        view["workflow_revision"] == edited["revision"] && view["hold_reason"].is_null()
+        view["workflow_revision"] == edited["revision"] && view["route"]["kind"] == "agent"
     });
     let start = |run: &str, key: &str, execution| {
         post(

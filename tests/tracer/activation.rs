@@ -70,7 +70,7 @@ fn named_routing(instance: &deployment::NamedInstance, state: &str) {
         &format!(
             r#"package shunt.routing
         destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id == "{state}"
-        destination := {{"kind":"agent"}} if input.state.id != "{state}""#
+        destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fixed"}}]}} if input.state.id != "{state}""#
         ),
     );
 }
@@ -226,7 +226,7 @@ fn local_command_decomposes_then_owner_activates_and_actor_accepts() {
     instance.set_policy(2,
         &format!(
             r#"package shunt.routing
-            destination := {{"kind":"agent"}} if input.state.id == "{BUILD}"
+            destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fixed"}}]}} if input.state.id == "{BUILD}"
             destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id != "{BUILD}""#
         ),
     );
@@ -403,7 +403,7 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
         &format!(
             r#"package shunt.routing
         destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id == "{INTAKE}"
-        destination := {{"kind":"agent"}} if input.state.id != "{INTAKE}""#
+        destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fixed"}}]}} if input.state.id != "{INTAKE}""#
         ),
     );
     let issue = instance.issue(&["create", "--title", "wait for assessment"])["issue_id"]
@@ -580,7 +580,7 @@ fn only_an_admitted_run_completes_imported_work_and_releases_its_dependents() {
         &format!(
             r#"package shunt.routing
         destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id == "{INTAKE}"
-        destination := {{"kind":"agent"}} if input.state.id != "{INTAKE}""#
+        destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fixed"}}]}} if input.state.id != "{INTAKE}""#
         ),
     );
     let issue = instance.issue(&["create", "--title", "wait"])["issue_id"]
@@ -725,7 +725,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
         &format!(
             r#"package shunt.routing
         destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id == "{INTAKE}"
-        destination := {{"kind":"agent"}} if input.state.id != "{INTAKE}""#
+        destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fixed"}}]}} if input.state.id != "{INTAKE}""#
         ),
     );
     let create = |title: &str| {
@@ -977,7 +977,7 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
         &format!(
             r#"package shunt.routing
         intake if input.state.id in ["{INTAKE}", "{NEXT_INTAKE}"]
-        destination := {{"kind":"agent"}} if not intake
+        destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fixed"}}]}} if not intake
         destination := {{"kind":"external_actor","actor":"tracer"}} if intake
     "#
         ),

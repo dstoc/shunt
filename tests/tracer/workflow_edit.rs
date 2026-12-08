@@ -10,7 +10,7 @@ const STARTER: &str = "66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d";
 const IMPORTED: &str = "10000000-0000-4000-8000-000000000020";
 const ROUTING: &str = r#"package shunt.routing
     destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task in ["actor","unaffected"]
-    destination := {"kind":"agent"} if not input.issue.task in ["actor","unaffected"]"#;
+    destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]} if not input.issue.task in ["actor","unaffected"]"#;
 
 fn read(url: &str, id: &str, revision: Option<u32>, key: &str) -> Response {
     let request = http()

@@ -227,7 +227,7 @@ fn routed_integration_reads_only_current_pr_pins_before_transition() {
     );
     assert!(!legacy.status().is_success());
     assert!(!legacy.text().unwrap().contains(new));
-    install(json!({"kind":"agent"}));
+    install(json!({"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]}));
     assert_eq!(
         denied(&workflow_path, integration.as_str(), 403),
         unauthorized
@@ -340,7 +340,7 @@ fn routed_pr_from_the_current_entry_survives_ci_attachment_but_not_pr_replacemen
         set_route(
             &instance,
             &format!(
-                "package shunt.routing\ndestination := {{\"kind\":\"agent\"}} if input.state.id == \"{implement}\"\ndestination := {target} if input.state.id == \"{check}\""
+                "package shunt.routing\ndestination := {{\"kind\":\"agent\",\"pairs\":[{{\"model\":\"local-command\",\"effort\":\"fixed\"}}]}} if input.state.id == \"{implement}\"\ndestination := {target} if input.state.id == \"{check}\""
             ),
         );
     };

@@ -121,7 +121,7 @@ policy() {
         --header @<(printf 'Authorization: Bearer %s\n' "$user_key") "$@" "$instance_url/v1/policy"
 }
 base=$(policy | jq -er .revision)
-jq -n --argjson base "$base" --arg source $'package shunt.routing\ndestination := {"kind":"agent"}' \
+jq -n --argjson base "$base" --arg source $'package shunt.routing\ndestination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]}' \
     '{base_revision: $base, source: $source}' |
     policy --request PUT --header 'Content-Type: application/json' --data-binary @- > /dev/null
 

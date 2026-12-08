@@ -1037,7 +1037,7 @@ fn human_routed_sibling_actions_require_current_route_and_pin_evidence() {
         json!(["complete"])
     );
     for route in [
-        json!({"kind":"agent"}),
+        json!({"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]}),
         json!({"kind":"external_actor","actor":"tracer"}),
     ] {
         policy(route);

@@ -133,7 +133,9 @@ fn verified_stop_releases_capacity_after_interruption() {
     let issues =
         ["first claim", "second claim", "third claim"].map(|task| named_new_issue(&instance, task));
     let show = |id: &str| instance.issue(&["show", id]);
-    wait_until(|| issues.iter().all(|id| show(id)["hold_reason"].is_null()));
+    wait_until_named("all issues routed before runner startup", || {
+        issues.iter().all(|id| show(id)["route"]["kind"] == "agent")
+    });
     let runner = agent_runner(
         &instance,
         r#"
@@ -189,7 +191,9 @@ fn verified_stop_releases_capacity_after_interruption() {
         assert_eq!(issue["strikes"], 0);
     }
     let next_id = named_new_issue(&instance, "take released capacity");
-    wait_until(|| show(&next_id)["hold_reason"].is_null());
+    wait_until_named("next issue routed while the slot is occupied", || {
+        show(&next_id)["route"]["kind"] == "agent"
+    });
     assert!(show(&next_id)["claim"].is_null());
     let ids: Vec<i32> = fs::read_to_string(&markers)
         .unwrap()
@@ -455,6 +459,14 @@ fn two_local_profiles(failure: Failure) {
     let root = TempDir::new().unwrap();
     let (_server, instance) = NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
+    instance.set_policy(
+        2,
+        r#"package shunt.routing
+destination := {"kind":"agent","pairs":[{"model":"fixture-a","effort":"high"}]} if input.issue.task == "parallel issue 1"
+destination := {"kind":"agent","pairs":[{"model":"fixture-b","effort":"low"}]} if input.issue.task == "parallel issue 2"
+destination := {"kind":"agent","pairs":[{"model":"fixture-a","effort":"high"},{"model":"fixture-b","effort":"low"}]} if input.issue.task == "parallel issue 3"
+"#,
+    );
     let a = json!({"model":"fixture-a","effort":"high"});
     let b = json!({"model":"fixture-b","effort":"low"});
     let set_pairs = |revision, pairs| {

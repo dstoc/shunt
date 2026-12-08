@@ -6,8 +6,15 @@
 use rusqlite::{OptionalExtension, Result, Row, Transaction, params};
 use serde_json::{Value, json};
 use shunt::claim_lifecycle::IssueStatus;
-use shunt_policy::{Destination, DestinationError, evaluate_destination};
+use shunt_policy::{Choice, Destination, DestinationError, evaluate_destination};
 use uuid::Uuid;
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredPair {
+    model: String,
+    effort: String,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct Observation {
@@ -97,6 +104,13 @@ pub(crate) struct Evaluated {
 }
 
 impl Evaluated {
+    pub(crate) fn is_agent(&self) -> bool {
+        matches!(
+            self.outcome,
+            Outcome::Destination(Destination::Agent { .. })
+        )
+    }
+
     pub(crate) fn issue(&self) -> Uuid {
         self.issue
     }
@@ -165,19 +179,64 @@ struct Stored {
     outcome: Outcome,
 }
 
+pub(crate) fn decode_pairs(raw: &str) -> std::result::Result<Vec<Choice>, String> {
+    let stored: Vec<StoredPair> = serde_json::from_str(raw).map_err(|err| err.to_string())?;
+    if stored.is_empty() {
+        return Err("empty routed agent pairs".into());
+    }
+    let mut pairs = Vec::with_capacity(stored.len());
+    for entry in stored {
+        if entry.model.trim().is_empty() || entry.effort.trim().is_empty() {
+            return Err("blank routed agent pair".into());
+        }
+        let choice = Choice {
+            model: entry.model,
+            effort: entry.effort,
+        };
+        if pairs.contains(&choice) {
+            return Err("duplicate routed agent pair".into());
+        }
+        pairs.push(choice);
+    }
+    Ok(pairs)
+}
+
+#[allow(dead_code)]
+pub(crate) fn verify(db: &rusqlite::Connection) -> anyhow::Result<()> {
+    let mut scan = db.prepare("SELECT pairs FROM agent_routes WHERE outcome='agent'")?;
+    let mut rows = scan.query([])?;
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(0)?;
+        decode_pairs(&raw)
+            .map_err(|reason| anyhow::anyhow!("invalid routed agent pairs: {reason}"))?;
+    }
+    Ok(())
+}
+
 fn stored(tx: &Transaction<'_>, issue: Uuid) -> Result<Option<Stored>> {
     tx.query_row(
         "SELECT issue_version,state_entry_version,project_id,workflow_id,state_id,workflow_revision,
-                policy_revision,decision_id,outcome,target
+                policy_revision,decision_id,outcome,target,pairs
          FROM agent_routes WHERE issue_id=?",
         [issue.to_string()],
         |row| {
-            let decision = row.get::<_, String>(7)?.parse().map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let decision = row
+                .get::<_, String>(7)?
+                .parse()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
             let kind: String = row.get(8)?;
             let outcome = match kind.as_str() {
-                "agent" => Outcome::Destination(Destination::Agent),
-                "external_actor" => Outcome::Destination(Destination::ExternalActor { actor: row.get(9)? }),
-                "user" => Outcome::Destination(Destination::User { user_id: row.get(9)? }),
+                "agent" => {
+                    let raw: String = row.get(10)?;
+                    let pairs = decode_pairs(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                    Outcome::Destination(Destination::Agent { pairs })
+                }
+                "external_actor" => Outcome::Destination(Destination::ExternalActor {
+                    actor: row.get(9)?,
+                }),
+                "user" => Outcome::Destination(Destination::User {
+                    user_id: row.get(9)?,
+                }),
                 "any_user" => Outcome::Destination(Destination::AnyUser),
                 "any_actor" => Outcome::Destination(Destination::AnyActor),
                 "undefined" => Outcome::Held(Hold::Undefined),
@@ -186,7 +245,11 @@ fn stored(tx: &Transaction<'_>, issue: Uuid) -> Result<Option<Stored>> {
                 "evaluation_failed" => Outcome::Held(Hold::EvaluationFailed),
                 _ => return Err(rusqlite::Error::InvalidQuery),
             };
-            Ok(Stored { observed: observation(row)?, decision, outcome })
+            Ok(Stored {
+                observed: observation(row)?,
+                decision,
+                outcome,
+            })
         },
     )
     .optional()
@@ -257,34 +320,60 @@ pub(crate) fn publish(
         return Ok(Published::Current(None));
     }
 
-    let (kind, target) = match &outcome {
-        Outcome::Destination(Destination::Agent) => ("agent", None),
-        Outcome::Destination(Destination::ExternalActor { actor }) => {
-            ("external_actor", Some(actor))
+    let (kind, target, pairs) = match &outcome {
+        Outcome::Destination(Destination::Agent { pairs }) => {
+            let stored: Vec<StoredPair> = pairs
+                .iter()
+                .map(|pair| StoredPair {
+                    model: pair.model.clone(),
+                    effort: pair.effort.clone(),
+                })
+                .collect();
+            (
+                "agent",
+                None,
+                Some(serde_json::to_string(&stored).map_err(|_| rusqlite::Error::InvalidQuery)?),
+            )
         }
-        Outcome::Destination(Destination::User { user_id }) => ("user", Some(user_id)),
-        Outcome::Destination(Destination::AnyUser) => ("any_user", None),
-        Outcome::Destination(Destination::AnyActor) => ("any_actor", None),
-        Outcome::Held(Hold::Undefined) => ("undefined", None),
-        Outcome::Held(Hold::Conflicting) => ("conflicting", None),
-        Outcome::Held(Hold::Invalid) => ("invalid", None),
-        Outcome::Held(Hold::EvaluationFailed) => ("evaluation_failed", None),
+        Outcome::Destination(Destination::ExternalActor { actor }) => {
+            ("external_actor", Some(actor), None)
+        }
+        Outcome::Destination(Destination::User { user_id }) => ("user", Some(user_id), None),
+        Outcome::Destination(Destination::AnyUser) => ("any_user", None, None),
+        Outcome::Destination(Destination::AnyActor) => ("any_actor", None, None),
+        Outcome::Held(Hold::Undefined) => ("undefined", None, None),
+        Outcome::Held(Hold::Conflicting) => ("conflicting", None, None),
+        Outcome::Held(Hold::Invalid) => ("invalid", None, None),
+        Outcome::Held(Hold::EvaluationFailed) => ("evaluation_failed", None, None),
         Outcome::Held(Hold::MissingPolicy | Hold::Pending) => {
             return Err(rusqlite::Error::InvalidQuery);
         }
     };
     let decision = Uuid::new_v4();
     tx.execute(
-        "INSERT INTO agent_routes VALUES (?,?,?,?,?,?,?,?,?,?,?)
+        "INSERT INTO agent_routes(
+             issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
+             workflow_revision,policy_revision,decision_id,outcome,target,pairs
+         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(issue_id) DO UPDATE SET
              issue_version=excluded.issue_version,state_entry_version=excluded.state_entry_version,
              project_id=excluded.project_id,workflow_id=excluded.workflow_id,state_id=excluded.state_id,
              workflow_revision=excluded.workflow_revision,policy_revision=excluded.policy_revision,
-             decision_id=excluded.decision_id,outcome=excluded.outcome,target=excluded.target",
+             decision_id=excluded.decision_id,outcome=excluded.outcome,target=excluded.target,
+             pairs=excluded.pairs",
         params![
-            issue.to_string(), observed.issue_version, observed.state_entry_version, observed.project_id,
-            observed.workflow_id, observed.state_id, observed.workflow_revision, observed.policy_revision,
-            decision.to_string(), kind, target,
+            issue.to_string(),
+            observed.issue_version,
+            observed.state_entry_version,
+            observed.project_id,
+            observed.workflow_id,
+            observed.state_id,
+            observed.workflow_revision,
+            observed.policy_revision,
+            decision.to_string(),
+            kind,
+            target,
+            pairs,
         ],
     )?;
     let next = Stored {

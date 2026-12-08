@@ -541,7 +541,10 @@ impl Store {
                 request.to_string(), workflow, state, project, group,
                 runner_user, credential.generation],
         )?;
-        run_event(&tx, "agent_registered", &runner, &id.to_string())?;
+        tx.execute(
+            "INSERT INTO activity(kind,actor,run_id,timestamp) VALUES('agent_registered',?,?,?)",
+            params![runner, id.to_string(), now],
+        )?;
         let (project, workflow, state) = assignment_names(&tx, project, state, workflow_revision)?;
         tx.commit()?;
         Ok(Assignment {
@@ -723,6 +726,7 @@ impl Store {
         request: ClaimRequest,
         pickup: impl FnOnce(&Transaction<'_>, ClaimPickup<'_>) -> Result<Option<Uuid>>,
     ) -> Result<Uuid> {
+        let now = (self.clock)();
         self.agent_transaction(run, key, execution, |tx, run| {
             let issue = request.issue.to_string();
             execution_access::require_run_consent(tx, run, &issue)?;
@@ -759,7 +763,7 @@ impl Store {
                 "INSERT INTO claims(id,run_id,issue_id,state_entry,observed_version,request_id,route_observation) VALUES(?,?,?,?,?,?,?)",
                 params![id.to_string(), run, issue, entry, request.version, request.request.to_string(), route.map(|id| id.to_string())],
             )?;
-            claim_event(tx, "issue_claimed", &id.to_string())?;
+            claim_event_at(tx, "issue_claimed", &id.to_string(), None, Some(now))?;
             if super::agent_routes::withdraw(tx, request.issue)?.is_some() {
                 event(tx, "route_exited", "server", &issue, Some(run))?;
             }
@@ -1099,10 +1103,20 @@ pub(super) fn claim_event_as(
     claim: &str,
     actor: Option<&str>,
 ) -> Result<()> {
+    claim_event_at(tx, kind, claim, actor, None)
+}
+
+fn claim_event_at(
+    tx: &Transaction<'_>,
+    kind: &str,
+    claim: &str,
+    actor: Option<&str>,
+    timestamp: Option<i64>,
+) -> Result<()> {
     tx.execute(
-        "INSERT INTO activity(kind, actor, issue_id, run_id, claim_id, workflow_state, issue_version)
-         SELECT ?1,coalesce(?3,c.run_id),c.issue_id,c.run_id,c.id,i.workflow_state,i.version FROM claims c
-         JOIN issues i ON i.id=c.issue_id WHERE c.id=?2", params![kind,claim,actor],
+        "INSERT INTO activity(kind, actor, issue_id, run_id, claim_id, workflow_state, issue_version, timestamp)
+         SELECT ?1,coalesce(?3,c.run_id),c.issue_id,c.run_id,c.id,i.workflow_state,i.version,coalesce(?4,unixepoch()) FROM claims c
+         JOIN issues i ON i.id=c.issue_id WHERE c.id=?2", params![kind,claim,actor,timestamp],
     )?;
     Ok(())
 }

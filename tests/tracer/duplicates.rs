@@ -166,10 +166,11 @@ fn duplicate_chain_edits_commit_one_scoped_projection_per_changed_issue() {
         current["version"] == expected_version
             && blockers.len() == 2
             && blockers.iter().all(|blocker| blocker["complete"] == true)
-            && current["hold_reason"].is_null()
+            && current["route"]["kind"] == "agent"
     });
     let done = named_view(&named, &d);
-    assert_eq!(done["status"], "waiting");
+    assert_eq!(done["effective_status"], "ready");
+    assert_eq!(done["pickup_hold_reason"], "agent_pair_unavailable");
     let events = named_activity(&named, &d, cursor);
     assert_eq!(events.len(), 2);
     assert_eq!(events[0]["kind"], "blocker_completed");

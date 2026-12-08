@@ -235,7 +235,7 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
         let instance = scoped(&url, id);
         http().put(format!("{instance}/v1/policy"))
             .bearer_auth(owner)
-            .json(&json!({"base_revision":1,"source":"package shunt.routing\ndestination := {\"kind\":\"agent\"}"}))
+            .json(&json!({"base_revision":1,"source":"package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}"}))
             .send().unwrap().error_for_status().unwrap();
         let project = json_response(get(
             &format!("{instance}/v1/projects/default/pickup"),
@@ -262,6 +262,24 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
     let mut stream = open(&url);
     let beta_offer = frame(&mut stream);
     assert_eq!(beta_offer["instance_id"], "beta");
+    // Wait for the next availability tick so the two wall-clock ages are distinct.
+    assert_eq!(frame(&mut stream)["instance_id"], "beta");
+    // Observe a genuine offer in each instance without relying on offer rotation.
+    // Pause only beta pickup long enough for alpha to become the next candidate.
+    let beta_pickup = |revision, paused| {
+        http()
+            .put(format!(
+                "{}/v1/projects/default/pickup",
+                scoped(&url, "beta")
+            ))
+            .bearer_auth(owner)
+            .json(&json!({"base_revision":revision,"paused":paused}))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+    };
+    beta_pickup(1, true);
     let alpha_issue = new_issue(&url, owner, "alpha");
     assert_eq!(alpha_issue["number"], beta_issue["number"]);
     let issue_in = |instance: &str| {
@@ -285,6 +303,16 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
             break offer;
         }
     };
+    beta_pickup(2, false);
+    // The older issue is in beta, not the lexicographically first instance.
+    // Discard frames that may already have been in flight when pickup resumed.
+    let oldest = (0..3)
+        .map(|_| frame(&mut stream))
+        .any(|offer| offer["instance_id"] == "beta");
+    assert!(
+        oldest,
+        "the oldest eligible instance did not regain priority"
+    );
     let alpha_request = Uuid::new_v4();
     let beta_request = Uuid::new_v4();
     let ready = std::sync::Barrier::new(2);
@@ -320,7 +348,16 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
             )
         };
     assert_eq!(refused.status(), StatusCode::CONFLICT);
-    assert!(refused.text().unwrap().contains("runner slot is occupied"));
+    let reason = refused.text().unwrap();
+    assert!(
+        reason.contains("runner slot is occupied")
+            || reason.contains("another project now has the next pickup offer"),
+        "{reason}"
+    );
+    // With the first assignment committed the common slot itself must block the sibling.
+    let occupied = register(&url, Uuid::new_v4(), losing_offer);
+    assert_eq!(occupied.status(), StatusCode::CONFLICT);
+    assert!(occupied.text().unwrap().contains("runner slot is occupied"));
     let assignment = json_response(assignment);
     assert_eq!(
         json_response(register(&url, request, winning_offer)),
@@ -527,18 +564,28 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
     assert!(stop(execution).status().is_success());
     assert_eq!(holds(&url), json!([]));
 
-    // The original instance is still held. The matching stop alone releases
-    // its charge so its independently activated sibling may run.
-    let mut stream = open(&url);
-    let offer = frame(&mut stream);
-    assert_eq!(offer["instance_id"], sibling_id);
-    // Probe the held scope with the current connection generation while
-    // capacity is free, so a stale session or the slot limit cannot mask it.
+    // With the old charge cleared, probe only the held instance. Otherwise the
+    // sibling's valid offer can win the global comparison before the hold check.
+    let mut held_only = declaration.clone();
+    held_only["enabled_agents"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|scope| scope["instance_id"] == winner_id);
+    let held_stream = connect_work(&url, RUNNER, &held_only, WAIT)
+        .error_for_status()
+        .unwrap();
     let mut held_offer = winning_offer.clone();
-    held_offer["generation"] = offer["generation"].clone();
+    held_offer["generation"] = json!(super::declarations::generation(&held_stream));
     let held_launch = register(&url, Uuid::new_v4(), &held_offer);
     assert_eq!(held_launch.status(), StatusCode::CONFLICT);
     assert_eq!(held_launch.text().unwrap(), "dispatch held after restore");
+    drop(held_stream);
+
+    // The matching stop released the charge, so the activated sibling can run
+    // even while the original instance remains held.
+    let mut stream = open(&url);
+    let offer = frame(&mut stream);
+    assert_eq!(offer["instance_id"], sibling_id);
     let assignment = json_response(register(&url, Uuid::new_v4(), &offer));
     let complete = |instance: &str, run: &str, key: &str, execution: Uuid| {
         let before = show(&url, instance);
@@ -1270,7 +1317,7 @@ impl NamedInstance {
         super::register_fixture_runner_as(&self.origin, &self.owner, RUNNER).unwrap();
         self.set_policy(
             1,
-            "package shunt.routing\ndestination := {\"kind\":\"agent\"}",
+            "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}",
         );
     }
 

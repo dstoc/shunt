@@ -17,6 +17,35 @@ fn received(response: Response) -> Value {
     response.error_for_status().unwrap().json().unwrap()
 }
 
+// The two runners are testing independent work, not a second launch for work
+// the first runner can already claim.
+fn peer_work(instance: &NamedInstance, title: &str) {
+    let scope = instance.default_scope();
+    let projects = format!("{}/v1/projects", instance.url);
+    received(post(
+        &projects,
+        &instance.owner,
+        json!({
+            "id":"peer", "name":"Peer", "workflow_id":scope.workflow,
+            "workflow_revision":shunt::workflow::WORKFLOW_REVISION,
+        }),
+    ));
+    let pairs = format!("{projects}/peer/states/{}/agent-pairs", scope.state);
+    received(
+        http()
+            .put(pairs)
+            .bearer_auth(&instance.owner)
+            .json(&json!({"base_revision":0,"pairs":[shunt::protocol::FIXED_CHOICE]}))
+            .send()
+            .unwrap(),
+    );
+    received(post(
+        &format!("{projects}/peer/issues"),
+        &instance.owner,
+        json!({"title":title,"request_id":Uuid::new_v4()}),
+    ));
+}
+
 #[test]
 fn distinct_runner_streams_and_stop_holds_survive_restore() {
     const NAME: &str = "second runner";
@@ -70,26 +99,31 @@ fn distinct_runner_streams_and_stop_holds_survive_restore() {
         StatusCode::FORBIDDEN
     );
 
-    for n in 0..3 {
+    for n in 0..2 {
         instance.issue(&["create", "--title", &format!("independent runner work {n}")]);
     }
+    peer_work(&instance, "independent runner work 2");
     let declaration = instance.default_declaration();
-    let open = |url: &str, key: &str| {
+    let mut peer_declaration = declaration.clone();
+    peer_declaration["enabled_agents"][0]["project_id"] = json!("peer");
+    let open = |url: &str, key: &str, declaration: &Value| {
         BufReader::new(
-            connect_work(url, key, &declaration, WAIT)
+            connect_work(url, key, declaration, WAIT)
                 .error_for_status()
                 .unwrap(),
         )
     };
-    let mut first = open(url, RUNNER);
+    let mut first = open(url, RUNNER, &declaration);
     let first_generation = generation(first.get_ref());
-    let mut second = open(url, &second_key);
+    let mut second = open(url, &second_key, &peer_declaration);
     let second_generation = generation(second.get_ref());
     let obsolete_offer = frame(&mut first);
     let second_offer = frame(&mut second);
+    assert_eq!(second_offer["project_id"], "peer");
     assert_ne!(first_generation, second_generation);
-    let mut replacement = open(url, RUNNER);
+    let mut replacement = open(url, RUNNER, &declaration);
     let first_offer = frame(&mut replacement);
+    assert_eq!(first_offer["project_id"], "default");
     let first_generation = generation(replacement.get_ref());
 
     let reserve = |key: &str, offer: Value| {
@@ -103,7 +137,7 @@ fn distinct_runner_streams_and_stop_holds_survive_restore() {
         reserve(&second_key, first_offer.clone()).status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    let mut decl2 = declaration.clone();
+    let mut decl2 = peer_declaration.clone();
     decl2["sequence"] = json!(2);
     assert_eq!(replace(url, &second_key, first_generation, &decl2), 409);
     assert_eq!(replace(url, &second_key, second_generation, &decl2), 204);
@@ -267,9 +301,9 @@ fn two_local_daemons_hold_and_finish_work_at_the_same_time() {
     ))["id"]
         .clone();
     instance.issue(&["create", "--title", "first daemon"]);
-    instance.issue(&["create", "--title", "second daemon"]);
+    peer_work(&instance, "second daemon");
 
-    let launch = |key: &str, marker: &Path, release: &Path| {
+    let launch = |key: &str, project: &str, marker: &Path, release: &Path| {
         let script = r#"
             cat >/dev/null
             candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
@@ -282,9 +316,9 @@ fn two_local_daemons_hold_and_finish_work_at_the_same_time() {
             "$SHUNT_AGENT_CLI" issue transition "$issue" complete --base-version "$version" --workflow-revision 2 >/dev/null
         "#;
         Daemon(Process(
-            instance
-                .runner(url)
+            runner_command(url)
                 .env("SHUNT_API_KEY", key)
+                .args(["--enable-agent", project])
                 .process_group(0)
                 .args(["--", "/bin/sh", "-ec", script, "fixture"])
                 .arg(marker)
@@ -298,9 +332,9 @@ fn two_local_daemons_hold_and_finish_work_at_the_same_time() {
     let a_release = root.join("a-release");
     let b_marker = root.join("b-live");
     let b_release = root.join("b-release");
-    let _a = launch(RUNNER, &a_marker, &a_release);
+    let _a = launch(RUNNER, "work/default", &a_marker, &a_release);
     wait_until_named("first daemon claims work", || a_marker.exists());
-    let _b = launch(&b_key, &b_marker, &b_release);
+    let _b = launch(&b_key, "work/peer", &b_marker, &b_release);
     wait_until_named("second daemon independently claims work", || {
         b_marker.exists()
     });

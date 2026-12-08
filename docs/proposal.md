@@ -230,15 +230,15 @@ The instance has at most one active Rego routing policy for all its projects. Th
 | Part | Behavior |
 | --- | --- |
 | Inputs | Supply a consistent view of the issue and its routing-relevant fields, including `input.project.id`, `input.workflow.id`, `input.state.id`, `input.issue.labels`, and `input.issue.metadata`. Evaluate against an observed issue version, workflow definition revision, and routing program revision. |
-| Result | Accept one destination object from `data.shunt.routing.destination`. The `kind` is `agent`, `external_actor` with an `actor` name, `user` with a `user_id` for a specific user, `any_user` for any eligible user, or `any_actor` for any eligible user or external actor. The agent destination refers to the issue's own project and state. |
+| Result | Accept one destination object from `data.shunt.routing.destination`. The `kind` is `agent` with a nonempty ordered `pairs` list of `{"model": ..., "effort": ...}` objects, `external_actor` with an `actor` name, `user` with a `user_id` for a specific user, `any_user` for any eligible user, or `any_actor` for any eligible user or external actor. The agent destination refers to the issue's own project and state. |
 | Missing program, pending evaluation, or invalid result | Keep the issue `ready` and expose the applicable routing hold separately. Withhold normal pickup until there is a current, valid result. Expose undefined results, conflicting results, invalid destination objects, and evaluation failures as routing holds. |
 | Routed issue | Include the issue in the matching authorized queue. Runner capacity, runner consent, and the project’s allowed model and effort pairs are checked separately for agent pickup. |
 
 Require the instance owner's direct-user key to install, replace, or remove the policy. Treat the policy as trusted operator code and evaluate it in the Shunt server process without a sandbox. Compile a replacement before activating its revision. Evaluate the program when an issue becomes ready, when a program-visible input changes, and when the program is installed or replaced. Publish a result only if its inputs and revisions are still current. Removing the program withdraws routes for ready issues. When a route changes or becomes unavailable, record the effective queue change in instance activity so subscribers can observe queue entry and exit.
 
-Check the current route in the same transaction as an agent claim or a normal actor action. A valid route identifies which queue may act. The caller still needs the workflow and key permissions for the action. Recheck the observed route when an actor acts, including when a program edit changes the destination without changing the issue. An existing claim keeps its authority until it is released, revoked, or expired. Members can revoke a claim directly. A member or an external actor explicitly authorized for direct issue moves can use a separate audited action to change an issue's workflow or state.
+Check the current route in the same transaction as an agent claim or a normal actor action. A valid route identifies which queue may act, and for agents, which model and effort pairs may launch and claim the issue. List order in `pairs` is a launch preference; an existing run using any listed and state-allowed pair can claim. Changing the pair list alone does not revoke an existing claim or break replay of a committed claim receipt. The caller still needs the workflow and key permissions for the action. Recheck the observed route when an actor acts or an agent claims, including when a program edit changes the destination or pair list without changing the issue version. An existing claim keeps its authority until it is released, revoked, or expired. Members can revoke a claim directly. A member or an external actor explicitly authorized for direct issue moves can use a separate audited action to change an issue's workflow or state.
 
-Blocked, parked, quarantined, backlog, and terminal issues stay out of normal pickup queues. Issues in archived projects stay out of both agent and actor work queues. In a paused, unarchived project, authorized actor work remains available. Explicit authorized actions such as approval, backlog activation, resume, and reopening can make an issue ready again. Model and effort belong to the agent run and are chosen at launch.
+Blocked, parked, quarantined, backlog, and terminal issues stay out of normal pickup queues. Issues in archived projects stay out of both agent and actor work queues. In a paused, unarchived project, authorized actor work remains available. Explicit authorized actions such as approval, backlog activation, resume, and reopening can make an issue ready again. Model and effort belong to the agent run and are chosen at launch from the first routed pair allowed by the workflow state and offered by a free profile on the requesting runner.
 
 #### Rego example
 
@@ -249,7 +249,13 @@ package shunt.routing
 
 import rego.v1
 
-destination := {"kind": "agent"} if {
+destination := {
+    "kind": "agent",
+    "pairs": [
+        {"model": "astra", "effort": "high"},
+        {"model": "sol", "effort": "medium"},
+    ],
+} if {
     input.project.id == "project-shunt"
     input.state.id == "state-implement"
 }
@@ -277,13 +283,15 @@ A state agent works in one project and one workflow state. It can hold several i
 
 ### Model and effort configuration
 
-Each project maps the shared workflow state IDs it uses to sets of allowed model and effort pairs. For example, Implement may allow `(sol, xhigh)` and `(neon, medium)`. The map governs top-level agent sessions. Agents choose their own subagents using the guidance they receive. A config change applies to new launches and claims. An agent whose pair is removed can finish existing claims, then exits when it has no claimable work.
+Each project maps the shared workflow state IDs it uses to sets of allowed model and effort pairs. For example, Implement may allow `(sol, xhigh)` and `(neon, medium)`. That project setting acts as a hard limit alongside the issue route's ordered `pairs` list. The map governs top-level agent sessions. Agents choose their own subagents using the guidance they receive. A config change applies to new launches and claims. An agent whose pair is removed can finish existing claims, then exits when it has no claimable work.
 
 ### Queue and claims
 
-The runner watches for work routed to agents that its configured agents could claim. When eligible work appears, it can start one or more agents within its limits. A work notification conveys availability. Claims begin when agents themselves select and request specific issues. The CLI presents candidates in FIFO order by default. Agents can choose any claimable issue.
+The runner watches for work routed to agents that its configured agents could claim. When eligible work appears, it can start one or more agents within its limits. A work notification conveys availability. Claims begin when agents themselves select and request specific issues. The CLI presents candidates in FIFO order by default, filtered to issues the run's pair can claim. Agents can choose any claimable issue.
 
-A claim transaction checks that the agent is live, the issue is still ready in the agent’s project and state with a current agent destination, the runner and project permit pickup, the project accepts new work, the model and effort pair remains allowed, the runner owner's consent covers the issue, capacity is available, and no claim already exists. Bind the claim to the issue’s state entry and record the observed issue version. Concurrent requests for the same issue can commit only one live claim. A replay of a committed request returns the recorded outcome.
+When a runner has a free slot, prefer the oldest launch-eligible issue that no reserved or active run can claim; otherwise choose the oldest covered issue. Break equal waiting times by issue ID across the requesting runner’s eligible scopes. Select the first allowed pair in the issue’s ordered list that a free profile on that runner can serve; never wait for another runner. Reservation gives each run five minutes to make a first claim. Each new successful claim restarts a five-minute quiet period for that run’s compatible work. Neither window delays claims, a receipt replay does not extend it, and neither applies to issues the run could not claim. Recheck eligibility and pacing when reserving, without binding the launch to an issue.
+
+A claim transaction checks that the agent is live, the issue is still ready in the agent’s project and state with a current agent destination whose `pairs` list includes the run's recorded pair, the runner and project permit pickup, the project accepts new work, the model and effort pair remains allowed, the runner owner's consent covers the issue, capacity is available, and no claim already exists. Bind the claim to the issue’s state entry and record the observed issue version. Concurrent requests for the same issue can commit only one live claim. A replay of a committed request returns the recorded outcome.
 
 #### Claim outcomes
 
@@ -451,7 +459,7 @@ This register defines the product boundary. Keep it current when adopting a Tine
 | Hosted execution | Managed runner fleets, server-managed runner installation, upgrades, or provider accounts | Users operate their runners and executors. |
 | Session continuation | Provider-session resume, retained workspaces for continuing an earlier attempt | Checkout at agent launch, reusable across that agent’s claims, with durable issue history and reconnect. |
 | Run authority | Project-scoped and workspace-wide administrative runs | Project-scoped agent identity, claim-scoped issue updates, and limited project-wide actions. |
-| Execution and model selection | Manual issue dispatch, per-issue runner or model pins, per-issue model and effort routing, fixed harness types, and ordering enforced by the server | The program selects a destination. State agents select issues. Projects configure allowed model and effort pairs. |
+| Execution and model selection | Manual issue dispatch, per-issue runner pins, fixed harness types, and server-enforced agent claim ordering | The routing program ranks model and effort pairs for an issue within the project’s state allowlist. Agents choose which eligible issues to claim. |
 | User and organization product | Organizations, invitation workflows, configurable member roles and per-project member grants, interactive browser accounts/sessions, OAuth/SSO, collaborative issue transfer | Direct-user and named integration keys, instance access grants, issue-level runner consent, and limited key capabilities. |
 | Publication and distribution | Workflow marketplace, marketplace publication and moderation, hosted libraries, hosted package installation, built-in project starters | Manage named workflows and context records through Shunt’s API. |
 | Issue scheduling | Built-in recurring issue creation, schedule management, and manual schedule triggers | An external scheduler can create ordinary issues and take authorized workflow actions through the API. |

@@ -46,6 +46,51 @@ pub(super) fn accepts_any(
     }))
 }
 
+pub(super) enum RouteStateAllowance {
+    Unconfigured,
+    Disabled,
+    NoneAllowed,
+    Allowed(Vec<Pair>),
+}
+
+pub(super) fn allowed_pairs(db: &Connection, project: &str, state: &str) -> Result<Vec<Pair>> {
+    Ok(read(db, project, state)?.pairs.unwrap_or_default())
+}
+
+pub(super) fn allowed_route_pairs(
+    db: &Connection,
+    project: &str,
+    state: &str,
+    route_pairs: &[shunt_policy::Choice],
+) -> Result<RouteStateAllowance> {
+    let setting = read(db, project, state)?;
+    let Some(allowed) = setting.pairs else {
+        return Ok(RouteStateAllowance::Unconfigured);
+    };
+    if allowed.is_empty() {
+        return Ok(RouteStateAllowance::Disabled);
+    }
+    let filtered: Vec<_> = route_pairs
+        .iter()
+        .filter(|choice| {
+            let candidate = ModelEffort {
+                model: &choice.model,
+                effort: &choice.effort,
+            };
+            allowed.iter().any(|pair| pair.borrowed() == candidate)
+        })
+        .map(|choice| Pair {
+            model: choice.model.clone(),
+            effort: choice.effort.clone(),
+        })
+        .collect();
+    if filtered.is_empty() {
+        Ok(RouteStateAllowance::NoneAllowed)
+    } else {
+        Ok(RouteStateAllowance::Allowed(filtered))
+    }
+}
+
 const MAX_PAIRS: usize = 16;
 const MAX_PART_BYTES: usize = 64;
 
@@ -59,7 +104,7 @@ fn valid(pairs: &[ModelEffort<'_>]) -> bool {
         })
 }
 
-#[derive(serde::Deserialize, serde::Serialize, ts_rs::TS)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Pair {
     pub(crate) model: String,
@@ -67,7 +112,7 @@ pub(crate) struct Pair {
 }
 
 impl Pair {
-    fn borrowed(&self) -> ModelEffort<'_> {
+    pub(super) fn borrowed(&self) -> ModelEffort<'_> {
         ModelEffort {
             model: &self.model,
             effort: &self.effort,
@@ -195,6 +240,7 @@ fn read(db: &Connection, project: &str, state: &str) -> Result<Setting> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn hold(
     db: &Connection,
     project: &str,
@@ -324,7 +370,7 @@ mod tests {
             USER,
             ReplacePolicy {
                 base_revision: 1,
-                source: "package shunt.routing\ndestination := {\"kind\":\"agent\"}".into(),
+                source: "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}".into(),
             },
         )?;
         while let Some(work) = store.next_destination(PROJECT)? {
@@ -542,7 +588,7 @@ mod tests {
             USER,
             ReplacePolicy {
                 base_revision: 1,
-                source: "package shunt.routing\ndestination := {\"kind\":\"agent\"}".into(),
+                source: "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"},{\"model\":\"local-command\",\"effort\":\"fixture-other\"}]}".into(),
             },
         )?;
         for project in [PROJECT, "ops"] {

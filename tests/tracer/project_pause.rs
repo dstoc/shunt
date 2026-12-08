@@ -261,7 +261,7 @@ fn project_pause_fences_fresh_operations_and_preserves_exact_replay() {
     let integration = named_actor(&instance, root.path());
     instance.set_policy(2, r#"package shunt.routing
        destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task == "external work"
-       destination := {"kind":"agent"} if input.issue.task != "external work""#);
+       destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]} if input.issue.task != "external work""#);
     let metadata = project(&instance, &["show"]);
     assert_eq!(metadata["project_id"], "default");
     assert_eq!(metadata["name"], metadata["project_id"]);

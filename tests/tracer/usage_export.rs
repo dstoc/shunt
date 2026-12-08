@@ -35,7 +35,7 @@ fn route_agent(instance: &NamedInstance, condition: &str) {
         .unwrap()["revision"]
         .clone();
     let source = format!(
-        "package shunt.routing\ndestination := {{\"kind\":\"agent\"}} if {{ {condition} }}"
+        "package shunt.routing\ndestination := {{\"kind\":\"agent\",\"pairs\":[{{\"model\":\"local-command\",\"effort\":\"fixed\"}}]}} if {{ {condition} }}"
     );
     http()
         .put(route)

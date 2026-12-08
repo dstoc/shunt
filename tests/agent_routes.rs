@@ -29,6 +29,10 @@ const WORKFLOW: &str = "30000000-0000-4000-8000-000000000001";
 const STATE: &str = "30000000-0000-4000-8000-000000000002";
 
 fn source() -> String {
+    source_with_pairs(r#"[{"model":"astra","effort":"high"},{"model":"sol","effort":"medium"}]"#)
+}
+
+fn source_with_pairs(pairs_json: &str) -> String {
     format!(
         r#"package shunt.routing
 
@@ -39,7 +43,7 @@ destination := {{"kind":"external_actor","actor":"ci"}} if {{
     "ci" in input.issue.labels
 }}
 
-destination := {{"kind":"agent"}} if {{
+destination := {{"kind":"agent","pairs":{pairs_json}}} if {{
     input.project.id == "{PROJECT}"
     input.workflow.id == "{WORKFLOW}"
     input.state.id == "{STATE}"
@@ -47,6 +51,21 @@ destination := {{"kind":"agent"}} if {{
 }}
 "#
     )
+}
+
+fn expected_agent_destination() -> Destination {
+    Destination::Agent {
+        pairs: vec![
+            shunt_policy::Choice {
+                model: "astra".into(),
+                effort: "high".into(),
+            },
+            shunt_policy::Choice {
+                model: "sol".into(),
+                effort: "medium".into(),
+            },
+        ],
+    }
 }
 
 fn fixture() -> (Connection, Uuid, Uuid) {
@@ -132,7 +151,9 @@ fn same_state_issues_have_distinct_routes_and_only_current_decisions_can_act() {
     policy(&db, 1, &source());
     let agent = work(&mut db, a, false);
     assert_eq!(agent.issue(), a);
+    assert!(agent.is_agent());
     let external = work(&mut db, b, true);
+    assert!(!external.is_agent());
     let tx = db.transaction().unwrap();
     assert!(matches!(
         publish(&tx, PROJECT, Ready, agent).unwrap(),
@@ -144,7 +165,7 @@ fn same_state_issues_have_distinct_routes_and_only_current_decisions_can_act() {
     ));
     let (a_decision, a_destination) = route(&tx, a);
     let (b_decision, b_destination) = route(&tx, b);
-    assert_eq!(a_destination, Destination::Agent);
+    assert_eq!(a_destination, expected_agent_destination());
     assert_eq!(
         b_destination,
         Destination::ExternalActor { actor: "ci".into() }
@@ -160,6 +181,7 @@ fn same_state_issues_have_distinct_routes_and_only_current_decisions_can_act() {
         None
     );
     tx.commit().unwrap();
+    verify(&db).unwrap();
 }
 
 #[test]
@@ -215,7 +237,7 @@ fn publication_fences_issue_input_entry_workflow_and_policy_races() {
 }
 
 #[test]
-fn replay_keeps_identity_and_same_membership_refresh_is_silent() {
+fn replay_keeps_identity_and_pair_reordering_publishes_a_new_decision() {
     let (mut db, issue, _) = fixture();
     let program = source();
     policy(&db, 1, &program);
@@ -251,9 +273,44 @@ fn replay_keeps_identity_and_same_membership_refresh_is_silent() {
     assert_eq!(check(&tx, issue, PROJECT, Ready, old).unwrap(), None);
     assert_eq!(
         check(&tx, issue, PROJECT, Ready, new).unwrap(),
-        Some(Destination::Agent)
+        Some(expected_agent_destination())
     );
     tx.commit().unwrap();
+
+    let reordered = source_with_pairs(
+        r#"[{"model":"sol","effort":"medium"},{"model":"astra","effort":"high"}]"#,
+    );
+    policy(&db, 3, &reordered);
+    let evaluation = work(&mut db, issue, false);
+    let tx = db.transaction().unwrap();
+    let Published::Current(Some(change)) = publish(&tx, PROJECT, Ready, evaluation).unwrap() else {
+        panic!("expected pair reorder to emit membership change");
+    };
+    assert_eq!(
+        change.before.as_ref().unwrap().destination,
+        expected_agent_destination()
+    );
+    let expected_reordered = Destination::Agent {
+        pairs: vec![
+            shunt_policy::Choice {
+                model: "sol".into(),
+                effort: "medium".into(),
+            },
+            shunt_policy::Choice {
+                model: "astra".into(),
+                effort: "high".into(),
+            },
+        ],
+    };
+    assert_eq!(
+        change.after.as_ref().unwrap().destination,
+        expected_reordered
+    );
+    let (reordered_id, stored_dest) = route(&tx, issue);
+    assert_ne!(reordered_id, new);
+    assert_eq!(stored_dest, expected_reordered);
+    tx.commit().unwrap();
+    verify(&db).unwrap();
 }
 
 #[test]
@@ -286,7 +343,10 @@ fn missing_and_invalid_policy_hold_ready_issues_and_withdraw_membership_once() {
     );
     assert_eq!(check(&tx, issue, PROJECT, Ready, old).unwrap(), None);
     let exit = withdraw(&tx, issue).unwrap().unwrap();
-    assert_eq!(exit.before.unwrap().destination, Destination::Agent);
+    assert_eq!(
+        exit.before.unwrap().destination,
+        expected_agent_destination()
+    );
     assert_eq!(exit.after, None);
     assert_eq!(withdraw(&tx, issue).unwrap(), None);
     policy(&tx, 2, "package shunt.routing\ndestination := false");
