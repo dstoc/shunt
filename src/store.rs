@@ -21,6 +21,7 @@ mod guidance;
 pub(crate) mod instance_configuration;
 pub(crate) mod integration_keys;
 pub(crate) mod integration_reads;
+pub(crate) mod issue_changes;
 pub(crate) mod issue_labels;
 mod issue_metadata;
 pub(crate) mod issue_parking;
@@ -110,7 +111,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 const RUNNER_ID: &str = "11111111-1111-4111-8111-111111111111";
-pub(crate) const SCHEMA_VERSION: u32 = 89;
+pub(crate) const SCHEMA_VERSION: u32 = 90;
 
 #[cfg(test)]
 enum RunAccess {

@@ -205,7 +205,9 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
         .unwrap()
         .to_owned();
     let workflow = format!("/v1/integration/projects/default/issues/{issue}/workflow");
-    let issue_activity = format!("/v1/issues/{issue}/activity");
+    let legacy_issue_activity = format!("/v1/issues/{issue}/activity");
+    assert_eq!(get(url, &legacy_issue_activity, &old).status(), 403);
+    let issue_activity = format!("/v1/projects/default/issues/{issue}/activity");
     let qualified = format!("/v1/projects/{project}/activity");
     assert_eq!(get(url, &workflow, &old).status(), 200);
     let (mut issue_stream, _) = read_sse(get(url, &issue_activity, &old));

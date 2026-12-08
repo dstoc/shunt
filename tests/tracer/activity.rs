@@ -69,7 +69,8 @@ fn scoped_subscriber_preserves_related_blocker_event_and_causal_sequence() {
             .unwrap()
             .to_owned();
     let route = format!("{url}/v1/issues/{dependent}/activity");
-    let mut follower = stream_as(&format!("{route}?snapshot=true"), &actor);
+    assert_eq!(read(&route, &actor).status(), 403);
+    let mut follower = stream_as(&format!("{route}?snapshot=true"), &named.owner);
     let snapshot = frame(&mut follower);
     assert_eq!(snapshot["issue"]["version"], 1);
     let high_water = snapshot["high_water"].as_i64().unwrap();
@@ -94,7 +95,7 @@ fn scoped_subscriber_preserves_related_blocker_event_and_causal_sequence() {
     let url = &named.url;
     let mut history = stream_as(
         &format!("{url}/v1/issues/{dependent}/activity?after={high_water}"),
-        &actor,
+        &named.owner,
     );
     assert_eq!(frame(&mut history)["type"], "opened");
     let replay = frame(&mut history);
@@ -107,7 +108,7 @@ fn scoped_subscriber_preserves_related_blocker_event_and_causal_sequence() {
                 "{url}/v1/issues/{dependent}/activity?after={}",
                 high_water + 1
             ),
-            &actor
+            &named.owner
         )
         .status(),
         409
@@ -120,7 +121,7 @@ fn scoped_subscriber_preserves_related_blocker_event_and_causal_sequence() {
         assert_eq!(
             read(
                 &format!("{url}/v1/issues/{dependent}/activity?{query}"),
-                &actor
+                &named.owner
             )
             .status(),
             status
@@ -129,7 +130,7 @@ fn scoped_subscriber_preserves_related_blocker_event_and_causal_sequence() {
     let seq = related["sequence"].as_i64().unwrap();
     let mut parent = stream_as(
         &format!("{url}/v1/issues/{blocker}/activity?after={}", seq - 1),
-        &actor,
+        &named.owner,
     );
     assert_eq!(frame(&mut parent)["type"], "opened");
     let causal = frame(&mut parent);
@@ -141,7 +142,6 @@ fn scoped_subscriber_preserves_related_blocker_event_and_causal_sequence() {
 fn bounded_replay_checkpoints_filtered_pages_and_keeps_time_bounds_out_of_tail() {
     let root = TempDir::new().unwrap();
     let (server, named) = deployment::NamedInstance::start(root.path(), "work");
-    let actor = activation::named_actor(&named, root.path());
     let a = super::blockers::named_new_issue(&named, "activity fixture");
     let b = super::blockers::named_new_issue(&named, "unrelated fixture");
     stop_activity_server(server);
@@ -174,7 +174,7 @@ fn bounded_replay_checkpoints_filtered_pages_and_keeps_time_bounds_out_of_tail()
     let route = format!("{url}/v1/issues/{a}/activity");
     let mut sub = stream_as(
         &format!("{route}?snapshot=true&after={after}&since=19&until=20&kind=log_appended"),
-        &actor,
+        &named.owner,
     );
     let opened = frame(&mut sub);
     assert_eq!(opened["high_water"], historical_sequence);
@@ -194,7 +194,7 @@ fn bounded_replay_checkpoints_filtered_pages_and_keeps_time_bounds_out_of_tail()
         &format!(
             "{route}?since=19&until=20&after={first_page}&history_through={historical_sequence}"
         ),
-        &actor,
+        &named.owner,
     );
     assert_eq!(frame(&mut sub)["high_water"], historical_sequence);
     assert_eq!(
@@ -232,7 +232,7 @@ fn bounded_replay_checkpoints_filtered_pages_and_keeps_time_bounds_out_of_tail()
         &format!(
             "{route}?since=19&until=20&after={first_page}&history_through={historical_sequence}"
         ),
-        &actor,
+        &named.owner,
     );
     assert_eq!(frame(&mut resume)["high_water"], tail_sequence);
     event(

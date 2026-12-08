@@ -247,7 +247,7 @@ fn accepts_a_checked_shunt_documentation_commit() {
             .iter()
             .any(|chunk| chunk["text"] == log)
     );
-    let events = issue_activity_as(url, &issue, 0, &service.actor);
+    let events = issue_activity_as(url, &issue, 0, &service.owner);
     assert!(
         events
             .iter()

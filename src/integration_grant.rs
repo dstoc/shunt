@@ -37,6 +37,8 @@ pub(crate) enum Capability {
     ReadProjects,
     /// Read issues, labels, and comments.
     ReadIssues,
+    /// Watch coarse issue changes in granted projects.
+    ReadActivity,
     /// Read attachment versions and contents.
     ReadArtifacts,
     /// Attach artifact versions to currently routed issues.

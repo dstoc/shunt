@@ -166,7 +166,7 @@ fn owner_edits_compete_at_one_version_and_invalidate_stale_claim_candidates() {
     assert_eq!(after["version"], version + 1);
     assert_eq!(after["state_entry_version"], before["state_entry_version"]);
     assert!(after["claim"].is_null());
-    let events = issue_activity_as(url, issue, 0, &actor);
+    let events = issue_activity_as(url, issue, 0, owner);
     let edits: Vec<_> = events
         .iter()
         .filter(|event| event["kind"] == "issue_edited")

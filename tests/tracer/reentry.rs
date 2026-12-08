@@ -643,6 +643,16 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
                         let late: i64 = tx
                             .query_row("SELECT max(sequence)+1 FROM activity", [], |row| row.get(0))
                             .unwrap();
+                        // Keep the derived change row linked to the displaced publication.
+                        assert_eq!(
+                            tx.execute(
+                                "UPDATE issue_change_log SET sequence=?1
+                 WHERE sequence=(SELECT publication_sequence FROM artifact_versions WHERE id=?2)",
+                                rusqlite::params![late, old_proof],
+                            )
+                            .unwrap(),
+                            1
+                        );
                         assert_eq!(
                             tx.execute(
                                 "UPDATE activity SET sequence=?1
@@ -2943,6 +2953,11 @@ fn owner_reaffirms_current_file_and_folder_on_reentry_and_verifies_the_history()
         (
             "event after the visit closed",
             vec![
+                (
+                    "UPDATE issue_change_log SET sequence=(SELECT max(sequence)+1 FROM activity)
+                     WHERE sequence=(SELECT sequence FROM artifact_reaffirmations WHERE file_id=?)",
+                    vec![file_id],
+                ),
                 (
                     "UPDATE activity SET sequence=(SELECT max(sequence)+1 FROM activity)
                      WHERE sequence=(SELECT sequence FROM artifact_reaffirmations WHERE file_id=?)",

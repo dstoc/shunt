@@ -637,7 +637,7 @@ fn installed_command_acceptance() {
     assert!(exit_sequence > through);
     // Queue exits expose only membership and sequence. Match the sequence
     // to the durable exit for the same version as the acceptance transition.
-    let activity = issue_activity_as(&service.instance, id, through, &service.actor);
+    let activity = issue_activity_as(&service.instance, id, through, &service.owner);
     assert!(activity.iter().any(|event| {
         event["sequence"] == exit_sequence
             && event["kind"] == "route_exited"
