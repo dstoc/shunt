@@ -450,7 +450,6 @@ impl Store {
         definitions::verify_project_references(&tx)?;
         agent_routes::verify(&tx)?;
         agents::verify_startup_project_scope(&tx)?;
-        shared_runs::verify_registration_projects(&tx)?;
         issue_labels::verify(&tx)?;
         issue_parking::verify(&tx)?;
         project_pause::verify_default_workflow_history(&tx)?;
@@ -466,6 +465,7 @@ impl Store {
             runner_registry::fixture(&tx, &keys, bearer)?;
         }
         project_archive::verify(&tx)?;
+        shared_runs::verify_registration_projects(&tx)?;
         integration_keys::verify(&tx)?;
         external_project_grants::verify(&tx)?;
         #[cfg(test)]

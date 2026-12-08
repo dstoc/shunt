@@ -113,7 +113,6 @@ pub(crate) fn validate(db: &Connection, reference: &Connection) -> Result<Report
     verify_configured_evidence(db)?;
     verify_direct_moves(db)?;
     verify_persisted_runs(db)?;
-    crate::store::shared_runs::verify_registration_projects(db)?;
     crate::store::issue_labels::verify(db)?;
     crate::store::issue_parking::verify(db)?;
     record_activity::verify_artifact_publications(db)?;
@@ -127,6 +126,7 @@ pub(crate) fn validate(db: &Connection, reference: &Connection) -> Result<Report
     crate::store::project_pause::verify_default_workflow_history(db)?;
     crate::store::project_pause::verify_pickup_history(db)?;
     crate::store::project_archive::verify(db)?;
+    crate::store::shared_runs::verify_registration_projects(db)?;
     crate::store::integration_keys::verify(db)?;
     let epoch: String = db.query_row(
         "SELECT routing_epoch FROM restore_control WHERE singleton=1",
