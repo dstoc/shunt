@@ -1922,6 +1922,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     for args in [
         &["issue", "watch", "--help"][..],
         &["issue", "watch", "--queue", "--help"][..],
+        &["issue", "watch", "--changes", "--help"][..],
     ] {
         let watch = help(bounded_output(render(integration, args)).await);
         for text in [
@@ -1929,6 +1930,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
             "Each stdout line is one frame.",
             "Select a project for --queue",
             "type IntegrationWatchFrame =",
+            "type ChangesWatchFrame =",
             "issue: QualifiedActorIssue",
             "issues: Array<QualifiedActorIssue>",
             "events: Array<QualifiedActorEvent>",

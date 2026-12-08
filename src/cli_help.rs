@@ -513,7 +513,7 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             .mut_arg("after", |arg| arg.help("Resume from an opaque checkpoint."))
             .mut_arg("snapshot", |arg| arg.help("Begin with the current routed work (default)."))
             .after_long_help(format!(
-                "NDJSON Output\nWithout --changes, follow a routed issue or use --queue. With --changes, follow changes to one issue or to all issues in the selected project. Save through for --after with the same mode and target.\n\n{}\n\n--changes:\n{}",
+                "NDJSON Output\nEach stdout line is one frame. Select a project for --queue or a currently routed issue to follow. With --changes, follow changes to one issue or to all issues in the selected project. Save through for --after with the same mode and target.\n\n{}\n\n--changes:\n{}",
                 json_types::<crate::workflow_watch::IntegrationWatchFrame>(None),
                 json_types::<crate::workflow_watch::ChangesWatchFrame>(None),
             )),
