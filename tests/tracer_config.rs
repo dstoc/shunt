@@ -1792,7 +1792,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     for (key, visible, hidden) in [
         (None, "workflow", ""),
         (Some("sk-shu-synthetic-owner"), "project", "run"),
-        (Some("sk-she-synthetic-integration"), "issue", "workflow"),
+        (Some("sk-she-synthetic-integration"), "issue", "agent"),
         (Some("sk-shn-synthetic-runner"), "runner", "agent"),
         (Some("sk-shr-synthetic-run"), "issue", "workflow"),
         (Some("synthetic-unknown"), "runner", ""),
@@ -1802,19 +1802,25 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
             page.lines()
                 .any(|line| line.split_whitespace().next() == Some(name))
         };
-        assert!(entry(visible));
+        assert!(entry(visible), "{visible} missing from help:\n{page}");
         assert!(!entry("execute"));
         if !hidden.is_empty() {
-            assert!(!entry(hidden));
+            assert!(!entry(hidden), "{hidden} unexpectedly visible:\n{page}");
+        }
+        if key.is_some_and(|key| key.starts_with("sk-she-")) {
+            for name in ["workflow", "routing"] {
+                assert!(entry(name), "{name} missing from integration help:\n{page}");
+            }
         }
         if key.is_some_and(|key| key.starts_with("sk-shr-")) {
             assert!(entry("artifact"));
+            assert!(!entry("routing"));
         }
         if key.is_some_and(|key| key.starts_with("sk-shu-")) {
             assert!(entry("runner"));
         }
         if key.is_some_and(|key| key.starts_with("sk-shn-")) {
-            for name in ["issue", "workflow", "agent", "run", "serve"] {
+            for name in ["issue", "workflow", "routing", "agent", "run", "serve"] {
                 assert!(!entry(name));
             }
             assert!(!entry("backup") && entry("config"));
@@ -5297,5 +5303,103 @@ async fn integration_shared_reads_are_one_project_qualified_request() {
         ]);
     assert!(!bounded_output(denied).await.status.success());
     assert!(rx.try_recv().is_err());
+    server.abort();
+}
+
+#[tokio::test]
+async fn integration_instance_configuration_uses_one_request() {
+    const WORKFLOW: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let root = tempfile::tempdir().unwrap();
+    let policy_file = root.path().join("route.rego");
+    let source = "package shunt.routing\ndestination := {\"kind\":\"any_user\"}";
+    std::fs::write(&policy_file, source).unwrap();
+    let policy_file = policy_file.to_str().unwrap();
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, bytes: axum::body::Bytes| {
+                let tx = tx.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer sk-she-fixture");
+                    tx.send((method, uri.to_string(), bytes)).unwrap();
+                    Json(json!({"revision":4,"source":source,"items":[]}))
+                }
+            },
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    for (args, method, target, payload) in [
+        (
+            &["workflow", "list"][..],
+            Method::GET,
+            "/v1/workflows".to_owned(),
+            None,
+        ),
+        (
+            &["workflow", "show", WORKFLOW],
+            Method::GET,
+            format!("/v1/workflows/{WORKFLOW}"),
+            None,
+        ),
+        (
+            &["routing", "show"],
+            Method::GET,
+            "/v1/policy".to_owned(),
+            None,
+        ),
+        (
+            &["routing", "set", policy_file, "--base-revision", "3"],
+            Method::PUT,
+            "/v1/policy".to_owned(),
+            Some(json!({"base_revision":3,"source":source})),
+        ),
+    ] {
+        let mut cmd = cli();
+        cmd.env("SHUNT_SERVER", &origin)
+            .env("SHUNT_API_KEY", "sk-she-fixture")
+            .args(["--instance", "work"])
+            .args(args);
+        let output = bounded_output(cmd).await;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let (actual, uri, bytes) = rx.try_recv().unwrap();
+        assert_eq!((actual, uri), (method, format!("/instances/work{target}")));
+        if let Some(payload) = payload {
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), payload);
+        } else {
+            assert!(bytes.is_empty());
+        }
+        assert!(rx.try_recv().is_err());
+    }
+    let mut missing = cli();
+    missing
+        .env("SHUNT_SERVER", &origin)
+        .env("SHUNT_API_KEY", "sk-she-fixture")
+        .env("SHUNT_PROJECT", "work/ops")
+        .args(["routing", "show"]);
+    assert!(!bounded_output(missing).await.status.success());
+    assert!(rx.try_recv().is_err());
+
+    for (key, visible) in [
+        ("sk-shu-owner", true),
+        ("sk-she-integration", true),
+        ("sk-shr-run", false),
+    ] {
+        let output = cli()
+            .env("SHUNT_API_KEY", key)
+            .arg("--help")
+            .output()
+            .unwrap();
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(help.contains("routing"), visible);
+        assert_eq!(help.contains("List and manage workflows"), visible);
+        assert_eq!(
+            help.contains("Manage access for the configured integration"),
+            key == "sk-shu-owner"
+        );
+    }
     server.abort();
 }

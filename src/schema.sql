@@ -514,6 +514,12 @@ CREATE TABLE activity (
             AND definition_revision IS NOT NULL AND route_actor IS NULL AND workflow_state IS NULL
             AND issue_version IS NULL AND action IS NULL AND from_state IS NULL
             AND from_entry_version IS NULL AND workflow_revision IS NULL
+        WHEN kind='routing_policy_replaced' THEN
+            actor GLOB 'external:*'
+            AND issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL
+            AND definition_revision IS NULL AND route_actor IS NULL AND external_credential_id IS NULL
+            AND workflow_state IS NULL AND issue_version IS NULL AND action IS NULL
+            AND from_state IS NULL AND from_entry_version IS NULL AND workflow_revision IS NULL
         WHEN kind IN ('integration_key_registered','integration_key_rotated','integration_key_revoked','integration_key_restored_inactive') THEN
             ((actor='user' AND kind<>'integration_key_restored_inactive')
              OR (actor='server' AND kind='integration_key_restored_inactive'))
@@ -570,7 +576,7 @@ CREATE TABLE external_project_grants (
     grant_id TEXT NOT NULL UNIQUE,
     sequence INTEGER NOT NULL UNIQUE REFERENCES activity(sequence),
     key_audit_id TEXT NOT NULL REFERENCES integration_key(id),
-    scope TEXT NOT NULL CHECK(scope IN ('selected','all','revoked')),
+    scope TEXT NOT NULL CHECK(scope IN ('no_projects','selected','all','revoked')),
     direct_move INTEGER NOT NULL DEFAULT 0 CHECK(direct_move IN (0,1) AND (scope<>'revoked' OR NOT direct_move)),
     create_issue INTEGER NOT NULL DEFAULT 0 CHECK(create_issue IN (0,1) AND (scope<>'revoked' OR NOT create_issue)),
     review_proposals INTEGER NOT NULL DEFAULT 0 CHECK(review_proposals IN (0,1) AND (scope<>'revoked' OR NOT review_proposals)),
@@ -581,6 +587,9 @@ CREATE TABLE external_project_grants (
     read_artifacts INTEGER NOT NULL DEFAULT 0 CHECK(read_artifacts IN (0,1) AND (scope<>'revoked' OR NOT read_artifacts)),
     edit_issue INTEGER NOT NULL DEFAULT 0 CHECK(edit_issue IN (0,1) AND (scope<>'revoked' OR NOT edit_issue)),
     edit_labels INTEGER NOT NULL DEFAULT 0 CHECK(edit_labels IN (0,1) AND (scope<>'revoked' OR NOT edit_labels)),
+    read_workflows INTEGER NOT NULL DEFAULT 0 CHECK(read_workflows IN (0,1) AND (scope<>'revoked' OR NOT read_workflows)),
+    manage_workflows INTEGER NOT NULL DEFAULT 0 CHECK(manage_workflows IN (0,1) AND (scope<>'revoked' OR NOT manage_workflows)),
+    manage_routing_policy INTEGER NOT NULL DEFAULT 0 CHECK(manage_routing_policy IN (0,1) AND (scope<>'revoked' OR NOT manage_routing_policy)),
     PRIMARY KEY(integration_id,generation)
 ) STRICT;
 
@@ -588,6 +597,14 @@ CREATE TABLE external_project_grant_members (
     grant_id TEXT NOT NULL REFERENCES external_project_grants(grant_id),
     project_id TEXT NOT NULL REFERENCES projects(id),
     PRIMARY KEY(grant_id,project_id)
+) STRICT;
+
+-- Delegated shared workflow/policy edits do not have a project or route.
+CREATE TABLE external_instance_config_audit (
+    sequence INTEGER PRIMARY KEY REFERENCES activity(sequence),
+    credential_id TEXT NOT NULL REFERENCES integration_key_history(credential_id),
+    grant_id TEXT NOT NULL REFERENCES external_project_grants(grant_id),
+    policy_revision INTEGER UNIQUE CHECK(policy_revision>1)
 ) STRICT;
 
 -- Explicit integration creation does not consume a route. Preserve the

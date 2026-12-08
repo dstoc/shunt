@@ -372,9 +372,10 @@ fn publication_failure_rolls_back_the_head_and_route_before_cli_retry() {
     let bundle = root.path().join("corrupt-bundle");
     let backup = instance.backup(&bundle).output().unwrap();
     assert!(!backup.status.success());
+    let stderr = String::from_utf8_lossy(&backup.stderr);
     assert!(
-        String::from_utf8_lossy(&backup.stderr)
-            .contains("missing or inconsistent workflow activity provenance")
+        stderr.contains("invalid integration instance configuration audit"),
+        "{stderr}"
     );
     assert!(!bundle.exists());
 }

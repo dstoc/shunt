@@ -286,8 +286,10 @@ impl Store {
     ) -> Result<shunt::workflow_graph::WorkflowPage> {
         use shunt::workflow_graph::{WorkflowPage, WorkflowSummary};
         const PAGE_LIMIT: usize = 32;
-        execution_access::direct_principal(&self.db, &self.keys, key)?;
-        let mut stmt = self.db.prepare(
+        use instance_configuration::{Authorization, Permission};
+        let tx = self.db.unchecked_transaction()?;
+        Authorization::check(&tx, &self.keys, key, Permission::ReadWorkflows)?;
+        let mut stmt = tx.prepare(
             "SELECT h.id,d.name,h.revision FROM active_workflow_heads h
              JOIN workflow_definitions d ON d.revision=h.revision
              WHERE h.id>?1 ORDER BY h.id LIMIT ?2",
@@ -319,12 +321,14 @@ impl Store {
         id: Uuid,
         revision: Option<u32>,
     ) -> Result<WorkflowDefinition> {
-        execution_access::direct_principal(&self.db, &self.keys, key)?;
+        use instance_configuration::{Authorization, Permission};
+        let tx = self.db.unchecked_transaction()?;
+        Authorization::check(&tx, &self.keys, key, Permission::ReadWorkflows)?;
         let revision = match revision {
             Some(revision) => revision,
-            None => workflow_head(&self.db, id)?,
+            None => workflow_head(&tx, id)?,
         };
-        read(&self.db, revision)
+        read(&tx, revision)
             .map_err(|_| Error::InvalidActivity)?
             .filter(|definition| definition.id == id)
             .ok_or(Error::MissingWorkflow)
@@ -335,7 +339,11 @@ impl Store {
         key: &str,
         bytes: &[u8],
     ) -> Result<WorkflowDefinition> {
-        let actor = execution_access::direct_principal(&self.db, &self.keys, key)?;
+        use instance_configuration::{Authorization, Permission};
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let actor = Authorization::check(&tx, &self.keys, key, Permission::ManageWorkflows)?;
         let mut definition: WorkflowDefinition = serde_json::from_slice(bytes)
             .map_err(|_| Error::Invalid("invalid workflow definition"))?;
         if definition.revision != 0 {
@@ -345,9 +353,6 @@ impl Store {
         definition
             .validate()
             .map_err(|_| Error::Invalid("invalid workflow definition"))?;
-        let tx = self
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let original: Option<u32> = tx.query_row(
             "SELECT min(revision) FROM workflow_definitions WHERE workflow_id=?",
             [definition.id.to_string()],
@@ -367,7 +372,8 @@ impl Store {
         }
         restore::allow_work(&tx)?;
         definition.revision = next_revision(&tx, WORKFLOW_REVISION)?;
-        insert_workflow(&tx, &definition, actor.id())?;
+        insert_workflow(&tx, &definition, actor.actor())?;
+        actor.record(&tx, tx.last_insert_rowid(), None)?;
         let published = read(&tx, definition.revision)
             .map_err(|_| Error::InvalidActivity)?
             .ok_or(Error::InvalidActivity)?;
@@ -376,10 +382,11 @@ impl Store {
     }
 
     pub(crate) fn retire_workflow(&mut self, key: &str, id: Uuid, observed: u32) -> Result<()> {
-        let actor = execution_access::direct_principal(&self.db, &self.keys, key)?;
+        use instance_configuration::{Authorization, Permission};
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let actor = Authorization::check(&tx, &self.keys, key, Permission::ManageWorkflows)?;
         restore::allow_work(&tx)?;
         let revision = workflow_head(&tx, id)?;
         if revision != observed {
@@ -403,6 +410,9 @@ impl Store {
             )
             .optional()?;
         if let Some((kind, reference)) = live {
+            if actor.delegated() {
+                return Err(Error::Conflict("workflow is still in use"));
+            }
             return Err(Error::WorkflowInUse {
                 workflow: id,
                 kind,
@@ -417,6 +427,9 @@ impl Store {
             .flatten()
             .find(|scope| scope.workflow == workflow)
         {
+            if actor.delegated() {
+                return Err(Error::Conflict("workflow is still in use"));
+            }
             return Err(Error::WorkflowInUse {
                 workflow: id,
                 kind: "runner declaration for project".into(),
@@ -425,11 +438,13 @@ impl Store {
         }
         tx.execute(
             "INSERT INTO activity(kind,actor,definition_revision) VALUES('workflow_definition_retired',?,?)",
-            params![actor.id(),revision],
+            params![actor.actor(),revision],
         )?;
+        let retired = tx.last_insert_rowid();
+        actor.record(&tx, retired, None)?;
         tx.execute(
             "UPDATE workflow_heads SET retired_sequence=? WHERE id=?",
-            params![tx.last_insert_rowid(), workflow],
+            params![retired, workflow],
         )?;
         tx.commit()?;
         Ok(())
@@ -441,7 +456,11 @@ impl Store {
         id: Uuid,
         bytes: &[u8],
     ) -> Result<WorkflowDefinition> {
-        let actor = execution_access::direct_principal(&self.db, &self.keys, key)?;
+        use instance_configuration::{Authorization, Permission};
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let actor = Authorization::check(&tx, &self.keys, key, Permission::ManageWorkflows)?;
         let mut definition: WorkflowDefinition = serde_json::from_slice(bytes)
             .map_err(|_| Error::Invalid("invalid workflow definition"))?;
         definition
@@ -452,9 +471,6 @@ impl Store {
                 "workflow ID does not match the request path",
             ));
         }
-        let tx = self
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         restore::allow_work(&tx)?;
         let base = workflow_head(&tx, id)?;
         if definition.revision != base {
@@ -476,7 +492,14 @@ impl Store {
             if removed.next().is_some() {
                 return Err(Error::Invalid("remove at most one state per edit"));
             }
-            require_unused_state(&tx, self.connections.values(), id, state.id)?;
+            require_unused_state(&tx, self.connections.values(), id, state.id).map_err(
+                |error| match error {
+                    Error::WorkflowStateInUse { .. } if actor.delegated() => {
+                        Error::Conflict("workflow state is still in use")
+                    }
+                    error => error,
+                },
+            )?;
         }
         validate_install(&tx, &definition)?;
         check_response_bound(&mut definition)?;
@@ -491,7 +514,8 @@ impl Store {
                 "stale workflow revision. Read the workflow again",
             ));
         }
-        publish(&tx, definition.revision, actor.id())?;
+        publish(&tx, definition.revision, actor.actor())?;
+        actor.record(&tx, tx.last_insert_rowid(), None)?;
         let published = read(&tx, definition.revision)
             .map_err(|_| Error::InvalidActivity)?
             .ok_or(Error::InvalidActivity)?;

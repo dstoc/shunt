@@ -178,6 +178,8 @@ fn verify_workflow_publications(db: &Connection) -> Result<()> {
              SELECT 1 FROM history WHERE sequence IS NULL
                  OR (position>1 AND predecessor>=sequence)
                  OR ((position=1 AND actor='server') OR EXISTS(
+                       SELECT 1 FROM external_instance_config_audit m WHERE m.sequence=history.sequence
+                   ) OR EXISTS(
                        SELECT 1 FROM instance_users u WHERE u.id=history.actor
                        AND (u.id='user' OR (u.grant_sequence<history.sequence
                             AND (u.revoke_sequence IS NULL OR u.revoke_sequence>history.sequence))))) IS NOT TRUE

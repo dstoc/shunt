@@ -15,8 +15,9 @@ pub const FIXED_CHOICE: crate::routing::ModelEffort<'static> = crate::routing::M
 pub const LOG_LIMIT: usize = 64 * 1024;
 pub const USAGE_LIMIT: usize = 16 * 1024;
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub struct Policy {
+    #[ts(type = "number")]
     pub revision: i64,
     pub source: String,
 }

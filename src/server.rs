@@ -1121,10 +1121,8 @@ async fn replace_policy(
 ) -> Result<Json<Policy>, ApiError> {
     let key = bearer(&h)?;
     let auth = key.clone();
-    let revision = app
-        .db(move |db| Ok(db.destination_policy(&auth)?.revision))
-        .await?;
-    if req.base_revision != revision {
+    let (policy, observed) = app.db(move |db| db.observe_routing_policy(&auth)).await?;
+    if req.base_revision != policy.revision {
         return Err(ApiError::Domain(Error::Conflict("stale policy revision")));
     }
     if req.source.len() > shunt_policy::SOURCE_MAX {
@@ -1142,7 +1140,7 @@ async fn replace_policy(
     .await
     .map_err(|_| ApiError::Internal)??;
     let installed = app
-        .change(move |db| db.install_destination(&key, req))
+        .change(move |db| db.install_validated_destination(&key, req, observed))
         .await?;
     Ok(Json(installed))
 }

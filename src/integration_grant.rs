@@ -37,6 +37,12 @@ pub(crate) enum Capability {
     ReadArtifacts,
     /// Approve or reject quarantined issues.
     ReviewProposals,
+    /// Read shared workflow definitions.
+    ReadWorkflows,
+    /// Read, create, edit, and retire shared workflow definitions.
+    ManageWorkflows,
+    /// Inspect and update the instance routing policy.
+    ManageRoutingPolicy,
 }
 
 pub(crate) type Capabilities = BTreeSet<Capability>;
@@ -115,6 +121,7 @@ impl From<GrantVersion> for String {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Scope {
     None,
+    NoProjects,
     Selected,
     All,
     Revoked,
@@ -139,6 +146,10 @@ pub(crate) struct Update {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "scope", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum DesiredGrant {
+    NoProjects {
+        #[serde(default)]
+        capabilities: Capabilities,
+    },
     Selected {
         project_ids: Vec<String>,
         #[serde(default)]
@@ -158,7 +169,7 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: crate::integration_key::Command,
     },
-    /// Manage explicit project access for a named external actor.
+    /// Manage access for a named external actor.
     Grant {
         #[command(subcommand)]
         command: Grant,
@@ -167,21 +178,24 @@ pub(crate) enum Command {
 
 #[derive(Subcommand)]
 pub(crate) enum Grant {
-    /// Show explicit project access and its current version.
+    /// Show access and its current version.
     Show {
         /// External actor name.
         actor: ActorName,
     },
-    /// Replace explicit project access.
+    /// Replace access.
     Set {
         /// External actor name.
         actor: ActorName,
         /// Project IDs.
-        #[arg(required_unless_present = "all", conflicts_with = "all", num_args = 1..=MAX_PROJECTS)]
+        #[arg(required_unless_present_any = ["all", "no_projects"], conflicts_with_all = ["all", "no_projects"], num_args = 1..=MAX_PROJECTS)]
         projects: Vec<String>,
         /// Grant access to all projects, including future projects.
         #[arg(long)]
         all: bool,
+        /// Grant no project access.
+        #[arg(long, conflicts_with = "all")]
+        no_projects: bool,
         /// Additional access to grant. Repeat to include multiple capabilities.
         #[arg(long = "capability", value_enum)]
         capabilities: Vec<Capability>,
@@ -189,7 +203,7 @@ pub(crate) enum Grant {
         #[arg(long)]
         base_version: GrantVersion,
     },
-    /// Revoke explicit project access.
+    /// Revoke access.
     Revoke {
         /// External actor name.
         actor: ActorName,
@@ -215,12 +229,15 @@ impl Command {
                 actor,
                 projects,
                 all,
+                no_projects,
                 capabilities,
                 base_version,
             } => {
                 let capabilities = capabilities.into_iter().collect();
                 let grant = if all {
                     DesiredGrant::All { capabilities }
+                } else if no_projects {
+                    DesiredGrant::NoProjects { capabilities }
                 } else {
                     for id in &projects {
                         explicit_project_id(id)?;

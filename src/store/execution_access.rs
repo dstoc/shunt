@@ -506,11 +506,14 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
 
     // Workflow event attribution has a distinct diagnostic so corrupt activity
     // remains distinguishable from consent or credential corruption.
+    super::instance_configuration::verify(db)?;
     let workflow_writers_valid: bool = db.query_row(
         "SELECT NOT EXISTS(
             SELECT 1 FROM activity a LEFT JOIN instance_users u ON a.actor=u.id
             WHERE (a.kind='workflow_definition_retired'
                    OR (a.kind='workflow_definition_published' AND a.actor<>'server'))
+              AND NOT EXISTS(SELECT 1 FROM external_instance_config_audit m
+                             WHERE m.sequence=a.sequence AND m.policy_revision IS NULL)
               AND (u.id IS NULL OR (u.id<>'user' AND
                    (u.grant_sequence>=a.sequence OR u.revoke_sequence<=a.sequence)))
         )",

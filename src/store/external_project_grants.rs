@@ -22,6 +22,7 @@ pub(crate) enum GrantRequest<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GrantScope {
+    NoProjects,
     Selected,
     All,
     Revoked,
@@ -30,6 +31,7 @@ pub(crate) enum GrantScope {
 impl GrantScope {
     fn as_str(self) -> &'static str {
         match self {
+            Self::NoProjects => "no_projects",
             Self::Selected => "selected",
             Self::All => "all",
             Self::Revoked => "revoked",
@@ -74,7 +76,7 @@ fn parse_grant_id(value: &str) -> Result<Uuid> {
 pub(super) fn latest_grant(db: &Connection, integration: Uuid) -> Result<Option<GrantObservation>> {
     let row = db
         .query_row(
-            "SELECT generation,grant_id,key_audit_id,sequence,scope,direct_move,create_issue,review_proposals,edit_context,edit_journal,read_projects,read_issues,read_artifacts,edit_issue,edit_labels
+            "SELECT generation,grant_id,key_audit_id,sequence,scope,direct_move,create_issue,review_proposals,edit_context,edit_journal,read_projects,read_issues,read_artifacts,edit_issue,edit_labels,read_workflows,manage_workflows,manage_routing_policy
              FROM external_project_grants WHERE integration_id=? ORDER BY generation DESC LIMIT 1",
             [integration.to_string()],
             |r| {
@@ -94,6 +96,9 @@ pub(super) fn latest_grant(db: &Connection, integration: Uuid) -> Result<Option<
                     r.get::<_, bool>(12)?,
                     r.get::<_, bool>(13)?,
                     r.get::<_, bool>(14)?,
+                    r.get::<_, bool>(15)?,
+                    r.get::<_, bool>(16)?,
+                    r.get::<_, bool>(17)?,
                 ))
             },
         )
@@ -115,8 +120,12 @@ pub(super) fn latest_grant(db: &Connection, integration: Uuid) -> Result<Option<
             read_artifacts,
             edit_issue,
             edit_labels,
+            read_workflows,
+            manage_workflows,
+            manage_routing_policy,
         )| {
             let scope = match scope.as_str() {
+                "no_projects" => GrantScope::NoProjects,
                 "selected" => GrantScope::Selected,
                 "all" => GrantScope::All,
                 "revoked" => GrantScope::Revoked,
@@ -139,6 +148,9 @@ pub(super) fn latest_grant(db: &Connection, integration: Uuid) -> Result<Option<
                     (read_artifacts, Capability::ReadArtifacts),
                     (edit_issue, Capability::EditIssue),
                     (edit_labels, Capability::EditLabels),
+                    (read_workflows, Capability::ReadWorkflows),
+                    (manage_workflows, Capability::ManageWorkflows),
+                    (manage_routing_policy, Capability::ManageRoutingPolicy),
                 ]
                 .into_iter()
                 .filter_map(|(enabled, capability)| enabled.then_some(capability))
@@ -165,8 +177,8 @@ fn write(
     let kind = if scope.active() { GRANTED } else { REVOKED };
     let sequence = activity::record_instance_event(tx, kind, actor)?;
     tx.execute(
-        "INSERT INTO external_project_grants(integration_id,generation,grant_id,sequence,key_audit_id,scope,direct_move,create_issue,review_proposals,edit_context,edit_journal,read_projects,read_issues,read_artifacts,edit_issue,edit_labels) VALUES(?1,?2,?3,?4,?1,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
-        params![audit_id.to_string(), generation, grant_id.to_string(), sequence, scope.as_str(), capabilities.contains(&Capability::DirectMove), capabilities.contains(&Capability::CreateIssue), capabilities.contains(&Capability::ReviewProposals), capabilities.contains(&Capability::ManageContext), capabilities.contains(&Capability::ManageJournals), capabilities.contains(&Capability::ReadProjects), capabilities.contains(&Capability::ReadIssues), capabilities.contains(&Capability::ReadArtifacts), capabilities.contains(&Capability::EditIssue), capabilities.contains(&Capability::EditLabels)],
+        "INSERT INTO external_project_grants(integration_id,generation,grant_id,sequence,key_audit_id,scope,direct_move,create_issue,review_proposals,edit_context,edit_journal,read_projects,read_issues,read_artifacts,edit_issue,edit_labels,read_workflows,manage_workflows,manage_routing_policy) VALUES(?1,?2,?3,?4,?1,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+        params![audit_id.to_string(), generation, grant_id.to_string(), sequence, scope.as_str(), capabilities.contains(&Capability::DirectMove), capabilities.contains(&Capability::CreateIssue), capabilities.contains(&Capability::ReviewProposals), capabilities.contains(&Capability::ManageContext), capabilities.contains(&Capability::ManageJournals), capabilities.contains(&Capability::ReadProjects), capabilities.contains(&Capability::ReadIssues), capabilities.contains(&Capability::ReadArtifacts), capabilities.contains(&Capability::EditIssue), capabilities.contains(&Capability::EditLabels), capabilities.contains(&Capability::ReadWorkflows), capabilities.contains(&Capability::ManageWorkflows), capabilities.contains(&Capability::ManageRoutingPolicy)],
     )?;
     for project in projects {
         tx.execute(
@@ -231,6 +243,7 @@ fn view(db: &Connection, binding: Uuid, grant: Option<&GrantObservation>) -> Res
                 .collect::<rusqlite::Result<_>>()?;
             (Scope::Selected, ids)
         }
+        GrantScope::NoProjects => (Scope::NoProjects, Vec::new()),
         GrantScope::All => (Scope::All, Vec::new()),
         GrantScope::Revoked => (Scope::Revoked, Vec::new()),
     };
@@ -275,6 +288,9 @@ impl Store {
     ) -> Result<GrantView> {
         self.owner_issue_project(user, None)?;
         let (scope, projects, capabilities) = match request {
+            DesiredGrant::NoProjects { capabilities } => {
+                (GrantScope::NoProjects, Vec::new(), capabilities)
+            }
             DesiredGrant::All { capabilities } => (GrantScope::All, Vec::new(), capabilities),
             DesiredGrant::Revoked {} => (GrantScope::Revoked, Vec::new(), Capabilities::new()),
             DesiredGrant::Selected {
@@ -517,7 +533,7 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
              OR kind NOT IN ('external_project_granted','external_project_revoked')
              OR (kind='external_project_granted' AND (
                   NOT ((scope='selected' AND coalesce(m.projects,0) BETWEEN 1 AND ?1)
-                    OR (scope='all' AND m.projects IS NULL))
+                    OR (scope IN ('all','no_projects') AND m.projects IS NULL))
                   OR (SELECT k.credential_id FROM integration_key_history k
                       WHERE k.integration_id=h.integration_id AND k.sequence<h.sequence
                       ORDER BY k.generation DESC LIMIT 1) IS NULL
