@@ -338,7 +338,7 @@ fn publication_failure_rolls_back_the_head_and_route_before_cli_retry() {
     let call = |args: &[&str]| {
         let output = instance
             .instance_cli()
-            .args(["workflow", "definition"])
+            .args(["workflow"])
             .args(args)
             .output()
             .unwrap();
@@ -656,6 +656,79 @@ fn issue_id(instance: &NamedInstance, title: &str) -> String {
 }
 
 #[test]
+fn workflow_list_pages_current_active_definitions_without_project_links() {
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let owner = &instance.owner;
+    let list = |after: Option<String>| {
+        let mut cli = instance.instance_cli();
+        cli.args(["workflow", "list"]);
+        if let Some(after) = after {
+            cli.arg("--after").arg(after);
+        }
+        success(&mut cli)
+    };
+    let empty_of_custom = list(None);
+    assert_eq!(empty_of_custom["items"].as_array().unwrap().len(), 1);
+    assert_eq!(empty_of_custom["items"][0]["id"], STARTER);
+
+    for n in 1..=32 {
+        let id = Uuid::from_u128(n);
+        let state = Uuid::new_v4();
+        quarantine::post(
+            &format!("{url}/v1/workflows"),
+            owner,
+            json!({
+                "id": id, "name": format!("Unassigned {n}"), "initial_state_id": state,
+                "states": [{"id": state, "name": "Work", "position": 0, "category": "active"}],
+                "transitions": []
+            }),
+        )
+        .error_for_status()
+        .unwrap();
+    }
+    let id = Uuid::from_u128(1).to_string();
+    let mut graph = head_as(url, &id, owner);
+    let earlier_revision = graph["revision"].as_u64().unwrap();
+    graph["name"] = json!("Renamed");
+    let current: Value = edit_for(url, &id, owner, &graph)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_ne!(current["revision"], earlier_revision);
+    let first = list(None);
+    let subjects = first["items"].as_array().unwrap();
+    assert_eq!(subjects.len(), 32);
+    assert_eq!(
+        subjects[0],
+        json!({"id": id, "name": "Renamed", "revision": current["revision"]})
+    );
+    let token = first["next_after"].as_str().unwrap().to_owned();
+    assert_eq!(token, Uuid::from_u128(32).to_string());
+    let second = list(Some(token));
+    assert_eq!(second["items"], empty_of_custom["items"]);
+    assert!(second.get("next_after").is_none_or(Value::is_null));
+
+    http()
+        .delete(format!("{url}/v1/workflows/{id}"))
+        .bearer_auth(owner)
+        .query(&[("base_revision", current["revision"].as_u64().unwrap())])
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let after_retire = list(None);
+    assert_eq!(after_retire["items"].as_array().unwrap().len(), 32);
+    assert!(after_retire.get("next_after").is_none_or(Value::is_null));
+    assert_eq!(
+        after_retire["items"][0]["id"],
+        Uuid::from_u128(2).to_string()
+    );
+}
+
+#[test]
 fn owner_retires_unused_definition_and_reads_it_under_held_restore() {
     let root = tempfile::tempdir().unwrap();
     let (server, instance) = NamedInstance::start(root.path(), "work");
@@ -707,7 +780,6 @@ fn owner_retires_unused_definition_and_reads_it_under_held_restore() {
             .env("SHUNT_API_KEY", key)
             .args([
                 "workflow",
-                "definition",
                 "retire",
                 &id.to_string(),
                 "--base-revision",
@@ -817,7 +889,7 @@ fn owner_creates_shared_workflow_and_replays_original_after_edit_and_restore() {
     let create = || {
         let output = instance
             .instance_cli()
-            .args(["workflow", "definition", "create"])
+            .args(["workflow", "create"])
             .arg(&file)
             .output()
             .unwrap();
@@ -984,7 +1056,7 @@ fn near_limit_workflow_round_trips_cli_and_api() {
     let call = |args: &[&str]| {
         let output = instance
             .instance_cli()
-            .args(["workflow", "definition"])
+            .args(["workflow"])
             .args(args)
             .output()
             .unwrap();
@@ -1160,7 +1232,7 @@ fn shared_workflow_deletion_follows_real_sibling_references_and_preserves_histor
     let definition_cli = |instance: &NamedInstance, args: &[&str]| {
         instance
             .instance_cli()
-            .args(["workflow", "definition"])
+            .args(["workflow"])
             .args(args)
             .output()
             .unwrap()

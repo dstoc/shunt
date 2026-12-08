@@ -94,8 +94,8 @@ This endpoint takes no query parameters:
 For an instance's `default` project, integrations can also watch their queue from the CLI:
 
 ```sh
-shunt --instance work workflow watch --queue --snapshot
-shunt --instance work workflow watch "$issue_uuid" --snapshot
+shunt --instance work issue watch --queue --snapshot
+shunt --instance work issue watch "$issue_uuid" --snapshot
 ```
 
 This feed emits newline-delimited JSON with numeric checkpoints (`--after`) and optional workflow state UUID filtering. Starting from a snapshot, apply each `entered` or `updated` event and remove an issue on `exited`. Save the queue state and checkpoint together.

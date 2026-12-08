@@ -11,7 +11,7 @@ shunt issue watch work/ops/42 --snapshot
 shunt --project work/ops issue watch 42 --after 120
 ```
 
-The first command prints the current issue and follows new changes. The second replays changes after sequence 120, then follows new changes. Use `--after 0` for all visible history. The watch closes if the credential or project access is withdrawn.
+The first command prints the current issue and follows new changes. The second replays changes after sequence 120, then follows new changes. Use `--after 0` for all visible history. The watch closes if the credential or project access is withdrawn. For an issue in the default project, you can also use `shunt --instance work issue watch ISSUE_UUID`. For another project, pass the UUID with `--project INSTANCE/PROJECT` or use a qualified issue number. Do not pass a separate instance selector with either form.
 
 Filter by `--state STATE_UUID` to see entries to, updates in, and exits from one state. Add `--kind KIND` to filter updates without hiding state entries or exits. Use `--since` (inclusive) and `--until` (exclusive) with Unix seconds to select historical changes. Time bounds do not filter new changes after the opening history boundary.
 
@@ -49,8 +49,8 @@ Start without a resume ID to receive a snapshot. Apply the whole snapshot before
 For the instance’s `default` project, integrations can also use this CLI feed:
 
 ```sh
-shunt --instance work workflow watch --queue --snapshot
-shunt --instance work workflow watch "$issue_uuid" --snapshot
+shunt --instance work issue watch --queue --snapshot
+shunt --instance work issue watch "$issue_uuid" --snapshot
 ```
 
 This feed uses numeric checkpoints and can filter by workflow state UUID. Starting from a snapshot, apply each `entered` or `updated` event and remove an issue on `exited`. Save the queue and its checkpoint together. Replay without a snapshot includes only history visible to the current credential and grant; it may omit issues already in the queue when the grant began. A queue event ID is the combination of sequence and issue UUID.

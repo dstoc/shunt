@@ -364,12 +364,7 @@ fn create_operations_project(instance: &NamedInstance) -> &'static str {
             .args(["--project", "work/default", "project", "show"]),
     );
     let workflow = settings["default_workflow_id"].as_str().unwrap();
-    let definition =
-        success(
-            instance
-                .instance_cli()
-                .args(["workflow", "definition", "show", workflow]),
-        );
+    let definition = success(instance.instance_cli().args(["workflow", "show", workflow]));
     success(instance.cli().args([
         "project",
         "create",

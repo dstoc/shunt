@@ -237,7 +237,7 @@ fn project_name_and_relation_bounds_guard_startup_and_offline_restore() -> Resul
     let workflow = view["default_workflow_id"].as_str().unwrap();
     let definition = instance
         .instance_cli()
-        .args(["workflow", "definition", "show", workflow])
+        .args(["workflow", "show", workflow])
         .output()?;
     assert!(definition.status.success(), "{definition:?}");
     let revision = serde_json::from_slice::<Value>(&definition.stdout)?["revision"].to_string();

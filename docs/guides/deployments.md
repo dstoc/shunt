@@ -55,7 +55,7 @@ shunt project create work/ops --name "Operations" \
 shunt --project work/ops project show
 ```
 
-Get `workflow_id` and its current `revision` from `shunt --project work/default project show` or `shunt --instance work workflow definition show WORKFLOW_ID`. Each project maintains its own issue numbers, pickup pause/archive state, and journals.
+Use the workflow’s `id` and current `revision` from `shunt --instance work workflow list`. Each project maintains its own issue numbers, pickup pause/archive state, and journals.
 
 ## Share an instance
 

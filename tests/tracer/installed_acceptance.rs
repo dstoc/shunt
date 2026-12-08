@@ -236,7 +236,7 @@ impl NamedAcceptance {
             .args([
                 "--instance",
                 "work",
-                "workflow",
+                "issue",
                 "watch",
                 "--queue",
                 "--snapshot",

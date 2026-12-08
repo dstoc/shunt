@@ -78,7 +78,7 @@ fn replace_policy_routes_each_ready_issue_and_preserves_the_claim_through_restar
     let mut watch = instance.instance_cli();
     watch
         .env("SHUNT_API_KEY", &integration)
-        .args(["workflow", "watch", "--queue", "--snapshot"]);
+        .args(["issue", "watch", "--queue", "--snapshot"]);
     let (watch, frames) = watch_frames(watch);
     let snapshot = queue_frame(&frames);
     assert_eq!(snapshot["type"], "snapshot");
