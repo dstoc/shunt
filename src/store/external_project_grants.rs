@@ -76,7 +76,7 @@ fn parse_grant_id(value: &str) -> Result<Uuid> {
 pub(super) fn latest_grant(db: &Connection, integration: Uuid) -> Result<Option<GrantObservation>> {
     let row = db
         .query_row(
-            "SELECT generation,grant_id,key_audit_id,sequence,scope,direct_move,create_issue,review_proposals,edit_context,edit_journal,read_projects,read_issues,read_artifacts,edit_issue,edit_labels,read_workflows,manage_workflows,manage_routing_policy,read_context,read_journals,read_shared_context,edit_issue_relations,park_issue,attach_artifacts
+            "SELECT generation,grant_id,key_audit_id,sequence,scope,direct_move,create_issue,review_proposals,edit_context,edit_journal,read_projects,read_issues,read_artifacts,edit_issue,edit_labels,read_workflows,manage_workflows,manage_routing_policy,read_context,read_journals,read_shared_context,edit_issue_relations,park_issue,attach_artifacts,read_runs,read_usage
              FROM external_project_grants WHERE integration_id=? ORDER BY generation DESC LIMIT 1",
             [integration.to_string()],
             |r| {
@@ -105,6 +105,8 @@ pub(super) fn latest_grant(db: &Connection, integration: Uuid) -> Result<Option<
                     r.get::<_, bool>(21)?,
                     r.get::<_, bool>(22)?,
                     r.get::<_, bool>(23)?,
+                    r.get::<_, bool>(24)?,
+                    r.get::<_, bool>(25)?,
                 ))
             },
         )
@@ -135,6 +137,8 @@ pub(super) fn latest_grant(db: &Connection, integration: Uuid) -> Result<Option<
             edit_issue_relations,
             park_issue,
             attach_artifacts,
+            read_runs,
+            read_usage,
         )| {
             let scope = match scope.as_str() {
                 "no_projects" => GrantScope::NoProjects,
@@ -169,6 +173,8 @@ pub(super) fn latest_grant(db: &Connection, integration: Uuid) -> Result<Option<
                     (edit_issue_relations, Capability::EditIssueRelations),
                     (park_issue, Capability::ParkIssue),
                     (attach_artifacts, Capability::AttachArtifacts),
+                    (read_runs, Capability::ReadRuns),
+                    (read_usage, Capability::ReadUsage),
                 ]
                 .into_iter()
                 .filter_map(|(enabled, capability)| enabled.then_some(capability))
@@ -195,8 +201,8 @@ fn write(
     let kind = if scope.active() { GRANTED } else { REVOKED };
     let sequence = activity::record_instance_event(tx, kind, actor)?;
     tx.execute(
-        "INSERT INTO external_project_grants(integration_id,generation,grant_id,sequence,key_audit_id,scope,direct_move,create_issue,review_proposals,edit_context,edit_journal,read_projects,read_issues,read_artifacts,edit_issue,edit_labels,read_workflows,manage_workflows,manage_routing_policy, read_context,read_journals,read_shared_context,edit_issue_relations,park_issue,attach_artifacts) VALUES(?1,?2,?3,?4,?1,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
-        params![audit_id.to_string(), generation, grant_id.to_string(), sequence, scope.as_str(), capabilities.contains(&Capability::DirectMove), capabilities.contains(&Capability::CreateIssue), capabilities.contains(&Capability::ReviewProposals), capabilities.contains(&Capability::ManageContext), capabilities.contains(&Capability::ManageJournals), capabilities.contains(&Capability::ReadProjects), capabilities.contains(&Capability::ReadIssues), capabilities.contains(&Capability::ReadArtifacts), capabilities.contains(&Capability::EditIssue), capabilities.contains(&Capability::EditLabels), capabilities.contains(&Capability::ReadWorkflows), capabilities.contains(&Capability::ManageWorkflows), capabilities.contains(&Capability::ManageRoutingPolicy), capabilities.contains(&Capability::ReadContext), capabilities.contains(&Capability::ReadJournals), capabilities.contains(&Capability::ReadSharedContext), capabilities.contains(&Capability::EditIssueRelations), capabilities.contains(&Capability::ParkIssue), capabilities.contains(&Capability::AttachArtifacts)],
+        "INSERT INTO external_project_grants(integration_id,generation,grant_id,sequence,key_audit_id,scope,direct_move,create_issue,review_proposals,edit_context,edit_journal,read_projects,read_issues,read_artifacts,edit_issue,edit_labels,read_workflows,manage_workflows,manage_routing_policy, read_context,read_journals,read_shared_context,edit_issue_relations,park_issue,attach_artifacts,read_runs,read_usage) VALUES(?1,?2,?3,?4,?1,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
+        params![audit_id.to_string(), generation, grant_id.to_string(), sequence, scope.as_str(), capabilities.contains(&Capability::DirectMove), capabilities.contains(&Capability::CreateIssue), capabilities.contains(&Capability::ReviewProposals), capabilities.contains(&Capability::ManageContext), capabilities.contains(&Capability::ManageJournals), capabilities.contains(&Capability::ReadProjects), capabilities.contains(&Capability::ReadIssues), capabilities.contains(&Capability::ReadArtifacts), capabilities.contains(&Capability::EditIssue), capabilities.contains(&Capability::EditLabels), capabilities.contains(&Capability::ReadWorkflows), capabilities.contains(&Capability::ManageWorkflows), capabilities.contains(&Capability::ManageRoutingPolicy), capabilities.contains(&Capability::ReadContext), capabilities.contains(&Capability::ReadJournals), capabilities.contains(&Capability::ReadSharedContext), capabilities.contains(&Capability::EditIssueRelations), capabilities.contains(&Capability::ParkIssue), capabilities.contains(&Capability::AttachArtifacts), capabilities.contains(&Capability::ReadRuns), capabilities.contains(&Capability::ReadUsage)],
     )?;
     for project in projects {
         tx.execute(

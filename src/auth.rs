@@ -285,6 +285,11 @@ impl Keys {
         hmac::Key::new(hmac::HMAC_SHA256, seed.as_ref())
     }
 
+    pub(crate) fn shared_runs_cursor_seed(&self) -> hmac::Key {
+        let tag = hmac::sign(&self.seed, b"shunt/shared-project-runs/aead/v1");
+        hmac::Key::new(hmac::HMAC_SHA256, tag.as_ref())
+    }
+
     pub(crate) fn claim_list_cursor_seed(&self) -> hmac::Key {
         let tag = hmac::sign(&self.seed, b"shunt/claim-list-cursor/aead/v1\0");
         hmac::Key::new(hmac::HMAC_SHA256, tag.as_ref())

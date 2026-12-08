@@ -1801,7 +1801,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     for (key, visible, hidden) in [
         (None, "workflow", ""),
         (Some("sk-shu-synthetic-owner"), "project", "run"),
-        (Some("sk-she-synthetic-integration"), "issue", "agent"),
+        (Some("sk-she-synthetic-integration"), "issue", "member"),
         (Some("sk-shn-synthetic-runner"), "runner", "agent"),
         (Some("sk-shr-synthetic-run"), "issue", "workflow"),
         (Some("synthetic-unknown"), "runner", ""),
@@ -1817,7 +1817,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
             assert!(!entry(hidden), "{hidden} unexpectedly visible:\n{page}");
         }
         if key.is_some_and(|key| key.starts_with("sk-she-")) {
-            for name in ["workflow", "routing"] {
+            for name in ["workflow", "routing", "agent", "usage"] {
                 assert!(entry(name), "{name} missing from integration help:\n{page}");
             }
         }
@@ -2384,13 +2384,17 @@ fn owner_history_help_distinguishes_issue_and_run_shapes() {
 }
 
 #[test]
-fn active_agent_list_help_describes_json_only_for_owner() {
-    let help = |key: &str, args: &[&str]| {
-        let output = cli().env("SHUNT_API_KEY", key).args(args).output().unwrap();
+fn agent_list_help_separates_owned_and_shared_json() {
+    let help = |key: Option<&str>, args: &[&str]| {
+        let mut command = cli();
+        if let Some(key) = key {
+            command.env("SHUNT_API_KEY", key);
+        }
+        let output = command.args(args).output().unwrap();
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout).unwrap()
     };
-    let owner = "sk-shu-synthetic-owner";
+    let owner = Some("sk-shu-synthetic-owner");
     let long = help(owner, &["agent", "list", "--help"]);
     for fragment in [
         "JSON Output",
@@ -2402,10 +2406,38 @@ fn active_agent_list_help_describes_json_only_for_owner() {
         assert!(long.contains(fragment), "{fragment:?} missing from {long}");
     }
     assert!(!help(owner, &["agent", "list", "-h"]).contains("JSON Output"));
+
+    let integration = Some("sk-she-synthetic-integration");
+    let shared = help(integration, &["agent", "list", "--help"]);
+    for fragment in [
+        "JSON Output",
+        "type SharedRunPage =",
+        "type SharedRun =",
+        "next_cursor:",
+        "registered_at:",
+    ] {
+        assert!(
+            shared.contains(fragment),
+            "{fragment:?} missing from {shared}"
+        );
+    }
+    for private in [
+        "type ActiveAgentRun",
+        "runner:",
+        "runner_name:",
+        "launch_context:",
+        "logs:",
+        "receipt:",
+        "usage:",
+        "stop_pending",
+    ] {
+        assert!(!shared.contains(private), "{private:?} leaked in {shared}");
+    }
+    assert!(!help(integration, &["agent", "list", "-h"]).contains("JSON Output"));
     for key in [
-        "sk-shr-synthetic-run",
-        "sk-shn-synthetic-runner",
-        "sk-she-synthetic-integration",
+        None,
+        Some("sk-shr-synthetic-run"),
+        Some("sk-shn-synthetic-runner"),
     ] {
         assert!(!help(key, &["agent", "list", "--help"]).contains("JSON Output"));
     }
@@ -5494,5 +5526,74 @@ async fn delegated_graph_commands_use_one_qualified_request() {
             .any(|line| line.split_whitespace().next() == Some("revoke")),
         "{help}"
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn shared_run_and_usage_commands_send_one_qualified_request() {
+    const KEY: &str = "sk-she-fixture-observer";
+    const RUN: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+            let sent = sent.clone();
+            async move {
+                assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
+                assert_eq!(method, Method::GET);
+                sent.send(uri.to_string()).unwrap();
+                Json(json!({"ok":true}))
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let base = "/instances/lab/v1/projects/ops/runs";
+    let cases: &[(&[&str], &str)] = &[
+        (&["agent", "list"], base),
+        (
+            &["agent", "list", "--cursor", "sample-cursor"],
+            &format!("{base}?cursor=sample-cursor"),
+        ),
+        (&["agent", "history", RUN], &format!("{base}/{RUN}")),
+        (&["usage", "show", RUN], &format!("{base}/{RUN}/usage")),
+        (
+            &["usage", "export", "--since", "1", "--until", "8"],
+            &format!("{base}/usage?since=1&until=8"),
+        ),
+    ];
+    for (i, (args, expected)) in cases.iter().enumerate() {
+        let mut command = cli();
+        command
+            .env("SHUNT_API_KEY", KEY)
+            .env("SHUNT_SERVER", &origin);
+        if i % 2 == 0 {
+            command.env("SHUNT_PROJECT", "lab/ops");
+        } else {
+            command
+                .env("SHUNT_PROJECT", "other/unselected")
+                .args(["--project", "lab/ops"]);
+        }
+        command.args(*args);
+        assert_eq!(
+            parse_report(bounded_output(command).await),
+            json!({"ok":true})
+        );
+        assert_eq!(seen.try_recv().unwrap(), *expected);
+        assert!(seen.try_recv().is_err());
+    }
+    let mut command = cli();
+    command
+        .env("SHUNT_API_KEY", KEY)
+        .env("SHUNT_SERVER", &origin)
+        .args(["agent", "list"]);
+    let no_scope = bounded_output(command).await;
+    assert!(!no_scope.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_scope.stderr).contains("select a project as instance/project")
+    );
+    assert!(seen.try_recv().is_err());
     server.abort();
 }

@@ -45,6 +45,7 @@ pub(crate) mod runner_activity;
 pub(crate) mod runner_backoff;
 pub(crate) mod runner_pickup;
 pub(crate) mod runner_registry;
+pub(crate) mod shared_runs;
 mod transitions;
 pub(crate) mod usage_export;
 
@@ -109,7 +110,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 const RUNNER_ID: &str = "11111111-1111-4111-8111-111111111111";
-pub(crate) const SCHEMA_VERSION: u32 = 88;
+pub(crate) const SCHEMA_VERSION: u32 = 89;
 
 #[cfg(test)]
 enum RunAccess {
@@ -464,6 +465,7 @@ impl Store {
             runner_registry::fixture(&tx, &keys, bearer)?;
         }
         project_archive::verify(&tx)?;
+        shared_runs::verify_registration_projects(&tx)?;
         integration_keys::verify(&tx)?;
         external_project_grants::verify(&tx)?;
         #[cfg(test)]

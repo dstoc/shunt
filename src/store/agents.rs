@@ -526,8 +526,9 @@ impl Store {
                 runner_user, credential.generation],
         )?;
         tx.execute(
-            "INSERT INTO activity(kind,actor,run_id,timestamp) VALUES('agent_registered',?,?,?)",
-            params![runner, id.to_string(), now],
+            "INSERT INTO activity(kind,actor,run_id,timestamp,project_id)
+             VALUES('agent_registered',?,?,?,?)",
+            params![runner, id.to_string(), now, project],
         )?;
         let (project, workflow, state) = assignment_names(&tx, project, state, workflow_revision)?;
         tx.commit()?;
