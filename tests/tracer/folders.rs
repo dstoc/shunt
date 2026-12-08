@@ -314,7 +314,7 @@ fn folder_cli_uploads_and_replays_an_exact_directory() -> Result<()> {
     fs::write(&member, b"replacement")?;
     for (key, base, error) in [
         (instance.owner.as_str(), "1", "HTTP 409"),
-        (RUNNER, "2", "--folder requires an owner key"),
+        (RUNNER, "2", "--folder is unavailable with this credential"),
     ] {
         let refused = upload(key, &id, &source, base, &second)?;
         assert!(!refused.status.success() && refused.stdout.is_empty());

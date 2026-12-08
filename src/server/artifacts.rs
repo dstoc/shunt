@@ -1,20 +1,29 @@
 use super::*;
 use crate::artifacts::{FindVersion, ListNames, Reaffirm, Receipt, ShowVersions, Upload, Version};
-use axum::extract::rejection::QueryRejection;
+use crate::store::artifacts::AttachmentAuthority;
+use axum::{
+    extract::{FromRequest, Request, rejection::QueryRejection},
+    response::ErrorResponse,
+};
 
 pub(super) async fn upload(
     State(app): State<App>,
     Path(issue): Path<Uuid>,
     Query(meta): Query<Upload>,
     headers: HeaderMap,
-    bytes: axum::body::Bytes,
-) -> Result<Json<Receipt>, ApiError> {
+    body: Request,
+) -> Result<Json<Receipt>, ErrorResponse> {
     let key = bearer(&headers)?;
+    if crate::api_key::Kind::of(&key) == Some(crate::api_key::Kind::Integration) {
+        return Err(ApiError::Domain(Error::Unauthorized).into());
+    }
     if meta.project.is_some() {
         return Err(ApiError::Domain(Error::Invalid(
             "owner upload selects the project in its path",
-        )));
+        ))
+        .into());
     }
+    let bytes = axum::body::Bytes::from_request(body, &()).await?;
     let checked = meta.check(bytes).map_err(ApiError::Domain)?;
     Ok(Json(
         app.change(move |db| db.publish_artifact(&key, issue, checked))
@@ -51,21 +60,44 @@ pub(super) async fn upload_selected(
     Path((project, issue)): Path<(String, String)>,
     Query(meta): Query<Upload>,
     headers: HeaderMap,
-    bytes: axum::body::Bytes,
-) -> Result<Json<Receipt>, ApiError> {
+    body: Request,
+) -> Result<Json<Receipt>, ErrorResponse> {
     let key = bearer(&headers)?;
+    let preflight = preflight_attachment(&app, &key, Some(&project), &issue).await?;
     if meta.project.is_some() {
-        return Err(ApiError::Domain(Error::Invalid(
-            "owner upload selects the project in its path",
-        )));
+        return Err(
+            ApiError::Domain(Error::Invalid("upload selects the project in its path")).into(),
+        );
     }
+    let bytes = axum::body::Bytes::from_request(body, &()).await?;
     let checked = meta.check(bytes).map_err(ApiError::Domain)?;
     Ok(Json(
-        app.change(move |db| {
-            db.publish_artifact_in_scope(&key, Some(&project), issue.as_str(), checked)
+        app.change(move |db| match preflight {
+            Some(scope) => db.publish_integration_artifact(&key, scope, checked),
+            None => db.publish_artifact_in_scope(&key, Some(&project), issue.as_str(), checked),
         })
         .await?,
     ))
+}
+
+// Authenticate before extracting the bounded request body. The database
+// snapshot and mutex are released before reading bytes from the client.
+pub(super) async fn preflight_attachment(
+    app: &App,
+    key: &str,
+    project: Option<&str>,
+    issue: &str,
+) -> Result<Option<AttachmentAuthority>, ApiError> {
+    if crate::api_key::Kind::of(key) != Some(crate::api_key::Kind::Integration) {
+        return Ok(None);
+    }
+    let project = project
+        .ok_or(ApiError::Domain(Error::Unauthorized))?
+        .to_owned();
+    let (key, issue) = (key.to_owned(), issue.to_owned());
+    app.db(move |db| db.preflight_integration_attachment(&key, &project, &issue))
+        .await
+        .map(Some)
 }
 
 pub(super) async fn reaffirm(

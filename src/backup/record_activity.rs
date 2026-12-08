@@ -217,14 +217,24 @@ const TYPED_AGENT_STARTS: &str = "
     GROUP BY run_id HAVING count(*)=1
       AND count(*) FILTER (WHERE actor=run_id AND issue_id IS NULL AND claim_id IS NULL)=1";
 
-pub(super) fn verify_file_publications(db: &Connection) -> Result<()> {
+pub(super) fn verify_artifact_publications(db: &Connection) -> Result<()> {
     // The revision history verifier checks publication order within each workflow.
     // The recorded revision and its successor bound the effective interval.
+    // The credential-history and audience verifiers check the event-time key,
+    // grant lifetime, project membership, and route boundary. Require this
+    // exact grant's own audience and attachment capability on the publication.
     let consistent: bool = db.query_row(
         &format!(
-            "WITH lifetimes AS MATERIALIZED ({CLAIM_LIFETIMES}), starts AS ({TYPED_AGENT_STARTS})
+            "WITH lifetimes AS MATERIALIZED ({CLAIM_LIFETIMES}), starts AS ({TYPED_AGENT_STARTS}),
+             uploads AS MATERIALIZED (
+                 SELECT id,issue,base_version,state_entry_version,publication_sequence,0 AS folder
+                 FROM artifact_versions WHERE request_id IS NOT NULL
+                 UNION ALL
+                 SELECT id,issue,base_version,state_entry_version,publication_sequence,1
+                 FROM artifact_folders WHERE request_id IS NOT NULL
+             )
              SELECT NOT EXISTS (
-                 SELECT 1 FROM artifact_versions v
+                 SELECT 1 FROM uploads v
                  JOIN issues i ON i.id=v.issue
                  LEFT JOIN activity a ON a.sequence=v.publication_sequence
                  LEFT JOIN claims c ON c.id=a.claim_id
@@ -235,15 +245,59 @@ pub(super) fn verify_file_publications(db: &Connection) -> Result<()> {
                  LEFT JOIN workflow_states state ON (state.revision,state.id)=(published.revision,a.workflow_state)
                  LEFT JOIN activity publication ON publication.definition_revision=published.revision
                       AND publication.kind='workflow_definition_published'
-                 WHERE v.request_id IS NOT NULL AND (
+                 WHERE (
                      a.kind IS NOT 'artifact_published' OR a.issue_id IS NOT v.issue
                      OR a.issue_version IS NOT v.base_version+1 OR a.issue_version>i.version
-                     OR CASE WHEN a.run_id IS NULL THEN
+                     OR a.action IS NOT NULL OR a.from_state IS NOT NULL
+                     OR a.from_entry_version IS NOT NULL OR a.workflow_revision IS NOT NULL
+                     OR CASE
+                     WHEN a.external_credential_id IS NOT NULL THEN (
+                         a.run_id IS NULL AND a.claim_id IS NULL AND a.route_project_id IS i.project_id
+                         AND EXISTS (
+                             SELECT 1 FROM integration_key_history h
+                             JOIN integration_key k ON k.id=h.integration_id
+                             JOIN external_project_grants g ON g.integration_id=k.id AND g.grant_id=a.route_grant_id
+                             JOIN actor_route_activity audience
+                               ON (audience.sequence,audience.issue_id,audience.grant_id,audience.project_id)
+                                = (a.sequence,v.issue,g.grant_id,i.project_id)
+                             WHERE h.credential_id=a.external_credential_id AND k.actor=a.route_actor
+                               AND a.actor=('external:'||k.actor) AND g.attach_artifacts=1 AND audience.related=0
+                         )
+                         AND state.kind='active' AND publication.sequence<a.sequence
+                         AND NOT EXISTS (
+                             SELECT 1 FROM activity successor
+                             WHERE successor.kind='workflow_definition_published'
+                               AND successor.definition_revision=(
+                                   SELECT next.revision FROM workflow_definitions next
+                                   WHERE next.workflow_id=published.workflow_id AND next.revision>published.revision
+                                   ORDER BY next.revision LIMIT 1
+                               )
+                               AND successor.sequence<=a.sequence
+                         )
+                         AND v.state_entry_version=(
+                             SELECT CASE WHEN visit.sequence<a.sequence AND visit.workflow_state IS a.workflow_state
+                                          AND graph.workflow_id=published.workflow_id THEN visit.issue_version END
+                             FROM activity visit
+                             JOIN workflow_definitions graph ON graph.revision=visit.definition_revision
+                             WHERE visit.issue_id=v.issue AND visit.issue_version<=v.base_version
+                               AND visit.kind IN ('issue_created','proposal_approved','issue_transitioned','issue_directly_moved')
+                             ORDER BY visit.issue_version DESC LIMIT 1
+                         )
+                         AND coalesce((
+                             SELECT visit.sequence>a.sequence FROM activity visit
+                             WHERE visit.issue_id=v.issue AND visit.issue_version>v.base_version
+                               AND visit.kind IN ('issue_created','proposal_approved','issue_transitioned','issue_directly_moved')
+                             ORDER BY visit.issue_version LIMIT 1
+                         ), true)
+                     ) IS NOT TRUE
+                     WHEN a.route_actor IS NOT NULL OR a.route_project_id IS NOT NULL OR a.route_grant_id IS NOT NULL
+                       THEN TRUE
+                     WHEN a.run_id IS NULL THEN
                          NOT EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor AND
                         (u.id='user' OR (u.grant_sequence<a.sequence
                         AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence)))) OR a.claim_id IS NOT NULL
                      ELSE (
-                         a.actor IS r.id AND c.run_id IS r.id AND c.issue_id IS v.issue
+                         v.folder=0 AND a.actor IS r.id AND c.run_id IS r.id AND c.issue_id IS v.issue
                          AND r.issue_id IS NULL AND r.execution_id IS NOT NULL
                          AND r.agent_project IS i.project_id
                          AND published.workflow_id IS r.agent_workflow AND a.workflow_state IS r.agent_state
@@ -281,17 +335,16 @@ pub(super) fn verify_file_publications(db: &Connection) -> Result<()> {
                      ) IS NOT TRUE END
                  )
              ) AND NOT EXISTS (
-                 SELECT 1 FROM activity a LEFT JOIN artifact_versions v ON v.publication_sequence=a.sequence
+                 SELECT 1 FROM activity a LEFT JOIN uploads v ON v.publication_sequence=a.sequence
                  WHERE a.kind='artifact_published' AND v.id IS NULL
-                   AND (NOT EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor AND
-                        (u.id='user' OR (u.grant_sequence<a.sequence
-                        AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence)))) OR a.run_id IS NOT NULL OR a.claim_id IS NOT NULL)
+             ) AND NOT EXISTS (
+                 SELECT 1 FROM uploads GROUP BY publication_sequence HAVING count(*)<>1
              )"
         ),
         [],
         |row| row.get(0),
     )?;
-    ensure!(consistent, "inconsistent file publication activity");
+    ensure!(consistent, "inconsistent artifact publication activity");
     Ok(())
 }
 

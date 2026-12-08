@@ -641,7 +641,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
         .mut_subcommand("artifact", |sub| {
             if kind == Integration {
                 return sub.mut_subcommands(|verb| {
-                    let visible = matches!(verb.get_name(), "list" | "show" | "get" | "current");
+                    let visible = matches!(verb.get_name(), "list" | "show" | "get" | "current" | "attach");
                     verb.hide(!visible)
                 });
             }

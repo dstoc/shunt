@@ -74,6 +74,7 @@ shunt --instance work integration grant revoke ci --base-version "$grant_version
 | `read-projects` | List granted projects and inspect their default workflow, pause, and archive settings. |
 | `read-issues` | List and inspect shared issues, labels, comments, and retained comment revisions. Relations omit endpoints or resolution paths outside the grant. |
 | `read-artifacts` | List attachments, inspect retained versions, and retrieve their exact stored contents. |
+| `attach-artifacts` | Attach a new artifact version to an issue currently routed to the integration. |
 | `read-context` | List and read context in granted projects, including project-state context and retained revisions. Excludes shared context. |
 | `read-journals` | Read the current and retained journal versions in granted projects. |
 | `read-shared-context` | List and read shared instance and shared state context using the explicit `--shared` on `context list` or `context show`. Excludes project context. |
@@ -169,6 +170,8 @@ shunt --project work/default issue transition 1 accept \
   --base-version "$(printf '%s' "$actions" | jq -er .version)" \
   --workflow-revision "$(printf '%s' "$actions" | jq -er .workflow_revision)"
 ```
+
+`attach-artifacts` permits `shunt artifact attach ISSUE NAME` with any supported input, including files and folder snapshots. Supply the observed issue version. The route and grant must still permit the upload when it finishes. An attachment keeps the issue in its current state; inspect the action again to see its current evidence. This capability does not grant artifact reads or reaffirmation.
 
 If the transition requires evidence, read `artifact_gates` from `issue actions` and pass one `--evidence-version UUID` per satisfied gate in definition order. If Shunt returns HTTP 409, inspect the issue again before retrying.
 
