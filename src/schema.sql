@@ -133,6 +133,7 @@ CREATE TABLE issues (
     description TEXT CHECK (description IS NULL OR length(CAST(description AS BLOB))<=8192),
     version INTEGER NOT NULL DEFAULT 1,
     strikes INTEGER NOT NULL DEFAULT 0,
+    pickup_since INTEGER NOT NULL DEFAULT 0 CHECK(pickup_since>=0),
     manually_parked INTEGER NOT NULL DEFAULT 0 CHECK (manually_parked IN (0,1)),
     workflow_state TEXT DEFAULT 'b27b9e16-41d0-486a-90cf-b0681f9a0056',
     state_entry_version INTEGER DEFAULT 1 CHECK(state_entry_version BETWEEN 1 AND version),
@@ -167,11 +168,27 @@ CREATE TABLE issue_runner_opt_ins (
     workflow_id TEXT NOT NULL,
     state_id TEXT,
     issue_number INTEGER NOT NULL,
+    pickup_since INTEGER NOT NULL DEFAULT 0 CHECK(pickup_since>=0),
     PRIMARY KEY(issue_id,user_id)
 ) STRICT;
 
 CREATE INDEX issue_runner_pickup ON issue_runner_opt_ins
     (user_id,project_id,workflow_id,state_id,issue_number);
+
+CREATE INDEX personal_launch_candidates ON issue_runner_opt_ins
+    (user_id,project_id,workflow_id,state_id,pickup_since,issue_id);
+
+CREATE TRIGGER consent_wait_insert AFTER INSERT ON issue_runner_opt_ins
+BEGIN
+    UPDATE issue_runner_opt_ins SET pickup_since=(SELECT pickup_since FROM issues WHERE id=NEW.issue_id)
+    WHERE (issue_id,user_id)=(NEW.issue_id,NEW.user_id);
+END;
+
+CREATE TRIGGER consent_wait_update AFTER UPDATE OF pickup_since ON issues
+WHEN OLD.pickup_since IS NOT NEW.pickup_since
+BEGIN
+    UPDATE issue_runner_opt_ins SET pickup_since=NEW.pickup_since WHERE issue_id=NEW.id;
+END;
 
 CREATE TRIGGER consent_issue_projection
 AFTER UPDATE OF project_id,workflow_id,workflow_state,number ON issues
@@ -633,6 +650,12 @@ CREATE TABLE activity_related (
 
 CREATE INDEX actor_activity_sequence ON activity_related(sequence, issue_id);
 
+CREATE INDEX launch_candidates_by_wait ON issues(project_id,workflow_id,workflow_state,pickup_since,id)
+    WHERE manually_parked=0 AND duplicate_of IS NULL AND strikes<3;
+CREATE INDEX live_run_coverage ON runs(agent_project,agent_workflow,agent_state)
+    WHERE issue_id IS NULL AND finish IS NULL AND recovery IS NULL;
+CREATE INDEX launch_claim_times ON activity(run_id,kind,timestamp)
+    WHERE kind IN ('agent_registered','issue_claimed');
 CREATE INDEX issues_availability_tail ON issues(workflow_id,workflow_state,project_id,number)
     WHERE manually_parked=0;
 

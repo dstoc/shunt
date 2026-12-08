@@ -82,6 +82,21 @@ Revision `0` means no setting exists. Repeat `--pair MODEL EFFORT` to allow
 several pairs, or use `--clear` to make the state ineligible for new agent runs.
 Existing claims can finish.
 
+## How Shunt uses a free slot
+
+Shunt first considers work that no reserved or active run can claim. It picks
+the oldest eligible issue in that group, breaking ties by issue ID. If every
+eligible issue is covered, it picks the oldest covered issue instead. The issue's
+route lists acceptable model and effort pairs in order. Shunt uses the first
+pair that the state allows and a free profile on this runner can serve. It does
+not wait for a different runner.
+
+A new reservation gets five minutes to make its first claim before Shunt
+starts another run for the same work. Each successful claim starts a fresh
+five-minute wait. These waits affect only issues that run could claim; they
+do not delay an existing run's next claim or a launch for incompatible work.
+Starting a run does not assign it the issue that prompted the launch.
+
 ## Wrap the executor
 
 By default the runner starts `shunt execute`, which prepares the workspace and

@@ -262,6 +262,15 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
     let mut stream = open(&url);
     let beta_offer = frame(&mut stream);
     assert_eq!(beta_offer["instance_id"], "beta");
+    // Observe a genuine offer in each instance without relying on offer rotation.
+    // Pause only beta pickup long enough for alpha to become the next candidate.
+    let beta_pickup = |revision, paused| {
+        http().put(format!("{}/v1/projects/default/pickup", scoped(&url, "beta")))
+            .bearer_auth(owner)
+            .json(&json!({"base_revision":revision,"paused":paused}))
+            .send().unwrap().error_for_status().unwrap()
+    };
+    beta_pickup(1, true);
     let alpha_issue = new_issue(&url, owner, "alpha");
     assert_eq!(alpha_issue["number"], beta_issue["number"]);
     let issue_in = |instance: &str| {
@@ -285,6 +294,7 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
             break offer;
         }
     };
+    beta_pickup(2, false);
     let alpha_request = Uuid::new_v4();
     let beta_request = Uuid::new_v4();
     let ready = std::sync::Barrier::new(2);
@@ -320,7 +330,15 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
             )
         };
     assert_eq!(refused.status(), StatusCode::CONFLICT);
-    assert!(refused.text().unwrap().contains("runner slot is occupied"));
+    let reason = refused.text().unwrap();
+    assert!(
+        reason.contains("runner slot is occupied") || reason.contains("another project now has the next pickup offer"),
+        "{reason}"
+    );
+    // With the first assignment committed the common slot itself must block the sibling.
+    let occupied = register(&url, Uuid::new_v4(), losing_offer);
+    assert_eq!(occupied.status(), StatusCode::CONFLICT);
+    assert!(occupied.text().unwrap().contains("runner slot is occupied"));
     let assignment = json_response(assignment);
     assert_eq!(
         json_response(register(&url, request, winning_offer)),
