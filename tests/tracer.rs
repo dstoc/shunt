@@ -40,6 +40,8 @@ mod integration_issue_create;
 mod integration_key;
 #[path = "tracer/integration_proposal_review.rs"]
 mod integration_proposal_review;
+#[path = "tracer/integration_reads.rs"]
+mod integration_reads;
 #[path = "tracer/integration_recovery_gate.rs"]
 mod integration_recovery_gate;
 #[path = "tracer/issue_create.rs"]

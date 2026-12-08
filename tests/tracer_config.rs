@@ -2172,8 +2172,15 @@ async fn missing_command_help_uses_key_kind_and_retains_usage_error_status() {
         (
             "sk-she-synthetic-integration",
             &["issue"],
-            &["comment"],
-            &["comments", "comment-history", "comment-edit"],
+            &[
+                "comment",
+                "comments",
+                "comment-history",
+                "label",
+                "show",
+                "list",
+            ],
+            &["comment-edit"],
         ),
     ] {
         let mut command = cli();
@@ -4147,7 +4154,7 @@ async fn issue_labels_make_one_qualified_request() {
         }
         assert!(received.try_recv().is_err(), "unexpected label request");
     }
-    for credential in ["sk-she-actor", "sk-shr-run", "sk-shn-runner"] {
+    for credential in ["sk-shr-run", "sk-shn-runner"] {
         let mut command = cli();
         command
             .env("SHUNT_SERVER", &origin)
@@ -4156,6 +4163,21 @@ async fn issue_labels_make_one_qualified_request() {
         assert!(!bounded_output(command).await.status.success());
         assert!(received.try_recv().is_err());
     }
+    let mut denied = cli();
+    denied
+        .env("SHUNT_SERVER", &origin)
+        .env("SHUNT_API_KEY", "sk-she-actor")
+        .args([
+            "issue",
+            "label",
+            "add",
+            "lab/ops/42",
+            "new",
+            "--base-version",
+            "5",
+        ]);
+    assert!(!bounded_output(denied).await.status.success());
+    assert!(received.try_recv().is_err());
     server.abort();
 }
 
@@ -4376,8 +4398,10 @@ async fn direct_comment_edits_and_history_make_one_scoped_request_each() {
         let output = bounded_output(command).await;
         assert!(output.status.success());
         let help = String::from_utf8(output.stdout).unwrap();
-        assert!(
-            !help.contains("comment-edit") && !help.contains("comment-history"),
+        assert!(!help.contains("comment-edit"), "{help}");
+        assert_eq!(
+            help.contains("comment-history"),
+            key.starts_with("sk-she-"),
             "{help}"
         );
     }
@@ -5197,5 +5221,81 @@ async fn qualified_run_issue_operands_use_one_request_with_an_instance_assertion
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("cannot cross instances"));
     assert!(requests.try_recv().is_err());
+    server.abort();
+}
+
+#[tokio::test]
+async fn integration_shared_reads_are_one_project_qualified_request() {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+            let tx = tx.clone();
+            async move {
+                assert_eq!(headers["authorization"], "Bearer sk-she-fixture");
+                tx.send((method, uri.to_string())).unwrap();
+                Json(json!({"items":[],"next_cursor":null,"next_after":null,"next_before":null}))
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    for (args, expected) in [
+        (&["project", "list"][..], "/instances/work/v1/projects"),
+        (
+            &["project", "show"],
+            "/instances/work/v1/projects/ops/pickup",
+        ),
+        (
+            &["issue", "show", "work/ops/42"],
+            "/instances/work/v1/projects/ops/issues/42",
+        ),
+        (
+            &["issue", "list", "--json"],
+            "/instances/work/v1/projects/ops/issues",
+        ),
+        (
+            &["issue", "label", "list", "42"],
+            "/instances/work/v1/projects/ops/issues/42/labels",
+        ),
+        (
+            &["issue", "comments", "42"],
+            "/instances/work/v1/projects/ops/issues/42/comments",
+        ),
+        (
+            &["issue", "comment-history", "42", "7"],
+            "/instances/work/v1/projects/ops/issues/42/comments/7/history",
+        ),
+        (
+            &["artifact", "list", "42", "--json"],
+            "/instances/work/v1/projects/ops/issues/42/artifacts/names",
+        ),
+    ] {
+        let mut cmd = cli();
+        cmd.env("SHUNT_SERVER", &origin)
+            .env("SHUNT_PROJECT", "work/ops")
+            .env("SHUNT_API_KEY", "sk-she-fixture")
+            .args(args);
+        let output = bounded_output(cmd).await;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(rx.try_recv().unwrap(), (Method::GET, expected.into()));
+        assert!(rx.try_recv().is_err(), "{args:?} made an extra request");
+    }
+    let mut denied = cli();
+    denied
+        .env("SHUNT_SERVER", &origin)
+        .env("SHUNT_PROJECT", "work/ops")
+        .env("SHUNT_API_KEY", "sk-she-fixture")
+        .args([
+            "issue",
+            "show",
+            "42",
+            "--run",
+            "b79faaaf-b69b-4bab-b964-09dd70e8846e",
+        ]);
+    assert!(!bounded_output(denied).await.status.success());
+    assert!(rx.try_recv().is_err());
     server.abort();
 }

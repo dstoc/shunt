@@ -64,7 +64,11 @@ impl Command {
         selector: Option<&str>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            crate::api_key::Kind::of(project.owner_key) == Some(crate::api_key::Kind::Owner),
+            matches!(
+                (crate::api_key::Kind::of(project.owner_key), &self),
+                (Some(crate::api_key::Kind::Owner), _)
+                    | (Some(crate::api_key::Kind::Integration), Self::List { .. })
+            ),
             "issue label is not available with this credential"
         );
         let (issue, change) = match self {

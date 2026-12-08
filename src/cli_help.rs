@@ -420,7 +420,7 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
     use Kind::{Integration, Owner, Run};
 
     match (command.get_name(), kind) {
-        ("label", Owner) => command.mut_subcommands(|verb| {
+        ("label", Owner | Integration) => command.mut_subcommands(|verb| {
             typed_help::<crate::issue_labels::Labels>(verb, "JSON Output", None)
         }),
         ("create", Owner | Run | Integration) => typed_help::<Created>(command, "JSON Output", None),
@@ -431,7 +431,7 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             None,
         ),
         ("comment-edit", Owner) => typed_help::<CommentEditReceipt>(command, "JSON Output", None),
-        ("comment-history", Owner) => typed_help::<CommentHistory>(
+        ("comment-history", Owner | Integration) => typed_help::<CommentHistory>(
             command,
             "JSON Output\nPass next_after to --after when it is not null.",
             None,
@@ -474,6 +474,16 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
         ("handoff", Run) => typed_help::<AgentHandoff>(
             command,
             "JSON Output\nhas_hidden_blocker appears when a blocker or its canonical issue\nis outside the run's project.",
+            None,
+        ),
+        ("show", Integration) => typed_help::<crate::store::integration_reads::IntegrationIssueView>(
+            command,
+            "JSON Output\nRelations include only issues visible in the granted projects.",
+            None,
+        ),
+        ("comments", Integration) => typed_help::<crate::server::IntegrationCommentPage>(
+            command,
+            "JSON Output\nPass next_after to --after when it is not null.",
             None,
         ),
         ("show", Owner) => owner_show_help(command),
@@ -523,13 +533,21 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                 "agent" => kind == Owner,
                 "issue" => matches!(kind, Owner | Run | Integration),
                 "workflow" => kind == Owner,
+                "project" => matches!(kind, Owner | Integration),
                 "context" => matches!(kind, Owner | Integration),
                 "journal" => matches!(kind, Owner | Integration | Run),
-                "artifact" => matches!(kind, Owner | Run),
+                "artifact" => matches!(kind, Owner | Run | Integration),
                 "runner" => matches!(kind, Owner | Runner),
                 _ => kind == Owner,
             };
             sub.hide(!visible)
+        })
+        .mut_subcommand("project", |project| {
+            project.mut_subcommands(|verb| {
+                let visible = kind == Owner
+                    || (kind == Integration && matches!(verb.get_name(), "list" | "show"));
+                verb.hide(!visible)
+            })
         })
         .mut_subcommand("journal", |journal| {
             if kind != Run {
@@ -613,6 +631,12 @@ fn for_kind(command: Command, kind: Kind) -> Command {
             })
         })
         .mut_subcommand("artifact", |sub| {
+            if kind == Integration {
+                return sub.mut_subcommands(|verb| {
+                    let visible = matches!(verb.get_name(), "list" | "show" | "get" | "current");
+                    verb.hide(!visible)
+                });
+            }
             if kind == Run {
                 sub.mut_subcommands(|verb| {
                     if verb.get_name() == "attach" {
@@ -639,10 +663,9 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                 let visible = match verb.get_name() {
                     "create" => matches!(kind, Owner | Run | Integration),
                     "comment" => matches!(kind, Owner | Run | Integration),
-                    "list" | "show" | "comments" | "block" | "unblock"
-                    | "duplicate" => {
-                        matches!(kind, Owner | Run)
-                    }
+                    "list" | "show" | "comments" => matches!(kind, Owner | Run | Integration),
+                    "label" | "comment-history" => matches!(kind, Owner | Integration),
+                    "block" | "unblock" | "duplicate" => matches!(kind, Owner | Run),
                     "handoff" | "queue" | "claim" => kind == Run,
                     "watch" => matches!(kind, Owner | Run | Integration),
                     "actions" => matches!(kind, Owner | Run | Integration),
@@ -666,7 +689,13 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                 sub.mut_arg("claimed", |arg| arg.hide(kind != Run))
             })
             .mut_subcommand("show", |sub| {
-                sub.mut_arg("run", |arg| arg.hide(kind == Run))
+                sub.mut_arg("run", |arg| arg.hide(kind != Owner))
+            })
+            .mut_subcommand("label", |sub| {
+                sub.mut_subcommands(|verb| {
+                    let visible = kind == Owner || (kind == Integration && verb.get_name() == "list");
+                    verb.hide(!visible)
+                })
             })
             .mut_subcommands(|sub| issue_output_help(sub, kind))
         })

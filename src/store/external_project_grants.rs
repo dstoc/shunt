@@ -74,7 +74,7 @@ fn parse_grant_id(value: &str) -> Result<Uuid> {
 pub(super) fn latest_grant(db: &Connection, integration: Uuid) -> Result<Option<GrantObservation>> {
     let row = db
         .query_row(
-            "SELECT generation,grant_id,key_audit_id,sequence,scope,direct_move,create_issue,review_proposals,edit_context,edit_journal
+            "SELECT generation,grant_id,key_audit_id,sequence,scope,direct_move,create_issue,review_proposals,edit_context,edit_journal,read_projects,read_issues,read_artifacts
              FROM external_project_grants WHERE integration_id=? ORDER BY generation DESC LIMIT 1",
             [integration.to_string()],
             |r| {
@@ -89,6 +89,9 @@ pub(super) fn latest_grant(db: &Connection, integration: Uuid) -> Result<Option<
                     r.get::<_, bool>(7)?,
                     r.get::<_, bool>(8)?,
                     r.get::<_, bool>(9)?,
+                    r.get::<_, bool>(10)?,
+                    r.get::<_, bool>(11)?,
+                    r.get::<_, bool>(12)?,
                 ))
             },
         )
@@ -105,6 +108,9 @@ pub(super) fn latest_grant(db: &Connection, integration: Uuid) -> Result<Option<
             review_proposals,
             edit_context,
             edit_journal,
+            read_projects,
+            read_issues,
+            read_artifacts,
         )| {
             let scope = match scope.as_str() {
                 "selected" => GrantScope::Selected,
@@ -124,6 +130,9 @@ pub(super) fn latest_grant(db: &Connection, integration: Uuid) -> Result<Option<
                     (review_proposals, Capability::ReviewProposals),
                     (edit_context, Capability::ManageContext),
                     (edit_journal, Capability::ManageJournals),
+                    (read_projects, Capability::ReadProjects),
+                    (read_issues, Capability::ReadIssues),
+                    (read_artifacts, Capability::ReadArtifacts),
                 ]
                 .into_iter()
                 .filter_map(|(enabled, capability)| enabled.then_some(capability))
@@ -150,8 +159,8 @@ fn write(
     let kind = if scope.active() { GRANTED } else { REVOKED };
     let sequence = activity::record_instance_event(tx, kind, actor)?;
     tx.execute(
-        "INSERT INTO external_project_grants(integration_id,generation,grant_id,sequence,key_audit_id,scope,direct_move,create_issue,review_proposals,edit_context,edit_journal) VALUES(?1,?2,?3,?4,?1,?5,?6,?7,?8,?9,?10)",
-        params![audit_id.to_string(), generation, grant_id.to_string(), sequence, scope.as_str(), capabilities.contains(&Capability::DirectMove), capabilities.contains(&Capability::CreateIssue), capabilities.contains(&Capability::ReviewProposals), capabilities.contains(&Capability::ManageContext), capabilities.contains(&Capability::ManageJournals)],
+        "INSERT INTO external_project_grants(integration_id,generation,grant_id,sequence,key_audit_id,scope,direct_move,create_issue,review_proposals,edit_context,edit_journal,read_projects,read_issues,read_artifacts) VALUES(?1,?2,?3,?4,?1,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        params![audit_id.to_string(), generation, grant_id.to_string(), sequence, scope.as_str(), capabilities.contains(&Capability::DirectMove), capabilities.contains(&Capability::CreateIssue), capabilities.contains(&Capability::ReviewProposals), capabilities.contains(&Capability::ManageContext), capabilities.contains(&Capability::ManageJournals), capabilities.contains(&Capability::ReadProjects), capabilities.contains(&Capability::ReadIssues), capabilities.contains(&Capability::ReadArtifacts)],
     )?;
     for project in projects {
         tx.execute(
@@ -420,6 +429,50 @@ pub(super) fn project_grant_for(
         grant,
         principal,
     }))
+}
+
+/// An active grant observed in the same transaction as the read. This does
+/// not check or confer a route, and cannot authorize a write.
+pub(super) fn read_grant(
+    tx: &Transaction<'_>,
+    keys: &Keys,
+    key: &str,
+    capability: Capability,
+) -> Result<GrantObservation> {
+    let principal = integration_keys::authorize(tx, keys, Proof::Bearer(key))?;
+    latest_grant(tx, principal.integration)?
+        .filter(|grant| grant.scope.active() && grant.capabilities.contains(&capability))
+        .ok_or(Error::Unauthorized)
+}
+
+impl GrantObservation {
+    pub(super) fn allows_project(&self, tx: &Transaction<'_>, project: &str) -> Result<bool> {
+        Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects p WHERE p.id=?1 AND
+             (?2 OR EXISTS(SELECT 1 FROM external_project_grant_members
+                       WHERE grant_id=?3 AND project_id=p.id)))",
+            params![
+                project,
+                self.scope == GrantScope::All,
+                self.grant_id.to_string()
+            ],
+            |r| r.get(0),
+        )?)
+    }
+}
+
+pub(super) fn read_project_grant(
+    tx: &Transaction<'_>,
+    keys: &Keys,
+    key: &str,
+    project: &str,
+    capability: Capability,
+) -> Result<GrantObservation> {
+    let grant = read_grant(tx, keys, key, capability)?;
+    if !grant.allows_project(tx, project)? {
+        return Err(Error::Unauthorized);
+    }
+    Ok(grant)
 }
 
 pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {

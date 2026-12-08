@@ -42,6 +42,18 @@ pub(super) fn allow_pickup(db: &Connection, project: &str) -> Result<()> {
 
 impl Store {
     pub(crate) fn project_pickup(&self, key: &str, project: Option<&str>) -> Result<ProjectView> {
+        if crate::api_key::Kind::of(key) == Some(crate::api_key::Kind::Integration) {
+            let project = project.ok_or(Error::Unauthorized)?;
+            let tx = self.db.unchecked_transaction()?;
+            external_project_grants::read_project_grant(
+                &tx,
+                &self.keys,
+                key,
+                project,
+                crate::integration_grant::Capability::ReadProjects,
+            )?;
+            return read(&tx, project, self.project_supports_pickup(project));
+        }
         let (project, _) = self.work_project(key, project)?;
         read(&self.db, project, self.project_supports_pickup(project))
     }
