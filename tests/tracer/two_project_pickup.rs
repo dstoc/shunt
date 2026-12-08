@@ -209,8 +209,15 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     // Start a new sibling wait after the first default issue has become eligible.
     // Wall-clock wait ages have one-second resolution. Do not depend on random UUID ties.
     let change_sibling = |operation: &str| {
-        let version = instance.issue(&["show", "work/ops/1"])["version"].as_i64().unwrap().to_string();
-        let output = instance.cli().args(["issue", operation, "work/ops/1", "--base-version", &version]).output().unwrap();
+        let version = instance.issue(&["show", "work/ops/1"])["version"]
+            .as_i64()
+            .unwrap()
+            .to_string();
+        let output = instance
+            .cli()
+            .args(["issue", operation, "work/ops/1", "--base-version", &version])
+            .output()
+            .unwrap();
         assert!(output.status.success(), "{output:?}");
     };
     change_sibling("park");

@@ -265,10 +265,17 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
     // Observe a genuine offer in each instance without relying on offer rotation.
     // Pause only beta pickup long enough for alpha to become the next candidate.
     let beta_pickup = |revision, paused| {
-        http().put(format!("{}/v1/projects/default/pickup", scoped(&url, "beta")))
+        http()
+            .put(format!(
+                "{}/v1/projects/default/pickup",
+                scoped(&url, "beta")
+            ))
             .bearer_auth(owner)
             .json(&json!({"base_revision":revision,"paused":paused}))
-            .send().unwrap().error_for_status().unwrap()
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
     };
     beta_pickup(1, true);
     let alpha_issue = new_issue(&url, owner, "alpha");
@@ -332,7 +339,8 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
     assert_eq!(refused.status(), StatusCode::CONFLICT);
     let reason = refused.text().unwrap();
     assert!(
-        reason.contains("runner slot is occupied") || reason.contains("another project now has the next pickup offer"),
+        reason.contains("runner slot is occupied")
+            || reason.contains("another project now has the next pickup offer"),
         "{reason}"
     );
     // With the first assignment committed the common slot itself must block the sibling.

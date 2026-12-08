@@ -1,6 +1,9 @@
 //! A single declaration and launch budget per authenticated deployment runner.
 use super::*;
-use crate::store::{agent_work::{Availability, RankedOffer}, runner_registry::Credential};
+use crate::store::{
+    agent_work::{Availability, RankedOffer},
+    runner_registry::Credential,
+};
 use shunt::runner_declaration::{Rejected, RunnerConnection};
 use std::collections::BTreeSet;
 
@@ -171,7 +174,10 @@ fn best_offer(
     runner: Uuid,
     generation: Uuid,
 ) -> Result<Option<(Id, RankedOffer)>, Error> {
-    let ids = session.connection.declaration().into_iter()
+    let ids = session
+        .connection
+        .declaration()
+        .into_iter()
         .flat_map(Declaration::instance_ids)
         .filter_map(|id| id.parse::<Id>().ok())
         .collect::<BTreeSet<_>>();
@@ -212,11 +218,13 @@ async fn next(
             if db.observe_runner_backoff(runner.runner, clock.now())? {
                 return Ok(Some(None));
             }
-            Ok(Some(best_offer(&instances, s, runner.runner, generation)?.map(|(id, offer)| {
-                let mut available = offer.available;
-                available.instance_id = Some(id.to_string());
-                available
-            })))
+            Ok(Some(
+                best_offer(&instances, s, runner.runner, generation)?.map(|(id, offer)| {
+                    let mut available = offer.available;
+                    available.instance_id = Some(id.to_string());
+                    available
+                }),
+            ))
         })
         .await
 }
@@ -307,10 +315,20 @@ pub(super) async fn reserve(
             }
             match db.launch_instance(runner.runner, body.request)? {
                 Some(previous) if previous != id => {
-                    return Err(Error::Conflict("launch request changed or is no longer live"));
+                    return Err(Error::Conflict(
+                        "launch request changed or is no longer live",
+                    ));
                 }
-                None if best_offer(&instances, session, runner.runner, body.available.generation)?
-                    .is_some_and(|(winner, _)| winner != id) => return Err(Error::OfferProjectChanged),
+                None if best_offer(
+                    &instances,
+                    session,
+                    runner.runner,
+                    body.available.generation,
+                )?
+                .is_some_and(|(winner, _)| winner != id) =>
+                {
+                    return Err(Error::OfferProjectChanged);
+                }
                 // A replay stays with the original store and its durable receipt.
                 _ => (),
             }

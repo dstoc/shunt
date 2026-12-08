@@ -52,12 +52,16 @@ fn live_cover(
     let mut covers = Vec::new();
     while let Some(row) = rows.next()? {
         let run: String = row.get(0)?;
-        let runner = parse_id(&row.get::<_,String>(1)?)?;
+        let runner = parse_id(&row.get::<_, String>(1)?)?;
         let pending: bool = row.get(2)?;
         let registered: i64 = row.get(3)?;
         let last_claim: Option<i64> = row.get(4)?;
-        let Some(connection) = connections.get(&runner) else { continue };
-        if !connection.declaration().is_some_and(|d| permits_agent(d, scope.project, scope.workflow, scope.state))
+        let Some(connection) = connections.get(&runner) else {
+            continue;
+        };
+        if !connection
+            .declaration()
+            .is_some_and(|d| permits_agent(d, scope.project, scope.workflow, scope.state))
             || runner_pickup::paused(db, runner)?
             || !pair_allowed(db, &run, scope.project, scope.state, Some(connection))?
             || (pending && !dispatch::pending_can_start(db, connection, runner, &run)?)
@@ -74,7 +78,7 @@ fn live_cover(
             Err(Error::Unauthorized) => continue,
             Err(err) => return Err(err),
         }
-        let (model, effort, _, _) = Store::registered_capability(db,&run)?;
+        let (model, effort, _, _) = Store::registered_capability(db, &run)?;
         covers.push(Cover {
             model,
             effort,
@@ -96,10 +100,17 @@ pub(super) fn covers_issue(
     connections: &BTreeMap<Uuid, RunnerConnection>,
     now: i64,
 ) -> Result<bool> {
-    let scope = Scope { project: scope.0, workflow: scope.1, state: scope.2 };
+    let scope = Scope {
+        project: scope.0,
+        workflow: scope.1,
+        state: scope.2,
+    };
     for cover in live_cover(db, &scope, connections, now)? {
-        if pairs.contains(&ModelEffort{model:&cover.model,effort:&cover.effort})
-            && has_consent(db, issue, cover.user.as_deref())? {
+        if pairs.contains(&ModelEffort {
+            model: &cover.model,
+            effort: &cover.effort,
+        }) && has_consent(db, issue, cover.user.as_deref())?
+        {
             return Ok(true);
         }
     }
@@ -110,16 +121,26 @@ pub(super) fn has_consent(db: &Connection, issue: Uuid, user: Option<&str>) -> R
     let Some(user) = user else { return Ok(true) };
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM issue_runner_opt_ins WHERE (issue_id,user_id)=(?,?))",
-        params![issue.to_string(), user], |r|r.get(0))?)
+        params![issue.to_string(), user],
+        |r| r.get(0),
+    )?)
 }
 
 pub(super) fn candidate_query(personal: bool) -> String {
     // An indexed seek per permitted state, never a scan over other states or projects.
     // On personal runners start with that user's opt-ins, not all possible issues.
     let (source, consent, ordering) = if personal {
-        ("issue_runner_opt_ins opt INDEXED BY personal_launch_candidates CROSS JOIN issues i ON i.id=opt.issue_id", "AND (opt.project_id,opt.workflow_id,opt.state_id,opt.user_id)=(?1,?2,?3,?7)", "opt.pickup_since,opt.issue_id")
+        (
+            "issue_runner_opt_ins opt INDEXED BY personal_launch_candidates CROSS JOIN issues i ON i.id=opt.issue_id",
+            "AND (opt.project_id,opt.workflow_id,opt.state_id,opt.user_id)=(?1,?2,?3,?7)",
+            "opt.pickup_since,opt.issue_id",
+        )
     } else {
-        ("issues i INDEXED BY launch_candidates_by_wait", "", "i.pickup_since,i.id")
+        (
+            "issues i INDEXED BY launch_candidates_by_wait",
+            "",
+            "i.pickup_since,i.id",
+        )
     };
     format!(
         "SELECT i.pickup_since,i.id,r.pairs FROM {source}
@@ -143,33 +164,66 @@ pub(super) fn candidate_query(personal: bool) -> String {
 struct Picker<'a> {
     db: &'a Connection,
     generation: Uuid,
-    connections: &'a BTreeMap<Uuid,RunnerConnection>,
+    connections: &'a BTreeMap<Uuid, RunnerConnection>,
     now: i64,
     user: Option<String>,
 }
 
 impl Picker<'_> {
     fn in_scope(&self, scope: &Scope<'_>, free: &[ModelEffort<'_>]) -> Result<Option<RankedOffer>> {
-        let allowed=agent_settings::allowed_pairs(self.db,scope.project,scope.state)?;
-        let pairs:Vec<_>=allowed.iter().map(agent_settings::Pair::borrowed).filter(|p|free.contains(p)).collect();
-        if pairs.is_empty() { return Ok(None) }
-        let cover=live_cover(self.db, scope, self.connections,self.now)?;
-        let free=serde_json::to_string(&pairs)?;
-        let covers=serde_json::to_string(&cover)?;
-        let sql=candidate_query(self.user.is_some());
-        let mut stmt=self.db.prepare_cached(&sql)?;
+        let allowed = agent_settings::allowed_pairs(self.db, scope.project, scope.state)?;
+        let pairs: Vec<_> = allowed
+            .iter()
+            .map(agent_settings::Pair::borrowed)
+            .filter(|p| free.contains(p))
+            .collect();
+        if pairs.is_empty() {
+            return Ok(None);
+        }
+        let cover = live_cover(self.db, scope, self.connections, self.now)?;
+        let free = serde_json::to_string(&pairs)?;
+        let covers = serde_json::to_string(&cover)?;
+        let sql = candidate_query(self.user.is_some());
+        let mut stmt = self.db.prepare_cached(&sql)?;
         // First exclude all coverage, then only actively paced coverage. The second
         // seek is useful only when a run can cover something without delaying it.
-        for covered in [false,true] {
-            if covered && !cover.iter().any(|c| !c.paced) { break }
-            let mut args:Vec<&dyn rusqlite::ToSql>=vec![&scope.project,&scope.workflow,&scope.state,&free,&covers,&covered];
-            if let Some(user)=&self.user { args.push(user); }
-            let found=stmt.query_row(rusqlite::params_from_iter(args), |row|Ok(RankedOffer{
-                rank:Rank { covered,waiting_since:row.get(0)?,issue:row.get(1)? },
-                available: Availability {instance_id:None,generation:self.generation, project_id:scope.project.into(),workflow:scope.workflow.into(),state:scope.state.into()},
-                pairs:row.get(2)?,
-            })).optional()?;
-            if found.is_some(){return Ok(found)}
+        for covered in [false, true] {
+            if covered && !cover.iter().any(|c| !c.paced) {
+                break;
+            }
+            let mut args: Vec<&dyn rusqlite::ToSql> = vec![
+                &scope.project,
+                &scope.workflow,
+                &scope.state,
+                &free,
+                &covers,
+                &covered,
+            ];
+            if let Some(user) = &self.user {
+                args.push(user);
+            }
+            let found = stmt
+                .query_row(rusqlite::params_from_iter(args), |row| {
+                    Ok(RankedOffer {
+                        rank: Rank {
+                            covered,
+                            waiting_since: row.get(0)?,
+                            issue: row.get(1)?,
+                        },
+                        available: Availability {
+                            instance_id: None,
+                            generation: self.generation,
+                            project_id: scope.project.into(),
+                            workflow: scope.workflow.into(),
+                            state: scope.state.into(),
+                        },
+                        pairs: row.get(2)?,
+                    })
+                })
+                .optional()?;
+            if found.is_some() {
+                return Ok(found);
+            }
         }
         Ok(None)
     }
@@ -180,31 +234,49 @@ pub(super) fn best(
     runner: Uuid,
     generation: Uuid,
     conn: &RunnerConnection,
-    connections: &BTreeMap<Uuid,RunnerConnection>,
+    connections: &BTreeMap<Uuid, RunnerConnection>,
     charges: &[shunt::runner_declaration::Charge<'_>],
     now: i64,
 ) -> Result<Option<RankedOffer>> {
-    let declaration=conn.declaration().ok_or(Error::CapabilityUnavailable)?;
-    let picker=Picker {db,generation,connections,now,user:execution_access::runner_consent_user(db,runner)?};
-    let mut best:Option<RankedOffer>=None;
-    let cutoff=activity::high_water(db)?;
-    for project in runner_projects(db,declaration)? {
-        let free=available_pairs(conn,&project,charges);
-        if free.is_empty() || project_pause::paused(db,&project)? {continue}
+    let declaration = conn.declaration().ok_or(Error::CapabilityUnavailable)?;
+    let picker = Picker {
+        db,
+        generation,
+        connections,
+        now,
+        user: execution_access::runner_consent_user(db, runner)?,
+    };
+    let mut best: Option<RankedOffer> = None;
+    let cutoff = activity::high_water(db)?;
+    for project in runner_projects(db, declaration)? {
+        let free = available_pairs(conn, &project, charges);
+        if free.is_empty() || project_pause::paused(db, &project)? {
+            continue;
+        }
         // Scopes and settings limit this query before it looks at issues.
-        let mut states=db.prepare_cached(
+        let mut states = db.prepare_cached(
             "SELECT s.workflow_id,s.id FROM project_state_agent_settings config
              JOIN current_workflow_states s ON s.id=config.state_id
-             WHERE config.project_id=? AND s.kind='active' AND json_array_length(config.pairs)>0")?;
-        let rows=states.query_map([&project], |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+             WHERE config.project_id=? AND s.kind='active' AND json_array_length(config.pairs)>0",
+        )?;
+        let rows = states.query_map([&project], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
         for row in rows {
-            let (workflow,state)=row?;
-            if !permits_agent(declaration,&project,&workflow,&state){ continue }
-            let scope=Scope{project:&project,workflow:&workflow,state:&state};
-            if let Some(offer)=picker.in_scope(&scope,&free)?
-                && best.as_ref().is_none_or(|b|offer.rank<b.rank)
-                && agents::repository_selection_valid(db,&project,&state,cutoff)? {
-                    best=Some(offer);
+            let (workflow, state) = row?;
+            if !permits_agent(declaration, &project, &workflow, &state) {
+                continue;
+            }
+            let scope = Scope {
+                project: &project,
+                workflow: &workflow,
+                state: &state,
+            };
+            if let Some(offer) = picker.in_scope(&scope, &free)?
+                && best.as_ref().is_none_or(|b| offer.rank < b.rank)
+                && agents::repository_selection_valid(db, &project, &state, cutoff)?
+            {
+                best = Some(offer);
             }
         }
     }
