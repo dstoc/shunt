@@ -411,6 +411,90 @@ fn integration_context_and_journals_read_only_the_granted_scope() {
     assert_eq!(own(&journal).status(), 403);
 }
 
+#[test]
+fn empty_integration_journal_does_not_reveal_sibling_workflow_states() {
+    let root = tempfile::tempdir().unwrap();
+    let (_server, work) = NamedInstance::start(root.path(), "work");
+    let owner = &work.owner;
+    let mut definition: Value = serde_json::from_str(super::activation::DEFINITION).unwrap();
+    definition.as_object_mut().unwrap().remove("revision");
+    let workflow = view(request(
+        &work,
+        owner,
+        Method::POST,
+        "/v1/workflows",
+        Some(definition),
+    ));
+    view(request(
+        &work,
+        owner,
+        Method::POST,
+        "/v1/projects",
+        Some(json!({
+            "id":"sibling","name":"Sibling","workflow_id":workflow["id"],
+            "workflow_revision":workflow["revision"],
+        })),
+    ));
+
+    let known = workflow["initial_state_id"].as_str().unwrap().to_owned();
+    let unknown = Uuid::new_v4().to_string();
+    let journal = |project, state: &str| format!("/v1/projects/{project}/states/{state}/journal");
+    let sibling = journal("sibling", &known);
+    view(request(
+        &work,
+        owner,
+        Method::POST,
+        &sibling,
+        Some(append("sibling note")),
+    ));
+    let known_in_default = journal("default", &known);
+    let unknown_in_default = journal("default", &unknown);
+    // Preserve the member view: a recognized state without a local journal
+    // has version 0, while an unknown state remains missing.
+    assert_eq!(view(read(&work, owner, &known_in_default))["version"], 0);
+    assert_eq!(
+        view(read(&work, owner, &format!("{known_in_default}/versions")))["through_version"],
+        0
+    );
+    assert_eq!(read(&work, owner, &unknown_in_default).status(), 404);
+    assert_eq!(
+        read(&work, owner, &format!("{unknown_in_default}/versions")).status(),
+        404
+    );
+
+    let (_, key) = register_actor_with(
+        work.instance_cli(),
+        &work.url,
+        owner,
+        "reader",
+        &root.path().join("reader.key"),
+    );
+    for capability in ["read-journals", "manage-journals"] {
+        grant(&work, selected("default", &[capability]));
+        for (path, state) in [(&known_in_default, &known), (&unknown_in_default, &unknown)] {
+            assert_eq!(
+                view(read(&work, &key, path)),
+                json!({
+                    "project_id":"default","state_id":state,"version":0,
+                    "activity_sequence":null,"body":"",
+                })
+            );
+            assert_eq!(
+                view(read(&work, &key, &format!("{path}/versions"))),
+                json!({
+                    "project_id":"default","state_id":state,
+                    "through_version":0,"versions":[],"next_cursor":null,
+                })
+            );
+            assert_eq!(
+                read(&work, &key, &format!("{path}?version=1")).status(),
+                404
+            );
+        }
+        assert_eq!(read(&work, &key, &sibling).status(), 403);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn context_and_journal_reads_each_make_one_scoped_request() {
     use axum::{

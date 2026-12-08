@@ -37,7 +37,7 @@ fn fresh_write(tx: &Transaction<'_>, project: &str, state: Uuid) -> Result<()> {
     Ok(())
 }
 
-fn live_version(db: &Connection, project: &str, state: Uuid) -> Result<i64> {
+fn live_version(db: &Connection, project: &str, state: Uuid, member: bool) -> Result<i64> {
     validate_state_id(state).map_err(Error::Invalid)?;
     let version = db
         .query_row(
@@ -48,7 +48,9 @@ fn live_version(db: &Connection, project: &str, state: Uuid) -> Result<i64> {
         .optional()?;
     match version {
         Some(version) => Ok(version),
-        None if current_state(db, state)? => Ok(0),
+        // An integration may read the scoped journal, not discover states in
+        // other projects. Do not consult the instance's workflows on a miss.
+        None if !member || current_state(db, state)? => Ok(0),
         None => Err(Error::Missing),
     }
 }
@@ -100,9 +102,10 @@ impl Store {
         state: Uuid,
     ) -> Result<LiveJournal> {
         let tx = self.db.unchecked_transaction()?;
-        authorize_project_read(&tx, &self.keys, key, Some(project), Capability::Journal)?;
+        let member =
+            authorize_project_read(&tx, &self.keys, key, Some(project), Capability::Journal)?;
         let journal = read_journal(&tx, project, state)?;
-        if journal.version == 0 && !current_state(&tx, state)? {
+        if journal.version == 0 && member && !current_state(&tx, state)? {
             return Err(Error::Missing);
         }
         Ok(journal)
@@ -128,8 +131,9 @@ impl Store {
         cursor: Option<&str>,
     ) -> Result<JournalPage> {
         let tx = self.db.unchecked_transaction()?;
-        authorize_project_read(&tx, &self.keys, key, Some(project), Capability::Journal)?;
-        Self::journal_history_in(&tx, project, state, cursor)
+        let member =
+            authorize_project_read(&tx, &self.keys, key, Some(project), Capability::Journal)?;
+        Self::journal_history_in(&tx, project, state, cursor, member)
     }
 
     fn journal_history_in(
@@ -137,8 +141,9 @@ impl Store {
         project_id: &str,
         state: Uuid,
         cursor: Option<&str>,
+        member: bool,
     ) -> Result<JournalPage> {
-        let live = live_version(db, project_id, state)?;
+        let live = live_version(db, project_id, state, member)?;
         let (through_version, after) = history_bounds(db, project_id, state, cursor, live)?;
         let mut query = db.prepare(
             "SELECT version, activity_sequence, operation, actor, request_id, base_version
