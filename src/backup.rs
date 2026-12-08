@@ -143,6 +143,7 @@ pub(crate) fn validate(db: &Connection, reference: &Connection) -> Result<Report
         "routing restore epoch does not match the dispatch hold"
     );
     crate::store::external_project_grants::verify(db)?;
+    crate::store::issue_changes::verify(db)?;
     Ok(Report {
         restore: None,
         schema,

@@ -500,7 +500,7 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             "JSON Output\nThe state entry fields are null if the issue has no entry.",
             None,
         ),
-        ("watch", Owner) => command.mut_arg("queue", |arg| arg.hide(true)).after_long_help(format!(
+        ("watch", Owner) => command.mut_arg("queue", |arg| arg.hide(true)).mut_arg("changes", |arg| arg.hide(true)).after_long_help(format!(
             "JSON Output\nOne object per line. Only issue frames are emitted; queue variants do not apply. A snapshot has a null issue when its state does not match. Save checkpoint.through for --after.\n\n{}",
             json_types::<WatchFrame<'static>>(None),
         )),
@@ -512,11 +512,12 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             .mut_arg("after", |arg| arg.help("Resume from an opaque checkpoint."))
             .mut_arg("snapshot", |arg| arg.help("Begin with the current routed work (default)."))
             .after_long_help(format!(
-                "NDJSON Output\nEach stdout line is one frame. Select a project for --queue or a currently routed issue to follow. Save through after processing the whole frame, then use it with --after and the same target.\n\n{}",
+                "NDJSON Output\nWithout --changes, follow a routed issue or use --queue. With --changes, follow changes to one issue or to all issues in the selected project. Save through for --after with the same mode and target.\n\n{}\n\n--changes:\n{}",
                 json_types::<crate::workflow_watch::IntegrationWatchFrame>(None),
+                json_types::<crate::workflow_watch::ChangesWatchFrame>(None),
             )),
         ("watch", Run) => command.mut_args(|arg| {
-            let filtered = matches!(arg.get_id().as_str(), "queue" | "state" | "kind" | "since" | "until" | "history_through");
+            let filtered = matches!(arg.get_id().as_str(), "queue" | "changes" | "state" | "kind" | "since" | "until" | "history_through");
             arg.hide(filtered)
         }),
         ("usage", Owner) => typed_help::<IssueUsage>(

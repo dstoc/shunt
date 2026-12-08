@@ -468,6 +468,16 @@ CREATE TABLE activity (
     project_default_workflow_revision INTEGER,
     -- Binds each correction event to its original comment, not to the displayed revision.
     comment_version INTEGER,
+    -- The integration changes feed exposes only a coarse primary issue mutation.
+    issue_change_kind TEXT GENERATED ALWAYS AS (CASE
+        WHEN kind IN ('issue_created','proposal_approved') THEN 'created'
+        WHEN kind IN ('issue_edited','issue_labels_added','issue_labels_removed',
+                      'issue_transitioned','issue_directly_moved',
+                      'comment_added','comment_edited','artifact_published','artifact_reaffirmed',
+                      'blocking_relations_added','blocking_relations_removed','duplicate_changed',
+                      'issue_manually_parked','issue_manual_park_cleared','issue_retry_resumed')
+            THEN 'updated'
+    END) VIRTUAL,
     -- Only registered instance, project, and run events may omit the issue.
     valid_subject INTEGER GENERATED ALWAYS AS (CASE
         WHEN kind IN ('member_granted','member_revoked') THEN
@@ -595,6 +605,7 @@ CREATE TABLE external_project_grants (
     manage_routing_policy INTEGER NOT NULL DEFAULT 0 CHECK(manage_routing_policy IN (0,1) AND (scope<>'revoked' OR NOT manage_routing_policy)),
     edit_issue_relations INTEGER NOT NULL DEFAULT 0 CHECK(edit_issue_relations IN (0,1) AND (scope<>'revoked' OR NOT edit_issue_relations)),
     park_issue INTEGER NOT NULL DEFAULT 0 CHECK(park_issue IN (0,1) AND (scope<>'revoked' OR NOT park_issue)),
+    read_activity INTEGER NOT NULL DEFAULT 0 CHECK(read_activity IN (0,1) AND (scope<>'revoked' OR NOT read_activity)),
     PRIMARY KEY(integration_id,generation)
 ) STRICT;
 
@@ -701,6 +712,35 @@ CREATE TABLE activity_related (
 ) STRICT;
 
 CREATE INDEX actor_activity_sequence ON activity_related(sequence, issue_id);
+
+CREATE INDEX issue_change_birth ON activity(issue_id,sequence) WHERE issue_change_kind='created';
+
+-- Project and per-issue consumers seek only their own public changes.
+CREATE TABLE issue_change_log (
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    sequence INTEGER NOT NULL UNIQUE REFERENCES activity(sequence),
+    issue_id TEXT NOT NULL REFERENCES issues(id),
+    kind TEXT NOT NULL CHECK(kind IN ('created','updated')),
+    PRIMARY KEY(project_id,sequence)
+) STRICT;
+CREATE INDEX issue_changes_by_issue ON issue_change_log(project_id,issue_id,sequence);
+
+CREATE VIEW public_issue_change_projection AS
+SELECT i.project_id,a.sequence,i.id AS issue_id,a.issue_change_kind AS kind
+FROM activity a JOIN issues i ON i.id=a.issue_id
+WHERE a.issue_change_kind IS NOT NULL AND (
+    a.issue_change_kind='created' OR EXISTS (
+        SELECT 1 FROM activity birth WHERE birth.issue_id=a.issue_id
+            AND birth.issue_change_kind='created' AND birth.sequence<a.sequence
+    )
+);
+
+CREATE TRIGGER project_public_issue_change AFTER INSERT ON activity
+WHEN NEW.issue_change_kind IS NOT NULL AND NEW.issue_id IS NOT NULL
+BEGIN
+    INSERT INTO issue_change_log(project_id,sequence,issue_id,kind)
+    SELECT project_id,sequence,issue_id,kind FROM public_issue_change_projection WHERE sequence=NEW.sequence;
+END;
 
 CREATE INDEX pickup_clock_floor ON issues(pickup_since) WHERE pickup_since>0;
 CREATE INDEX launch_candidates_by_wait ON issues(project_id,workflow_id,workflow_state,pickup_since,id)

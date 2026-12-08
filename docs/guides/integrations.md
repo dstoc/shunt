@@ -74,6 +74,7 @@ shunt --instance work integration grant revoke ci --base-version "$grant_version
 | `manage-context` | Read and write project-scoped launch context items (`context`). Excludes instance-wide shared items. |
 | `manage-journals` | Read, append, and rewrite project state journals (`journal`). |
 | `read-projects` | List granted projects and inspect their default workflow, pause, and archive settings. |
+| `read-activity` | Follow coarse issue changes in granted projects. |
 | `read-issues` | List and inspect shared issues, labels, comments, and retained comment revisions. Relations omit endpoints or resolution paths outside the grant. |
 | `read-artifacts` | List attachments, inspect retained versions, and retrieve their exact stored contents. |
 | `read-context` | List and read context in granted projects, including project-state context and retained revisions. Excludes shared context. |
@@ -125,6 +126,20 @@ shunt artifact get work/ops/42 proof --version 2 --out proof
 ```
 
 The shared issue view does not include execution details, private activity, or artifact evidence. Use the routed actions endpoint for the existing action and evidence preflight. Artifact downloads read stored contents only and do not fetch external URLs. Every request, including each folder member download, checks the current credential and grant. Reads remain available for archived projects while the grant remains active. None of the read capabilities authorizes a change.
+
+### Read issue changes
+
+Use a selected project to watch its public issue changes, or supply an issue to watch only that one. Add the `read-activity` capability to the project grant.
+
+```sh
+shunt --project work/default issue watch --changes
+shunt issue watch work/default/42 --changes
+shunt issue watch work/default/42 --changes --after "$checkpoint"
+```
+
+The opening frame has an opaque `through` checkpoint but no snapshot or history. Each later frame has the issue UUID and either `created` or `updated`. Save `through` after processing each frame. Resume with the same project, target, and grant. Open without a checkpoint after rotating the key, changing the grant, or restoring the deployment.
+
+The changes feed does not include run or route details, private proposals awaiting approval, or events for related issues. It grants no access to issue records and does not change the routed watch or queue. Integrations use the qualified watches; the legacy bare issue activity URL is for members.
 
 ## 3. Follow routed work
 

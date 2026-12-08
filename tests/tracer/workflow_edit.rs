@@ -125,7 +125,7 @@ fn owner_edit_checks_head_and_invalidates_only_its_workflow() {
     let mut competitor = publication.clone();
     competitor["states"][0]["name"] = json!("Implement change");
     let feed = format!("{url}/v1/issues/{unrelated}/activity?kind=workflow_definition_published");
-    let initial_cursor = frame(&mut stream_as(&feed, &integration))["high_water"]
+    let initial_cursor = frame(&mut stream_as(&feed, owner))["high_water"]
         .as_i64()
         .unwrap();
 
@@ -206,7 +206,7 @@ fn owner_edit_checks_head_and_invalidates_only_its_workflow() {
         409
     );
 
-    let mut replay = stream_as(&format!("{feed}&after={initial_cursor}"), &integration);
+    let mut replay = stream_as(&format!("{feed}&after={initial_cursor}"), owner);
     let snapshot = frame(&mut replay);
     let checkpoint = frame(&mut replay);
     assert_eq!(checkpoint["type"], "checkpoint");

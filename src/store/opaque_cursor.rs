@@ -10,6 +10,10 @@ const VERSION: u8 = 1;
 const SALT_END: usize = 17;
 const HEADER_LEN: usize = SALT_END + ring::aead::NONCE_LEN;
 
+pub(super) const fn encoded_len<const N: usize>() -> usize {
+    ((HEADER_LEN + N + ring::aead::MAX_TAG_LEN) * 4).div_ceil(3)
+}
+
 pub(super) fn seal<const N: usize>(
     seed: &hmac::Key,
     scope: &[u8],
@@ -34,7 +38,7 @@ pub(super) fn seal<const N: usize>(
 
 pub(super) fn open<const N: usize>(seed: &hmac::Key, scope: &[u8], token: &str) -> Option<[u8; N]> {
     let len = HEADER_LEN + N + ring::aead::MAX_TAG_LEN;
-    if token.len() != (len * 4).div_ceil(3) {
+    if token.len() != encoded_len::<N>() {
         return None;
     }
     let mut envelope = vec![0; len];
