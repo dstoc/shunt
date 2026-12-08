@@ -35,7 +35,16 @@ Use revision `0` to create an item. For an edit or deletion, use the current rev
 | `project` | A project | `project_id` |
 | `project_state` | A workflow state in one project | `project_id`, `state_id` |
 
-Use the stable project ID and workflow state UUID. To write instance-wide items as an authorized member, select the project named `default`. Other projects see shared items but cannot change them. An integration with `manage-context` can read and write only project-scoped items within its grant. Its reads exclude shared revisions.
+Use the stable project ID and workflow state UUID. To write instance-wide items as an authorized member, select the project named `default`. Other projects see shared items but cannot change them. An integration with `read-context` can list and read project and project-state items within its grant. `manage-context` includes those reads and permits edits. Neither permission applies to shared revisions.
+
+Use the explicit shared view to read `global` and `global_state` items. Integrations need `read-shared-context`, even with an all-project grant. Shared-only access can be granted with no projects.
+
+```sh
+shunt --instance work context list --shared
+shunt --instance work context show "$item" --shared --revision 1
+```
+
+The selected revision's own scope controls access, even if the item has since moved to a different scope. Use a cursor only with the scope that returned it.
 
 Shunt resolves matching scopes in table order. Within each scope, items sort by position, then item UUID. Matching prompt bodies form one string in `context.instructions`, separated by blank lines. With no matching prompts the string is empty. For other kinds, a later item with the same name replaces the entire earlier value. Deleting an override can expose the lower-priority item again.
 
@@ -64,7 +73,7 @@ A journal is shared by agents in one project and workflow state. Agents in anoth
 
 From an admitted run, read the current body and version with `shunt journal show`. Shunt uses the run’s project and state. The command does not take a project, state, or version selector.
 
-Members with access and integrations granted `manage-journals` select the project and set `state` to its workflow state UUID. Put the text to append in `entry.txt` or the replacement body in `replacement.txt`.
+Select a project and set `state` to its workflow state UUID. `read-journals` permits `show` and `history` in granted projects. `manage-journals` includes those reads and also permits append and rewrite. Put the text to append in `entry.txt` or the replacement body in `replacement.txt`.
 
 ```sh
 shunt --project work/default journal show --state "$state"

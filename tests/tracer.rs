@@ -32,6 +32,8 @@ mod health;
 mod installed_acceptance;
 #[path = "tracer/integration_comments.rs"]
 mod integration_comments;
+#[path = "tracer/integration_context_reads.rs"]
+mod integration_context_reads;
 #[path = "tracer/integration_grant.rs"]
 mod integration_grant;
 #[path = "tracer/integration_instance_config.rs"]

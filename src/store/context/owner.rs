@@ -1,5 +1,7 @@
 use super::*;
-use project_maintenance::{Capability, Maintainer};
+use project_maintenance::{
+    Capability, Maintainer, authorize_project_read, authorize_shared_context_read,
+};
 
 const PAGE_SIZE: usize = 32;
 
@@ -64,14 +66,13 @@ pub(crate) struct ContextPage {
 
 fn cursor<'a>(
     db: &Connection,
-    project: &str,
+    read: ReadScope<'_>,
     value: &'a str,
     high_water: i64,
-    include_shared: bool,
 ) -> Result<(i64, &'a str)> {
     let invalid = || Error::Invalid("invalid context list cursor");
     let (scope, rest) = value.split_once(':').ok_or_else(invalid)?;
-    if scope != project {
+    if scope != read.cursor_scope() {
         return Err(invalid());
     }
     let (sequence, rest) = rest.split_once(':').ok_or_else(invalid)?;
@@ -85,10 +86,10 @@ fn cursor<'a>(
     let revision: i64 = revision.parse().map_err(|_| invalid())?;
     let visible: Option<bool> = db
         .query_row(
-            "SELECT revision=?4 AND ((project_id IS NULL AND ?5) OR project_id IS ?3)
+            "SELECT revision=?4 AND coalesce((project_id IS NULL AND ?5) OR project_id=?3, false)
          FROM context_item_versions WHERE item_id=?2 AND activity_sequence<=?1
          ORDER BY activity_sequence DESC LIMIT 1",
-            params![sequence, id, project, revision, include_shared],
+            params![sequence, id, read.project, revision, read.include_shared],
             |row| row.get(0),
         )
         .optional()?;
@@ -106,24 +107,29 @@ impl Store {
         after: Option<&str>,
     ) -> Result<ContextPage> {
         let tx = self.db.unchecked_transaction()?;
-        let writer = Maintainer::authorize(&tx, &self.keys, key, project, Capability::Context)?;
-        Self::context_page_in(
-            &tx,
-            project.unwrap_or(agent_work::PROJECT),
-            after,
-            !writer.integration(),
-        )
+        let member = authorize_project_read(&tx, &self.keys, key, project, Capability::Context)?;
+        let scope = ReadScope::project(project.unwrap_or(agent_work::PROJECT), member);
+        Self::context_page_in(&tx, scope, after)
+    }
+
+    pub(crate) fn shared_context_list(
+        &self,
+        key: &str,
+        after: Option<&str>,
+    ) -> Result<ContextPage> {
+        let tx = self.db.unchecked_transaction()?;
+        authorize_shared_context_read(&tx, &self.keys, key)?;
+        Self::context_page_in(&tx, ReadScope::SHARED, after)
     }
 
     fn context_page_in(
         db: &Connection,
-        project: &str,
+        scope: ReadScope<'_>,
         after: Option<&str>,
-        include_shared: bool,
     ) -> Result<ContextPage> {
         let high_water = activity::high_water(db)?;
         let (sequence, after) = match after {
-            Some(after) => cursor(db, project, after, high_water, include_shared)?,
+            Some(after) => cursor(db, scope, after, high_water)?,
             None => (high_water, ""),
         };
         let mut query = db.prepare(
@@ -141,15 +147,20 @@ impl Store {
         let mut rows = query.query(params![
             sequence,
             after,
-            project,
+            scope.project,
             PAGE_SIZE + 1,
-            include_shared
+            scope.include_shared
         ])?;
         let mut items = Vec::with_capacity(PAGE_SIZE);
         while let Some(row) = rows.next()? {
             if items.len() == PAGE_SIZE {
                 let next = items.last().map(|item: &ContextRevisionReceipt| {
-                    format!("{project}:{sequence}:{}:{}", item.item_id, item.revision)
+                    format!(
+                        "{}:{sequence}:{}:{}",
+                        scope.cursor_scope(),
+                        item.item_id,
+                        item.revision
+                    )
                 });
                 return Ok(ContextPage {
                     items,
@@ -188,14 +199,20 @@ impl Store {
         revision: Option<i64>,
     ) -> Result<ContextItemRecord> {
         let tx = self.db.unchecked_transaction()?;
-        let writer = Maintainer::authorize(&tx, &self.keys, key, project, Capability::Context)?;
-        get_context_item_scoped(
-            &tx,
-            item,
-            revision,
-            Some(project.unwrap_or(agent_work::PROJECT)),
-            !writer.integration(),
-        )
+        let member = authorize_project_read(&tx, &self.keys, key, project, Capability::Context)?;
+        let scope = ReadScope::project(project.unwrap_or(agent_work::PROJECT), member);
+        get_context_item_scoped(&tx, item, revision, Some(scope))
+    }
+
+    pub(crate) fn shared_context_show(
+        &self,
+        key: &str,
+        item: Uuid,
+        revision: Option<i64>,
+    ) -> Result<ContextItemRecord> {
+        let tx = self.db.unchecked_transaction()?;
+        authorize_shared_context_read(&tx, &self.keys, key)?;
+        get_context_item_scoped(&tx, item, revision, Some(ReadScope::SHARED))
     }
 
     pub(crate) fn owner_context_put(

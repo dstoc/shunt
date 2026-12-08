@@ -1,5 +1,5 @@
 use super::*;
-use crate::owner_context::{ITEMS, PUT_LIMIT, Put};
+use crate::owner_context::{ITEMS, PUT_LIMIT, Put, SHARED_ITEMS};
 use crate::store::context::{
     ContextItemRecord, ContextRevisionReceipt, DeleteContextItem, UpsertContextItem,
     owner::ContextPage,
@@ -12,6 +12,8 @@ pub(super) fn routes() -> Router<App> {
         .merge(axum::routing::put(put).layer(DefaultBodyLimit::max(PUT_LIMIT)));
     Router::new()
         .route(ITEMS, get(list))
+        .route(SHARED_ITEMS, get(list_shared))
+        .route("/v1/context/shared/items/{item}", get(show_shared))
         .route("/v1/projects/{project}/context/items", get(list))
         .route("/v1/context/items/{item}", get(show))
         .route("/v1/projects/{project}/context/items/{item}", item)
@@ -58,6 +60,31 @@ async fn show(
     let key = bearer(&headers)?;
     Ok(Json(
         app.db(move |db| db.owner_context_show(&key, project.as_deref(), item, query.revision))
+            .await?,
+    ))
+}
+
+async fn list_shared(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<List>,
+) -> Result<Json<ContextPage>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.db(move |db| db.shared_context_list(&key, query.cursor.as_deref()))
+            .await?,
+    ))
+}
+
+async fn show_shared(
+    State(app): State<App>,
+    Path(item): Path<Uuid>,
+    headers: HeaderMap,
+    Query(query): Query<Show>,
+) -> Result<Json<ContextItemRecord>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.db(move |db| db.shared_context_show(&key, item, query.revision))
             .await?,
     ))
 }
