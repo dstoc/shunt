@@ -323,7 +323,7 @@ fn sibling_persisted_evidence_guards_backup_and_startup() -> anyhow::Result<()> 
     for sql in [
         "DELETE FROM activity WHERE kind='agent_registered' AND run_id=?",
         "UPDATE activity SET actor='user' WHERE kind='agent_registered' AND run_id=?",
-        "INSERT INTO activity(kind,actor,run_id) SELECT kind,actor,run_id
+        "INSERT INTO activity(kind,actor,run_id,project_id) SELECT kind,actor,run_id,project_id
          FROM activity WHERE kind='agent_registered' AND run_id=?",
     ] {
         rejected(&store.db, sql, LIFECYCLE)?;
@@ -3154,8 +3154,8 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
             }
             "duplicate-registration" => {
                 assert_eq!(db.execute(
-                    "INSERT INTO activity(kind,actor,run_id)
-                     SELECT kind,actor,run_id FROM activity WHERE kind='agent_registered' AND run_id=?",
+                    "INSERT INTO activity(kind,actor,run_id,project_id)
+                     SELECT kind,actor,run_id,project_id FROM activity WHERE kind='agent_registered' AND run_id=?",
                     [run.to_string()],
                 )?, 1);
             }

@@ -239,6 +239,8 @@ fn claim_and_proposal_ownership_distinguish_projects_sharing_a_workflow() -> Res
                 15,'execution',20,1
          FROM projects p JOIN workflow_heads h ON h.id=p.default_workflow_id
          JOIN workflow_definitions d ON d.revision=h.revision CROSS JOIN runners runner WHERE p.id='default';
+         INSERT INTO activity(timestamp,kind,actor,run_id,project_id)
+         SELECT 9,'agent_registered',runner,id,agent_project FROM runs WHERE id='agent';
          UPDATE runs SET agent_activity_cutoff=(SELECT coalesce(max(sequence),0) FROM activity)
          WHERE id='agent';
          INSERT INTO activity(timestamp,kind,actor,run_id)
@@ -1302,6 +1304,8 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
                     20 AS owner_deadline,2 AS cutoff,'cancelled' AS recovery,21 AS sequence,30 AS settled_at
              UNION ALL SELECT 'other','second',NULL,NULL,NULL,NULL,'launch_timeout',22,40
          ) fixture;
+         INSERT INTO activity(timestamp,kind,actor,run_id,project_id)
+         SELECT 9,'agent_registered',runner,id,agent_project FROM runs ORDER BY id;
          INSERT INTO claims(id,run_id,issue_id,state_entry,observed_version,request_id,outcome)
          VALUES('c','agent','claimed',1,1,'claim','revoked'),
                ('prior','agent','peer',1,1,'earlier','expired'),

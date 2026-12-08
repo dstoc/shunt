@@ -79,6 +79,8 @@ shunt --instance work integration grant revoke ci --base-version "$grant_version
 | `attach-artifacts` | Attach a new artifact version to an issue currently routed to the integration. |
 | `read-context` | List and read context in granted projects, including project-state context and retained revisions. Excludes shared context. |
 | `read-journals` | Read the current and retained journal versions in granted projects. |
+| `read-runs` | Read shared run metadata and claim outcomes in granted projects. |
+| `read-usage` | Read numeric usage for settled runs in granted projects. |
 | `read-shared-context` | List and read shared instance and shared state context using the explicit `--shared` on `context list` or `context show`. Excludes project context. |
 | `review-proposals` | Approve or reject quarantined issues created by agents (`issue approve`, `issue reject`). |
 
@@ -172,6 +174,16 @@ shunt --instance work context show "$item" --shared --revision 1
 ```
 
 A retained context revision is visible only within that revision’s scope. Continue a listing with its original scope.
+
+
+## Read shared run metadata or usage
+
+Use `--project INSTANCE/PROJECT` or set `SHUNT_PROJECT` to select a granted project. Neither permission requires an issue to be routed to the integration, and both work for archived projects.
+
+- `read-runs`: use `shunt agent list` for active and settled runs in registration order. Use `shunt agent list --cursor CURSOR` to continue. Use `shunt agent history RUN` for one run and up to 32 claim outcomes. The response marks a truncated claim list.
+- `read-usage`: use `shunt usage show RUN` for one settled run, or `shunt usage export --since FROM --until TO` for a page of settlements. Pass its cursor to `--cursor` with the same interval. Windows use Unix seconds and exclude the end. Counters are null when no explicitly run-scoped report was supplied; provider totals and unscoped reports are not shared. Individual unknown counters are null.
+
+The two permissions are independent. Run history does not expose usage; usage does not expose claims or run status. Neither exposes logs, raw reports, runner identity, launch input, paths, or billing. Private owner and member run commands keep their original behavior.
 
 ## 4. Inspect and act on issues
 

@@ -16,6 +16,7 @@ mod owner_activation;
 mod owner_projects;
 mod qualified_activity;
 mod qualified_transition;
+mod shared_runs;
 mod usage_export;
 
 use shunt::workflow_graph::{MAX_WORKFLOW_EDIT_BYTES, WorkflowDefinition, WorkflowPage};
@@ -262,6 +263,7 @@ fn routes(app: App) -> Router {
             post(issues::resume),
         )
         .merge(usage_export::routes())
+        .merge(shared_runs::routes())
         .route(
             "/v1/issues/{id}/comments",
             get(comments::list)

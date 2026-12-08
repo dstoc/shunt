@@ -28,6 +28,7 @@ use crate::{
         issues::AgentIssueView,
         journals::{JournalVersionRecord, JournalWriteReceipt, LiveJournal, owner::JournalPage},
         restore::RestoreStatus,
+        shared_runs::{SharedRunDetail, SharedRunPage, SharedUsage, SharedUsagePage},
         usage_export::UsagePage,
     },
 };
@@ -538,7 +539,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
             let visible = match sub.get_name() {
                 "config" | "help" => true,
                 "execute" => false,
-                "agent" => kind == Owner,
+                "agent" | "usage" => matches!(kind, Owner | Integration),
                 "issue" => matches!(kind, Owner | Run | Integration),
                 "workflow" | "routing" => matches!(kind, Owner | Integration),
                 "project" => matches!(kind, Owner | Integration),
@@ -620,17 +621,34 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                 _ => verb,
             })
         })
+        .mut_subcommand("usage", |sub| {
+            sub.mut_subcommands(|verb| match (kind, verb.get_name()) {
+                (Integration, "export") => typed_help::<SharedUsagePage>(
+                    verb, "JSON Output\nUse next_cursor with the same project and time window.", None,
+                ),
+                (Integration, "show") => typed_help::<SharedUsage>(verb, "JSON Output", None),
+                (_, "show") => verb.hide(true),
+                _ => verb,
+            })
+        })
         .mut_subcommand("agent", |sub| {
             sub.mut_subcommands(|verb| {
-                let verb = verb.hide(kind != Owner);
+                let visible = kind == Owner
+                    || (kind == Integration && matches!(verb.get_name(), "list" | "history"));
+                let verb = verb.hide(!visible);
                 match (kind, verb.get_name()) {
+                    (Integration, "list") => typed_help::<SharedRunPage>(
+                        verb.about("List runs in a project."),
+                        "JSON Output\nUse next_cursor to continue the same project list.", None,
+                    ),
+                    (Integration, "history") => typed_help::<SharedRunDetail>(verb, "JSON Output", None),
                     (Owner, "history") => typed_help::<AgentHistory>(
                         verb,
                         "JSON Output\nRecorded settlement usage includes the raw reporter payload.",
                         None,
                     ),
                     (Owner, "list") => typed_help::<Vec<ActiveAgentRun>>(
-                        verb,
+                        verb.mut_arg("cursor", |arg| arg.hide(true)),
                         "JSON Output\nIncludes assigned runs, running agents, and runs awaiting verified stop.",
                         Some("ActiveAgentRuns"),
                     ),

@@ -348,6 +348,9 @@ CREATE INDEX charged_runner_slots ON runs(runner)
     WHERE (finish IS NULL AND recovery IS NULL) OR stop_pending=1;
 
 CREATE INDEX issue_attempts ON runs(issue_id);
+CREATE INDEX shared_project_usage ON runs(agent_project,settlement_timestamp,settlement_sequence,id)
+    WHERE issue_id IS NULL AND settlement_sequence IS NOT NULL;
+
 
 CREATE TABLE claims (
     id TEXT PRIMARY KEY,
@@ -506,6 +509,13 @@ CREATE TABLE activity (
             AND definition_revision IS NULL AND route_actor IS NULL AND workflow_state IS NULL
             AND issue_version IS NULL AND action IS NULL AND from_state IS NULL
             AND from_entry_version IS NULL AND workflow_revision IS NULL
+        WHEN kind='agent_registered' THEN
+            project_id IS NOT NULL AND run_id IS NOT NULL AND length(actor)>0
+            AND issue_id IS NULL AND claim_id IS NULL AND project_pickup_revision IS NULL
+            AND project_default_workflow_revision IS NULL AND definition_revision IS NULL
+            AND external_credential_id IS NULL AND route_actor IS NULL
+            AND workflow_state IS NULL AND issue_version IS NULL AND action IS NULL
+            AND from_state IS NULL AND from_entry_version IS NULL AND workflow_revision IS NULL
         WHEN project_id IS NOT NULL OR project_pickup_revision IS NOT NULL
             OR project_default_workflow_revision IS NOT NULL THEN 0
         WHEN kind IN ('workflow_definition_published','workflow_definition_retired') THEN
@@ -539,7 +549,7 @@ CREATE TABLE activity (
         WHEN kind IN ('issue_manually_parked','issue_manual_park_cleared') THEN
             issue_id IS NOT NULL AND length(actor)>0 AND issue_version IS NOT NULL AND issue_version>1
             AND workflow_state IS NOT NULL AND run_id IS NULL AND claim_id IS NULL AND action IS NULL
-        WHEN kind IN ('agent_registered','agent_started','agent_cancelled')
+        WHEN kind IN ('agent_started','agent_cancelled')
             THEN issue_id IS NULL AND run_id IS NOT NULL
         WHEN kind IN ('run_finished','local_stop_verified','log_appended')
             THEN issue_id IS NOT NULL OR run_id IS NOT NULL
@@ -550,7 +560,7 @@ CREATE TABLE activity (
          AND project_default_workflow_revision IS NULL AND project_archive_revision IS NULL
          AND kind NOT IN ('project_created','project_pickup_paused',
                           'project_pickup_resumed','project_default_workflow_changed',
-                          'project_archived','project_unarchived','workflow_definition_retired'))
+                          'project_archived','project_unarchived','workflow_definition_retired','agent_registered'))
          OR valid_subject
     ),
     CHECK ((member_id IS NOT NULL OR kind IN ('member_granted','member_revoked')) = 0 OR valid_subject),
@@ -565,7 +575,9 @@ CREATE TABLE activity (
 
 CREATE TRIGGER require_activity_subject
 BEFORE INSERT ON activity
-WHEN NOT NEW.valid_subject
+WHEN NOT NEW.valid_subject OR (NEW.kind='agent_registered' AND NOT EXISTS (
+    SELECT 1 FROM runs r WHERE r.id=NEW.run_id AND r.issue_id IS NULL AND r.agent_project=NEW.project_id
+))
 BEGIN
     SELECT RAISE(ABORT,'invalid activity subject');
 END;
@@ -588,6 +600,8 @@ CREATE TABLE external_project_grants (
     read_context INTEGER NOT NULL DEFAULT 0 CHECK(read_context IN (0,1) AND (scope<>'revoked' OR NOT read_context)),
     read_journals INTEGER NOT NULL DEFAULT 0 CHECK(read_journals IN (0,1) AND (scope<>'revoked' OR NOT read_journals)),
     read_shared_context INTEGER NOT NULL DEFAULT 0 CHECK(read_shared_context IN (0,1) AND (scope<>'revoked' OR NOT read_shared_context)),
+    read_runs INTEGER NOT NULL DEFAULT 0 CHECK(read_runs IN (0,1) AND (scope<>'revoked' OR NOT read_runs)),
+    read_usage INTEGER NOT NULL DEFAULT 0 CHECK(read_usage IN (0,1) AND (scope<>'revoked' OR NOT read_usage)),
     edit_issue INTEGER NOT NULL DEFAULT 0 CHECK(edit_issue IN (0,1) AND (scope<>'revoked' OR NOT edit_issue)),
     edit_labels INTEGER NOT NULL DEFAULT 0 CHECK(edit_labels IN (0,1) AND (scope<>'revoked' OR NOT edit_labels)),
     read_workflows INTEGER NOT NULL DEFAULT 0 CHECK(read_workflows IN (0,1) AND (scope<>'revoked' OR NOT read_workflows)),
@@ -722,6 +736,8 @@ CREATE INDEX project_agent_candidates ON issues(project_id,number) WHERE manuall
 
 CREATE INDEX proposed_issue_activity ON activity(issue_id,sequence) WHERE kind='issue_proposed';
 CREATE INDEX agent_start_activity ON activity(run_id,sequence) WHERE kind='agent_started';
+CREATE INDEX shared_run_registration ON activity(run_id,sequence) WHERE kind='agent_registered';
+CREATE INDEX project_run_registration ON activity(project_id,sequence) WHERE kind='agent_registered';
 
 CREATE INDEX issue_execution_history ON activity(issue_id,sequence)
     WHERE kind IN ('issue_manually_parked','issue_manual_park_cleared');

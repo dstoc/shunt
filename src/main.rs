@@ -559,6 +559,18 @@ fn command_instance(
     command: &Command,
     explicit: Option<deployment::Id>,
 ) -> Result<Option<deployment::Id>> {
+    if api_key::Kind::from_env() == Some(api_key::Kind::Integration)
+        && matches!(
+            command,
+            Command::Agent {
+                command: agent_cli::Command::List(_) | agent_cli::Command::History { .. },
+            }
+        )
+    {
+        // The project operand contains the instance. Avoid an ambient
+        // instance lookup before constructing the qualified request.
+        return Ok(explicit);
+    }
     if explicit.is_some() {
         return Ok(explicit);
     }
@@ -573,7 +585,7 @@ fn command_instance(
             command: Workflow::Show { .. },
         } => "workflow show",
         Command::Agent {
-            command: agent_cli::Command::List | agent_cli::Command::History { .. },
+            command: agent_cli::Command::List(_) | agent_cli::Command::History { .. },
         } => "agent list/history",
         Command::Member {
             command: member_enrollment::Command::List,
@@ -639,8 +651,16 @@ fn main() -> Result<()> {
                     | Issue::Show { run: Some(_), .. }
             }
         );
+    let integration_agent_selector = api_key::Kind::from_env() == Some(api_key::Kind::Integration)
+        && matches!(
+            &cli.command,
+            Command::Agent {
+                command: agent_cli::Command::List(_) | agent_cli::Command::History { .. }
+            }
+        );
     anyhow::ensure!(
         cli.project.is_none()
+            || integration_agent_selector
             || human_issue_selector
             || matches!(
                 &cli.command,
@@ -671,7 +691,7 @@ fn main() -> Result<()> {
                             | project_pause::Command::SetDefaultWorkflow { .. }
                     }
             ),
-        "--project is supported only by context, journal, artifacts, usage export, issue list/label/create/show/watch/actions/transition/move/approve/reject/comment-edit/comment-history, and project show/pause/resume/archive/unarchive/set-default-workflow"
+        "--project is supported only by context, journal, artifacts, usage, shared agent list/history, issue list/label/create/show/watch/actions/transition/move/approve/reject/comment-edit/comment-history, and project show/pause/resume/archive/unarchive/set-default-workflow"
     );
     let instance = command_instance(&cli.command, cli.instance)?;
     let instance_selected = instance.is_some();
@@ -720,7 +740,7 @@ fn main() -> Result<()> {
             };
             print_json(&bytes)
         }
-        Command::Agent { command } => command.run(server()?),
+        Command::Agent { command } => command.run(server()?, cli.project.as_deref()),
         Command::Usage { command } => command.run(server()?, cli.project.as_deref()),
         Command::Integration { command } => command.run(server()?),
         Command::Member {

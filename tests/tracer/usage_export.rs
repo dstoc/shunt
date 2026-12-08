@@ -560,3 +560,99 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
     assert_eq!(window(&instance), expected);
     assert_eq!(restore_status(), hold);
 }
+
+#[test]
+fn project_observer_reads_safe_run_history_and_numeric_usage_over_http() {
+    let root = TempDir::new().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    let actor = activation::named_actor(&instance, root.path());
+    let (issue, run, _, receipt) = accepted(
+        &instance,
+        "observe project run",
+        json!({
+            "input_tokens": 11, "output_tokens": 0, "cache_write_tokens": -1,
+            "scope": "per_attempt", "model": "supplier-private", "raw_private": "provider-secret",
+        }),
+    );
+    let grant_url = format!("{}/v1/integrations/tracer/grant", instance.url);
+    let grant = |caps: &[&str]| {
+        let current: Value = http()
+            .get(&grant_url)
+            .bearer_auth(&instance.owner)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        http()
+            .put(&grant_url)
+            .bearer_auth(&instance.owner)
+            .json(&json!({
+                "expected":current["version"],
+                "grant":{"scope":"selected","project_ids":["default"],"capabilities":caps},
+            }))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    };
+    let cli = |key: &str, args: &[&str]| {
+        instance
+            .cli()
+            .env("SHUNT_API_KEY", key)
+            .env("SHUNT_PROJECT", "work/default")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let read = |key: &str, args: &[&str]| {
+        let out = cli(key, args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let denied = |args: &[&str]| {
+        let out = cli(&actor, args);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("HTTP 403"),
+            "{out:?}"
+        );
+    };
+    denied(&["agent", "list"]);
+    grant(&["read-runs"]);
+    let list = read(&actor, &["agent", "list"]);
+    assert_eq!(list["items"][0]["run_id"], run);
+    let detail = read(&actor, &["agent", "history", &run]);
+    assert_eq!(detail["claims"][0]["issue_id"], issue);
+    assert_eq!(detail["status"], "finished");
+    assert!(detail.get("logs").is_none());
+    assert!(detail.get("settlement").is_none());
+    assert!(detail.get("runner").is_none());
+    denied(&["usage", "show", &run]);
+
+    grant(&["read-usage"]);
+    denied(&["agent", "history", &run]);
+    let usage = read(&actor, &["usage", "show", &run]);
+    assert_eq!(usage["run_id"], run);
+    assert_eq!(
+        usage["counters"],
+        json!({
+            "input_tokens":11,"output_tokens":0,"cache_read_tokens":null,"cache_write_tokens":null,
+        })
+    );
+    assert!(!usage.to_string().contains("provider-secret"));
+    assert!(!usage.to_string().contains("supplier-private"));
+    assert!(usage.get("claims").is_none());
+    let export = ["usage", "export", "--since", "0", "--until", "9000000000"];
+    assert_eq!(read(&actor, &export)["items"][0], usage);
+    assert_eq!(
+        read(&instance.owner, &export)["items"][0]["usage"],
+        receipt["usage"]
+    );
+}

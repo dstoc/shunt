@@ -47,6 +47,10 @@ pub(crate) enum Capability {
     ReadJournals,
     /// Read shared instance context.
     ReadSharedContext,
+    /// Read shared project run metadata and claim outcomes.
+    ReadRuns,
+    /// Read numeric counters for settled runs in granted projects.
+    ReadUsage,
     /// Approve or reject quarantined issues.
     ReviewProposals,
     /// Read shared workflow definitions.

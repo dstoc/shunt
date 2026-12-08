@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::usage_export::UsagePage;
+use crate::store::{shared_runs::SharedUsagePage, usage_export::UsagePage};
 use crate::usage_export::{ExportUsage, PATH};
 use axum::extract::rejection::QueryRejection;
 
@@ -14,20 +14,36 @@ pub(super) fn routes() -> Router<App> {
         )
 }
 
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum ExportPage {
+    Private(UsagePage),
+    Shared(SharedUsagePage),
+}
+
 async fn page(
     State(app): State<App>,
     headers: HeaderMap,
     project: Option<Path<String>>,
     query: Result<Query<ExportUsage>, QueryRejection>,
-) -> Result<Json<UsagePage>, ApiError> {
+) -> Result<Json<ExportPage>, ApiError> {
     let key = bearer(&headers)?;
     let query = query
         .map(|Query(query)| query)
         .map_err(|_| Error::Invalid("invalid usage export query"));
     let project = project.map(|Path(id)| id);
     Ok(Json(
-        app.db(move |db| db.usage_page(&key, project.as_deref(), query))
-            .await?,
+        app.db(move |db| {
+            if crate::api_key::Kind::of(&key) == Some(crate::api_key::Kind::Integration) {
+                let project = project.ok_or(Error::Unauthorized)?;
+                db.shared_usage_page(&key, &project, query)
+                    .map(ExportPage::Shared)
+            } else {
+                db.usage_page(&key, project.as_deref(), query)
+                    .map(ExportPage::Private)
+            }
+        })
+        .await?,
     ))
 }
 
