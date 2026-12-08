@@ -1792,7 +1792,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     for (key, visible, hidden) in [
         (None, "workflow", ""),
         (Some("sk-shu-synthetic-owner"), "project", "run"),
-        (Some("sk-she-synthetic-integration"), "issue", "workflow"),
+        (Some("sk-she-synthetic-integration"), "issue", "agent"),
         (Some("sk-shn-synthetic-runner"), "runner", "agent"),
         (Some("sk-shr-synthetic-run"), "issue", "workflow"),
         (Some("synthetic-unknown"), "runner", ""),
@@ -1802,19 +1802,25 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
             page.lines()
                 .any(|line| line.split_whitespace().next() == Some(name))
         };
-        assert!(entry(visible));
+        assert!(entry(visible), "{visible} missing from help:\n{page}");
         assert!(!entry("execute"));
         if !hidden.is_empty() {
-            assert!(!entry(hidden));
+            assert!(!entry(hidden), "{hidden} unexpectedly visible:\n{page}");
+        }
+        if key.is_some_and(|key| key.starts_with("sk-she-")) {
+            for name in ["workflow", "routing"] {
+                assert!(entry(name), "{name} missing from integration help:\n{page}");
+            }
         }
         if key.is_some_and(|key| key.starts_with("sk-shr-")) {
             assert!(entry("artifact"));
+            assert!(!entry("routing"));
         }
         if key.is_some_and(|key| key.starts_with("sk-shu-")) {
             assert!(entry("runner"));
         }
         if key.is_some_and(|key| key.starts_with("sk-shn-")) {
-            for name in ["issue", "workflow", "agent", "run", "serve"] {
+            for name in ["issue", "workflow", "routing", "agent", "run", "serve"] {
                 assert!(!entry(name));
             }
             assert!(!entry("backup") && entry("config"));
