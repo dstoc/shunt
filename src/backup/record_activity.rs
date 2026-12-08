@@ -515,15 +515,31 @@ pub(super) fn verify_comments(db: &Connection) -> Result<()> {
             LEFT JOIN starts s ON s.run_id=r.id
             WHERE a.kind IS NOT 'comment_added' OR a.issue_id IS NOT c.issue_id
                OR a.issue_version IS NOT c.issue_version OR a.claim_id IS NOT NULL
-               OR CASE WHEN a.run_id IS NULL THEN NOT EXISTS(
-                        SELECT 1 FROM instance_users u WHERE u.id=a.actor
-                        AND (u.id='user' OR (u.grant_sequence<a.sequence
-                             AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence))))
-                       ELSE a.actor IS NOT a.run_id OR r.id IS NULL OR r.issue_id IS NOT NULL
-                            OR r.execution_id IS NULL OR r.agent_project IS NOT i.project_id
-                            OR r.agent_activity_cutoff IS NULL OR s.sequence IS NULL
-                            OR s.sequence<=r.agent_activity_cutoff OR s.sequence>=a.sequence
-                            OR (r.settlement_sequence IS NOT NULL AND a.sequence>=r.settlement_sequence)
+               OR a.action IS NOT NULL OR a.workflow_revision IS NOT NULL
+               OR a.from_state IS NOT NULL OR a.from_entry_version IS NOT NULL
+               OR CASE WHEN a.external_credential_id IS NOT NULL THEN
+                        a.run_id IS NOT NULL OR a.route_project_id IS NOT i.project_id
+                        OR NOT EXISTS (
+                          SELECT 1 FROM integration_key_history h
+                          JOIN integration_key k ON k.id=h.integration_id
+                          JOIN external_project_grants g ON g.integration_id=k.id AND g.grant_id=a.route_grant_id
+                          JOIN actor_route_activity audience
+                            ON (audience.sequence,audience.issue_id,audience.grant_id,audience.project_id)
+                             = (a.sequence,c.issue_id,g.grant_id,i.project_id)
+                          JOIN workflow_states state ON (state.revision,state.id)=(a.definition_revision,a.workflow_state)
+                          WHERE h.credential_id=a.external_credential_id AND k.actor=a.route_actor
+                            AND a.actor=('external:'||k.actor) AND audience.related=0 AND state.kind='active')
+                       ELSE a.route_actor IS NOT NULL OR a.route_project_id IS NOT NULL OR a.route_grant_id IS NOT NULL
+                         OR CASE WHEN a.run_id IS NULL THEN NOT EXISTS(
+                              SELECT 1 FROM instance_users u WHERE u.id=a.actor
+                              AND (u.id='user' OR (u.grant_sequence<a.sequence
+                                   AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence))))
+                            ELSE a.actor IS NOT a.run_id OR r.id IS NULL OR r.issue_id IS NOT NULL
+                                 OR r.execution_id IS NULL OR r.agent_project IS NOT i.project_id
+                                 OR r.agent_activity_cutoff IS NULL OR s.sequence IS NULL
+                                 OR s.sequence<=r.agent_activity_cutoff OR s.sequence>=a.sequence
+                                 OR (r.settlement_sequence IS NOT NULL AND a.sequence>=r.settlement_sequence)
+                         END
                   END
         ) AND NOT EXISTS (
             SELECT 1 FROM activity a WHERE a.kind='comment_added'
@@ -555,6 +571,7 @@ pub(super) fn verify_comments(db: &Connection) -> Result<()> {
                OR edit.issue_version IS NOT e.issue_version OR edit.actor IS NOT original.actor
                OR edit.comment_version IS NOT e.comment_version
                OR original.run_id IS NOT NULL OR edit.run_id IS NOT NULL OR edit.claim_id IS NOT NULL
+               OR original.external_credential_id IS NOT NULL
                OR edit.external_credential_id IS NOT NULL OR edit.route_actor IS NOT NULL
                OR edit.action IS NOT NULL OR edit.workflow_revision IS NOT NULL
                OR edit.from_state IS NOT NULL OR edit.from_entry_version IS NOT NULL

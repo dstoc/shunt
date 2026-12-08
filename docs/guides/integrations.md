@@ -115,6 +115,16 @@ shunt --project work/default issue transition 1 accept \
 
 If the transition requires evidence, read `artifact_gates` from `issue actions` and pass one `--evidence-version UUID` per satisfied gate in definition order. If Shunt returns HTTP 409, inspect the issue again before retrying.
 
+An integration can also append to an issue currently routed to it in a granted project:
+
+```sh
+shunt issue comment work/default/1 --base-version 7 --body 'CI is running.'
+```
+
+Get the current version from `issue actions`. Use `--blind` instead of `--base-version` only if the comment does not depend on what you read. A successful comment advances the issue version, so check the new version before taking a workflow action.
+
+The project grant and route are sufficient for this append. The key cannot list, edit, or read comment history. To retry a lost response, reuse the same `--request-id`, issue, text, and version (or blind mode). The actor must still have a valid key, grant, and route. After restoring a backup, old comments remain in history but integrations cannot replay their old receipts.
+
 With the corresponding capability granted, integrations can also:
 - Create issues (`shunt --project work/default issue create ...`)
 - Approve or reject quarantined agent issues (`shunt issue approve work/default/2 --base-version "$v"`)

@@ -53,7 +53,8 @@ pub(super) async fn append_selected(
     let Query(actor) =
         actor.map_err(|_| ApiError::Domain(Error::Invalid("invalid comment query")))?;
     let scope = issue_scope(actor.run_id, actor.execution_id)?;
-    if (scope.is_none() || Kind::of(&key) == Some(Kind::Owner))
+    let integration = Kind::of(&key) == Some(Kind::Integration);
+    if (scope.is_none() || integration || Kind::of(&key) == Some(Kind::Owner))
         && raw_query.is_some_and(|query| !query.is_empty())
     {
         return Err(ApiError::Domain(Error::Invalid("invalid comment query")));
@@ -66,7 +67,11 @@ pub(super) async fn append_selected(
     } else {
         ""
     };
-    let path = format!("/v1/projects/{project}/issues/{reference}{hint}");
+    let path = if integration {
+        format!("/v1/integration/projects/{project}/issues/{reference}/workflow")
+    } else {
+        format!("/v1/projects/{project}/issues/{reference}{hint}")
+    };
     let result = app
         .change(move |db| {
             let target = CommentTarget::Scoped {
@@ -75,6 +80,9 @@ pub(super) async fn append_selected(
             };
             match scope {
                 Some(scope) => db.append_agent_comment(&key, scope, target, request),
+                None if integration => {
+                    db.append_integration_comment(&key, &project, &reference, request)
+                }
                 None => db.append_comment(&key, target, request),
             }
         })

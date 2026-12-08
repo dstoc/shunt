@@ -1693,7 +1693,7 @@ fn issue_output_help_uses_the_selected_key_kind() {
     let owner = Some("sk-shu-synthetic-owner");
     let run = Some("sk-shr-synthetic-run");
     let integration = Some("sk-she-synthetic-integration");
-    for key in [owner, run] {
+    for key in [owner, run, integration] {
         assert!(render(key, "create").contains("type Created ="));
         assert!(render(key, "comment").contains("type CommentReceipt ="));
     }
@@ -2172,6 +2172,12 @@ async fn missing_command_help_uses_key_kind_and_retains_usage_error_status() {
                 "create",
             ],
             &["activate"],
+        ),
+        (
+            "sk-she-synthetic-integration",
+            &["issue"],
+            &["comment"],
+            &["comments", "comment-history", "comment-edit"],
         ),
     ] {
         let mut command = cli();
@@ -4060,6 +4066,107 @@ async fn issue_labels_make_one_qualified_request() {
             .args(["issue", "label", "list", "lab/ops/42"]);
         assert!(!bounded_output(command).await.status.success());
         assert!(received.try_recv().is_err());
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn integration_comment_makes_one_qualified_request() {
+    const KEY: &str = "sk-she-synthetic-comment";
+    const ISSUE: &str = "eb0faf33-2116-4cbd-89ee-173476481c96";
+    const REQUEST: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                let sent = sent.clone();
+                async move {
+                    let body = serde_json::from_slice::<Value>(&body).unwrap();
+                    sent.send((
+                        method,
+                        uri.to_string(),
+                        headers["authorization"].clone(),
+                        body,
+                    ))
+                    .unwrap();
+                    Json(json!({"issue_version":3,"sequence":9}))
+                }
+            },
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let command = || {
+        let mut command = cli();
+        command
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_API_KEY", KEY);
+        command
+    };
+    for (project, issue, wire) in [
+        (None, "work/ops/42", "42"),
+        (Some("work/ops"), "42", "42"),
+        (Some("work/ops"), ISSUE, ISSUE),
+    ] {
+        let mut cmd = command();
+        if let Some(project) = project {
+            cmd.env("SHUNT_PROJECT", project);
+        }
+        cmd.args([
+            "issue",
+            "comment",
+            issue,
+            "--base-version",
+            "2",
+            "--request-id",
+            REQUEST,
+            "--body",
+            "CI queued",
+        ]);
+        assert_eq!(
+            parse_report(bounded_output(cmd).await),
+            json!({"issue_version":3,"sequence":9})
+        );
+        let (method, path, bearer, body) = seen.try_recv().unwrap();
+        assert_eq!(method, Method::POST);
+        assert_eq!(
+            path,
+            format!("/instances/work/v1/projects/ops/issues/{wire}/comments")
+        );
+        assert_eq!(bearer, format!("Bearer {KEY}"));
+        assert_eq!(
+            body,
+            json!({"base_version":2,"blind":false,"request_id":REQUEST,"body":"CI queued"})
+        );
+        assert!(seen.try_recv().is_err(), "comment made an extra request");
+    }
+    for args in [
+        &[
+            "issue",
+            "comment",
+            "42",
+            "--blind",
+            "--body",
+            "missing scope",
+        ][..],
+        &[
+            "--project",
+            "work/peer",
+            "issue",
+            "comment",
+            "work/ops/42",
+            "--blind",
+            "--body",
+            "mismatched scope",
+        ],
+    ] {
+        let mut cmd = command();
+        cmd.args(args);
+        assert!(!bounded_output(cmd).await.status.success());
+        assert!(seen.try_recv().is_err(), "invalid scope reached the server");
     }
     server.abort();
 }

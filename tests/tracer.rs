@@ -30,6 +30,8 @@ mod guidance;
 mod health;
 #[path = "tracer/installed_acceptance.rs"]
 mod installed_acceptance;
+#[path = "tracer/integration_comments.rs"]
+mod integration_comments;
 #[path = "tracer/integration_grant.rs"]
 mod integration_grant;
 #[path = "tracer/integration_issue_create.rs"]

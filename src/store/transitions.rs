@@ -266,10 +266,9 @@ impl Store {
         let scope = external_project_grants::project_grant_for(&tx, principal, project)?
             .ok_or(Error::Unauthorized)?;
         let actor = integration_keys::actor_name(&tx, principal.integration)?;
-        let id = resolve_integration_issue(&tx, project, reference)?;
+        let (id, route_decision) =
+            require_routed_issue(&tx, project, reference, &actor, scope.grant.grant_id)?;
         let issue = id.to_string();
-        let route_decision =
-            current_integration_route(&tx, id, project, &actor, scope.grant.grant_id)?;
         let mut view = workflow_for_external(&tx, &issue, &actor)?;
         gates::preflight(&tx, &issue, &mut view)?;
         let pull_requests = gates::preflight_pull_requests(&tx, &issue, &view)?;
@@ -320,10 +319,8 @@ impl Store {
         let grant_id = scope.grant.grant_id;
         let (issue, legacy) = match target {
             IntegrationIssue::Qualified(reference) => {
-                let id = resolve_integration_issue(&tx, project, reference)?;
-                // A project grant alone does not let an integration inspect an issue.
-                // Require its current route before returning any version or gate details.
-                current_integration_route(&tx, id, project, &actor, grant_id)?;
+                // Require the current route before returning any version or gate details.
+                let (id, _) = require_routed_issue(&tx, project, reference, &actor, grant_id)?;
                 (id.to_string(), false)
             }
             IntegrationIssue::Legacy(id) => {
@@ -673,27 +670,28 @@ impl Store {
     }
 }
 
-fn resolve_integration_issue(tx: &Transaction<'_>, project: &str, reference: &str) -> Result<Uuid> {
-    issues::resolve_project_path_issue(tx, project, reference).map_err(|err| {
+// A project grant alone does not let an integration act on a known issue.
+// Resolve the reference in that project and require a fresh, actionable route.
+pub(super) fn require_routed_issue(
+    tx: &Transaction<'_>,
+    project: &str,
+    reference: &str,
+    actor: &str,
+    grant_id: Uuid,
+) -> Result<(Uuid, Uuid)> {
+    let issue = issues::resolve_project_path_issue(tx, project, reference).map_err(|err| {
         if matches!(err, Error::Missing) {
             Error::Unauthorized
         } else {
             err
         }
-    })
-}
-
-fn current_integration_route(
-    tx: &Transaction<'_>,
-    issue: Uuid,
-    project: &str,
-    actor: &str,
-    grant_id: Uuid,
-) -> Result<Uuid> {
+    })?;
     if !qualified_actor_route(tx, &issue.to_string(), project, actor, grant_id)? {
         return Err(Error::Unauthorized);
     }
-    agent_work::actor_route(tx, issue, project, actor)?.ok_or(Error::Unauthorized)
+    let decision =
+        agent_work::actor_route(tx, issue, project, actor)?.ok_or(Error::Unauthorized)?;
+    Ok((issue, decision))
 }
 
 fn qualified_actor_route(
