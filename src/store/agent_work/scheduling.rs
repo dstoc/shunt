@@ -61,7 +61,12 @@ fn live_cover(
            AND (a.agent_project,a.agent_workflow,a.agent_state)=(?1,?2,?3)
            AND coalesce(a.reconcile_deadline,a.owner_deadline,a.assignment_deadline)>?4",
     )?;
-    let mut rows = query.query(params![scope.project, scope.workflow, scope.state, now.work])?;
+    let mut rows = query.query(params![
+        scope.project,
+        scope.workflow,
+        scope.state,
+        now.work
+    ])?;
     let mut covers = Vec::new();
     while let Some(row) = rows.next()? {
         let run: String = row.get(0)?;

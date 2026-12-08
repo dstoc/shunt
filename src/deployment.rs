@@ -1321,7 +1321,9 @@ mod tests {
             store.set_agent_pairs(
                 &owner,
                 "default",
-                shunt::workflow::WorkflowStateId::IMPLEMENT.as_str().parse()?,
+                shunt::workflow::WorkflowStateId::IMPLEMENT
+                    .as_str()
+                    .parse()?,
                 crate::store::agent_settings::SetPairs {
                     base_revision: index + 1,
                     pairs: vec![crate::store::agent_settings::Pair {
@@ -1337,7 +1339,9 @@ mod tests {
                     source: format!("package shunt.routing\ndestination := {route}"),
                 },
             )?;
-            let work = store.next_destination("default")?.context("missing test route")?;
+            let work = store
+                .next_destination("default")?
+                .context("missing test route")?;
             store.publish_destination("default", work.evaluate().unwrap())?;
             let available = store
                 .availability_for(runner, generation)?
