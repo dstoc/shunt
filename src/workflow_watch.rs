@@ -1,7 +1,8 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 
-use crate::store::actor_activity::{
-    QUALIFIED_RESUME_TOKEN_LEN, QualifiedActorEvent, QualifiedActorIssue,
+use crate::store::{
+    actor_activity::{QUALIFIED_RESUME_TOKEN_LEN, QualifiedActorEvent, QualifiedActorIssue},
+    issue_changes::{IssueChange, RESUME_TOKEN_LEN as CHANGES_TOKEN_LEN},
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::Args;
@@ -23,6 +24,7 @@ const MAX_LINE: u64 = 64 * 1024;
 const MAX_RUN_LINE: u64 = 128 * 1024;
 
 const MAX_QUALIFIED_LINE: u64 = 256 * 1024;
+const MAX_CHANGES_LINE: u64 = 2 * 1024;
 
 #[allow(dead_code)] // Help describes the integration stream copied to stdout.
 #[derive(Serialize, ts_rs::TS)]
@@ -45,14 +47,25 @@ pub(crate) enum IntegrationWatchFrame {
     },
 }
 
+#[allow(dead_code)] // Help describes the validated frames copied to stdout.
+#[derive(Serialize, ts_rs::TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum ChangesWatchFrame {
+    Opened { through: String },
+    Change { event: IssueChange, through: String },
+}
+
 #[derive(Args)]
 pub(crate) struct IssueWatch {
     /// Issue UUID, instance/project/number, or bare number in scope.
-    #[arg(required_unless_present = "queue", conflicts_with = "queue")]
+    #[arg(required_unless_present_any = ["queue", "changes"], conflicts_with = "queue")]
     issue: Option<IssueReference>,
     /// Follow issues routed to this integration in the selected project.
     #[arg(long)]
     queue: bool,
+    /// Follow coarse changes to this issue or all issues in the selected project.
+    #[arg(long, conflicts_with_all = ["queue", "snapshot", "state", "kind", "since", "until", "history_through"])]
+    changes: bool,
     /// Print the current issue before following changes.
     #[arg(long)]
     snapshot: bool,
@@ -96,6 +109,7 @@ impl IssueWatch {
         key: &str,
         selected: Option<&str>,
     ) -> Result<()> {
+        ensure!(!self.changes, "--changes is unavailable for this request");
         ensure!(
             self.filters == IssueFilters::default(),
             "state, kind, and time filters are not supported on this issue watch"
@@ -125,6 +139,7 @@ impl IssueWatch {
         selected: Option<&str>,
         instance_selected: bool,
     ) -> Result<()> {
+        ensure!(!self.changes, "--changes is unavailable for this request");
         let issue = self.single_issue()?;
         let path = match (issue, selected) {
             (IssueReference::Id(id), None) if instance_selected => {
@@ -152,6 +167,9 @@ impl IssueWatch {
             self.filters == IssueFilters::default(),
             "state, kind, and time filters are not supported on integration watches"
         );
+        if self.changes {
+            return self.open_changes(api, key, selected);
+        }
         ensure!(
             !self.snapshot || self.after.is_none(),
             "resume with --after TOKEN without --snapshot"
@@ -183,7 +201,33 @@ impl IssueWatch {
             BufReader::new(response),
             io::stdout().lock(),
             MAX_QUALIFIED_LINE,
-            true,
+            Some(QUALIFIED_RESUME_TOKEN_LEN),
+        )
+    }
+
+    fn open_changes(&self, api: &Api, key: &str, selected: Option<&str>) -> Result<()> {
+        let path = if let Some(issue) = self.issue.as_ref() {
+            let (issue, project) = issue_reference::selected_issue_project(issue, selected)?;
+            issue_reference::project_path(&project, |id| {
+                format!("/v1/projects/{id}/issues/{issue}/changes")
+            })?
+        } else {
+            let project = issue_reference::selected_project(selected)?;
+            issue_reference::project_path(&project, |id| format!("/v1/projects/{id}/changes"))?
+        };
+        let mut request = api.get(&path, key);
+        if let Some(token) = &self.after {
+            ensure!(
+                valid_token(token, CHANGES_TOKEN_LEN),
+                "--changes needs an opaque checkpoint from the same watch"
+            );
+            request = request.header("last-event-id", token);
+        }
+        copy_watch_frames(
+            BufReader::new(stream_response(request)?),
+            io::stdout().lock(),
+            MAX_CHANGES_LINE,
+            Some(CHANGES_TOKEN_LEN),
         )
     }
 
@@ -261,14 +305,14 @@ fn stream_response(
 }
 
 fn copy_frames(input: impl BufRead, output: impl Write, line_limit: u64) -> Result<()> {
-    copy_watch_frames(input, output, line_limit, false)
+    copy_watch_frames(input, output, line_limit, None)
 }
 
 fn copy_watch_frames(
     mut input: impl BufRead,
     mut output: impl Write,
     line_limit: u64,
-    qualified: bool,
+    checkpoint_len: Option<usize>,
 ) -> Result<()> {
     let mut token = None;
     let mut line = String::new();
@@ -299,20 +343,18 @@ fn copy_watch_frames(
                 .map_err(|_| anyhow::anyhow!("invalid activity frame JSON"))?;
             ensure!(message.is_object(), "expected an activity object");
             pending = Some(message);
-        } else if qualified && let Some(id) = line.strip_prefix("id:") {
+        } else if let Some(expected_len) = checkpoint_len
+            && let Some(id) = line.strip_prefix("id:")
+        {
             let id = id.strip_prefix(' ').unwrap_or(id);
             ensure!(
-                id.len() == QUALIFIED_RESUME_TOKEN_LEN
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                    && token.is_none(),
+                valid_token(id, expected_len) && token.is_none(),
                 "invalid activity checkpoint"
             );
             token = Some(id.to_owned());
         } else if line.is_empty() {
             if let Some(mut message) = pending.take() {
-                if qualified {
+                if checkpoint_len.is_some() {
                     let checkpoint = token.take().context("missing activity checkpoint")?;
                     message
                         .as_object_mut()
@@ -327,6 +369,13 @@ fn copy_watch_frames(
             }
         }
     }
+}
+
+fn valid_token(token: &str, expected_len: usize) -> bool {
+    token.len() == expected_len
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 #[cfg(test)]
@@ -347,7 +396,13 @@ mod tests {
         ] {
             let mut output = Vec::new();
             assert_eq!(
-                copy_watch_frames(frame.as_bytes(), &mut output, MAX_QUALIFIED_LINE, true).is_ok(),
+                copy_watch_frames(
+                    frame.as_bytes(),
+                    &mut output,
+                    MAX_QUALIFIED_LINE,
+                    Some(QUALIFIED_RESUME_TOKEN_LEN)
+                )
+                .is_ok(),
                 expected
             );
             if expected {
@@ -372,7 +427,15 @@ mod tests {
                 .chain(ErrorReader),
         );
         let mut stdout = Vec::new();
-        assert!(copy_watch_frames(interrupted, &mut stdout, MAX_QUALIFIED_LINE, true).is_err());
+        assert!(
+            copy_watch_frames(
+                interrupted,
+                &mut stdout,
+                MAX_QUALIFIED_LINE,
+                Some(QUALIFIED_RESUME_TOKEN_LEN)
+            )
+            .is_err()
+        );
         assert_eq!(
             serde_json::from_slice::<Value>(&stdout).unwrap(),
             serde_json::json!({"type":"snapshot","issues":[],"through":old})

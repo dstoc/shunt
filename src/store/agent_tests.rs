@@ -1012,9 +1012,14 @@ fn issue_claim_action_fences_reacquisition_and_replays_exactly() -> anyhow::Resu
         Err(Error::Conflict("ambiguous claim action receipt"))
     ));
     assert_eq!(activity::high_water(&store.db)?, ambiguous);
-    store
-        .db
-        .execute("DELETE FROM activity WHERE sequence=?", [ambiguous])?;
+    // Remove the synthetic event's feed row before removing the event itself.
+    let cleanup = store.db.transaction()?;
+    assert_eq!(
+        cleanup.execute("DELETE FROM issue_change_log WHERE sequence=?", [ambiguous])?,
+        1
+    );
+    cleanup.execute("DELETE FROM activity WHERE sequence=?", [ambiguous])?;
+    cleanup.commit()?;
 
     store.finish(run, &key, execution, finish_report())?;
     store.ownership(
@@ -1613,7 +1618,7 @@ fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects(
     let id = issue(&mut store);
     let sub = store
         .open_activity(
-            "sk-she-test",
+            "test-user",
             shunt::activity::IssueQuery {
                 issue_id: id,
                 state: None,
@@ -2817,14 +2822,8 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
         state: None,
         kind: None,
     };
-    assert!(
-        !store
-            .open_activity("sk-she-test", issue_query())?
-            .issue
-            .unwrap()
-            .available_actions
-            .is_empty()
-    );
+    assert!(!before.view.available_actions.is_empty());
+    store.qualified_actor_workflow("default", &first.to_string(), "sk-she-test")?;
     assert!(before.route_decision.is_some());
     store.set_project_pickup(
         owner,
@@ -2841,10 +2840,11 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
     store.set_project_archived(owner, None, 1, true)?;
     let after = store.actor_workflow(first, "sk-she-test")?;
     assert!(after.route_decision.is_none() && after.view.available_actions.is_empty());
-    let activity = store
-        .open_activity("sk-she-test", issue_query())?
-        .issue
-        .unwrap();
+    assert!(matches!(
+        store.qualified_actor_workflow("default", &first.to_string(), "sk-she-test"),
+        Err(Error::Unauthorized)
+    ));
+    let activity = store.open_activity(owner, issue_query())?.issue.unwrap();
     assert_eq!(activity.issue_id, first);
     assert!(activity.available_actions.is_empty());
     let stale = store.actor_action(
@@ -3258,13 +3258,36 @@ fn parking_history_rejects_a_claim_started_or_left_live_during_manual_park() -> 
         |_, _| Ok(None),
     )?;
     verify(&store.db)?;
-    for corruption in [
-        "UPDATE activity SET actor=run_id WHERE kind='claim_revoked'",
-        "UPDATE activity SET sequence=sequence+100 WHERE kind='claim_revoked'",
-        "UPDATE activity SET sequence=sequence+100 WHERE kind='issue_manual_park_cleared'",
+    for (corruption, rekey_feed) in [
+        (
+            "UPDATE activity SET actor=run_id WHERE kind='claim_revoked'",
+            false,
+        ),
+        (
+            "UPDATE activity SET sequence=sequence+100 WHERE kind='claim_revoked'",
+            false,
+        ),
+        (
+            "UPDATE activity SET sequence=sequence+100 WHERE kind='issue_manual_park_cleared'",
+            true,
+        ),
     ] {
         let tx = store.db.unchecked_transaction()?;
+        if rekey_feed {
+            // Move the derived feed row with its source. The fault being
+            // exercised is claim chronology, not a dangling projection.
+            tx.pragma_update(None, "defer_foreign_keys", true)?;
+            assert_eq!(
+                tx.execute(
+                    "UPDATE issue_change_log SET sequence=sequence+100
+                     WHERE sequence=(SELECT sequence FROM activity WHERE kind='issue_manual_park_cleared')",
+                    [],
+                )?,
+                1
+            );
+        }
         assert_eq!(tx.execute(corruption, [])?, 1);
+        issue_changes::verify(&tx)?;
         assert!(
             verify(&tx)
                 .unwrap_err()

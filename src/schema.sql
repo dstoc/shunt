@@ -471,6 +471,16 @@ CREATE TABLE activity (
     project_default_workflow_revision INTEGER,
     -- Binds each correction event to its original comment, not to the displayed revision.
     comment_version INTEGER,
+    -- The integration changes feed exposes only a coarse primary issue mutation.
+    issue_change_kind TEXT GENERATED ALWAYS AS (CASE
+        WHEN kind IN ('issue_created','proposal_approved') THEN 'created'
+        WHEN kind IN ('issue_edited','issue_labels_added','issue_labels_removed',
+                      'issue_transitioned','issue_directly_moved',
+                      'comment_added','comment_edited','artifact_published','artifact_reaffirmed',
+                      'blocking_relations_added','blocking_relations_removed','duplicate_changed',
+                      'issue_manually_parked','issue_manual_park_cleared','issue_retry_resumed')
+            THEN 'updated'
+    END) VIRTUAL,
     -- Only registered instance, project, and run events may omit the issue.
     valid_subject INTEGER GENERATED ALWAYS AS (CASE
         WHEN kind IN ('member_granted','member_revoked') THEN
@@ -610,6 +620,7 @@ CREATE TABLE external_project_grants (
     edit_issue_relations INTEGER NOT NULL DEFAULT 0 CHECK(edit_issue_relations IN (0,1) AND (scope<>'revoked' OR NOT edit_issue_relations)),
     park_issue INTEGER NOT NULL DEFAULT 0 CHECK(park_issue IN (0,1) AND (scope<>'revoked' OR NOT park_issue)),
     attach_artifacts INTEGER NOT NULL DEFAULT 0 CHECK(attach_artifacts IN (0,1) AND (scope<>'revoked' OR NOT attach_artifacts)),
+    read_activity INTEGER NOT NULL DEFAULT 0 CHECK(read_activity IN (0,1) AND (scope<>'revoked' OR NOT read_activity)),
     PRIMARY KEY(integration_id,generation)
 ) STRICT;
 
@@ -717,6 +728,73 @@ CREATE TABLE activity_related (
 
 CREATE INDEX actor_activity_sequence ON activity_related(sequence, issue_id);
 
+CREATE INDEX issue_change_birth ON activity(issue_id,sequence) WHERE issue_change_kind='created';
+
+-- Project and per-issue consumers seek only their own public changes.
+CREATE TABLE issue_change_log (
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    sequence INTEGER NOT NULL UNIQUE REFERENCES activity(sequence),
+    issue_id TEXT NOT NULL REFERENCES issues(id),
+    kind TEXT NOT NULL CHECK(kind IN ('created','updated')),
+    PRIMARY KEY(project_id,sequence)
+) STRICT;
+CREATE INDEX issue_changes_by_issue ON issue_change_log(project_id,issue_id,sequence);
+
+-- Authenticate public birth against the issue's durable creation/review,
+-- not just a raw event label. A pending or rejected proposal cannot be born.
+CREATE VIEW public_issue_birth AS
+SELECT a.issue_id,a.sequence
+FROM activity a
+JOIN issues i ON i.id=a.issue_id
+JOIN workflow_definitions graph ON graph.revision=a.definition_revision
+JOIN workflow_states state ON (state.revision,state.id)=(graph.revision,a.workflow_state)
+LEFT JOIN proposals p ON p.child=i.id
+LEFT JOIN integration_key creator ON creator.id=i.create_integration
+LEFT JOIN integration_key reviewer ON reviewer.id=p.review_integration
+WHERE a.issue_change_kind='created'
+  AND a.issue_version BETWEEN 1 AND i.version AND i.workflow_state IS NOT NULL
+  AND i.state_entry_version IS NOT NULL
+  AND a.run_id IS NULL AND a.claim_id IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM activity duplicate WHERE duplicate.issue_id=a.issue_id
+          AND duplicate.issue_change_kind='created' AND duplicate.sequence<>a.sequence
+  )
+  AND (
+      (a.kind='issue_created' AND p.child IS NULL AND a.issue_version=1
+       AND a.actor=coalesce('external:'||creator.actor,i.create_actor)
+       AND NOT EXISTS (
+           SELECT 1 FROM activity origin WHERE origin.issue_id=a.issue_id AND origin.kind='issue_proposed'
+       ))
+      OR
+      (a.kind='proposal_approved' AND p.decision='approved' AND a.issue_version>1
+       AND a.workflow_state=graph.initial
+       AND a.actor=coalesce('external:'||reviewer.actor,p.reviewer)
+       AND EXISTS (
+           SELECT 1 FROM activity origin
+           JOIN workflow_definitions original ON original.revision=origin.definition_revision
+           WHERE origin.issue_id=a.issue_id AND origin.kind='issue_proposed'
+             AND origin.sequence<a.sequence AND origin.issue_version=1 AND origin.workflow_state IS NULL
+             AND origin.actor=p.creator_run AND origin.run_id=p.creator_run
+             AND original.workflow_id=graph.workflow_id
+       )
+       AND (SELECT count(*) FROM activity origin WHERE origin.issue_id=a.issue_id AND origin.kind='issue_proposed')=1
+       AND NOT EXISTS (
+           SELECT 1 FROM activity reject WHERE reject.issue_id=a.issue_id
+               AND reject.kind='proposal_rejected'
+       ))
+  );
+
+CREATE VIEW public_issue_change_projection AS
+SELECT i.project_id,a.sequence,i.id AS issue_id,a.issue_change_kind AS kind
+FROM activity a JOIN issues i ON i.id=a.issue_id
+WHERE a.issue_change_kind IS NOT NULL AND EXISTS (
+    SELECT 1 FROM public_issue_birth birth
+    WHERE birth.issue_id=a.issue_id AND (
+        (a.issue_change_kind='created' AND birth.sequence=a.sequence)
+        OR (a.issue_change_kind='updated' AND birth.sequence<a.sequence)
+    )
+);
+
 CREATE INDEX pickup_clock_floor ON issues(pickup_since) WHERE pickup_since>0;
 CREATE INDEX launch_candidates_by_wait ON issues(project_id,workflow_id,workflow_state,pickup_since,id)
     WHERE manually_parked=0 AND duplicate_of IS NULL AND strikes<3;
@@ -735,6 +813,7 @@ CREATE INDEX issues_availability_tail ON issues(workflow_id,workflow_state,proje
 CREATE INDEX project_agent_candidates ON issues(project_id,number) WHERE manually_parked=0;
 
 CREATE INDEX proposed_issue_activity ON activity(issue_id,sequence) WHERE kind='issue_proposed';
+CREATE INDEX rejected_issue_activity ON activity(issue_id) WHERE kind='proposal_rejected';
 CREATE INDEX agent_start_activity ON activity(run_id,sequence) WHERE kind='agent_started';
 CREATE INDEX shared_run_registration ON activity(run_id,sequence) WHERE kind='agent_registered';
 CREATE INDEX project_run_registration ON activity(project_id,sequence) WHERE kind='agent_registered';
@@ -752,6 +831,11 @@ BEGIN
     UPDATE activity SET definition_revision=
         (SELECT h.revision FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.id=NEW.issue_id)
     WHERE sequence=NEW.sequence;
+    -- A public birth needs the exact definition just captured above. Keep
+    -- projection in the same trigger rather than depending on trigger order.
+    INSERT INTO issue_change_log(project_id,sequence,issue_id,kind)
+    SELECT project_id,sequence,issue_id,kind FROM public_issue_change_projection
+        WHERE sequence=NEW.sequence AND NEW.issue_change_kind IS NOT NULL;
 END;
 
 CREATE TRIGGER capture_related_definition

@@ -13,17 +13,8 @@ pub struct Subscription {
 }
 
 enum FeedPrincipal {
-    Owner {
-        locator: Option<Vec<u8>>,
-    },
-    Member {
-        id: String,
-        locator: Vec<u8>,
-    },
-    Integration {
-        principal: integration_keys::Principal,
-        grant_id: Uuid,
-    },
+    Owner { locator: Option<Vec<u8>> },
+    Member { id: String, locator: Vec<u8> },
 }
 
 pub struct Page {
@@ -103,7 +94,6 @@ impl Store {
         selection: IssueSelection<'_>,
     ) -> Result<Subscription> {
         let tx = self.db.transaction()?;
-        let mut replay_floor = 0;
         let principal = if execution_access::is_owner(&tx, &self.keys, key)? {
             let locator = if crate::deployment::attached(&tx)? {
                 let proof = execution_access::fingerprint(key).ok_or(Error::Unauthorized)?;
@@ -113,28 +103,8 @@ impl Store {
             };
             FeedPrincipal::Owner { locator }
         } else {
-            match member_keys::actor(&tx, &self.keys, key) {
-                Ok((id, locator)) => FeedPrincipal::Member { id, locator },
-                Err(Error::Unauthorized) if matches!(&selection, IssueSelection::Legacy(_)) => {
-                    let principal = integration_keys::authorize(
-                        &tx,
-                        &self.keys,
-                        integration_keys::Proof::Bearer(key),
-                    )?;
-                    let grant = external_project_grants::project_grant_for(
-                        &tx,
-                        principal,
-                        agent_work::PROJECT,
-                    )?
-                    .ok_or(Error::Unauthorized)?;
-                    replay_floor = grant.replay_floor;
-                    FeedPrincipal::Integration {
-                        principal,
-                        grant_id: grant.grant.grant_id,
-                    }
-                }
-                Err(error) => return Err(error),
-            }
+            let (id, locator) = member_keys::actor(&tx, &self.keys, key)?;
+            FeedPrincipal::Member { id, locator }
         };
         let query = match selection {
             IssueSelection::Legacy(query) => {
@@ -152,21 +122,7 @@ impl Store {
             },
         };
         let issue_id = query.issue_id.to_string();
-        let mut view = match &principal {
-            FeedPrincipal::Owner { .. } | FeedPrincipal::Member { .. } => {
-                transitions::workflow(&tx, &issue_id, shunt::workflow::Actor::User)?
-            }
-            FeedPrincipal::Integration { principal, .. } => {
-                let actor = integration_keys::actor_name(&tx, principal.integration)?;
-                let mut view = transitions::workflow_for_external(&tx, &issue_id, &actor)?;
-                if agent_work::actor_route(&tx, query.issue_id, agent_work::PROJECT, &actor)?
-                    .is_none()
-                {
-                    view.available_actions.clear();
-                }
-                view
-            }
-        };
+        let mut view = transitions::workflow(&tx, &issue_id, shunt::workflow::Actor::User)?;
         if project_archive::archived(&tx, project)? {
             view.available_actions.clear();
         }
@@ -179,24 +135,13 @@ impl Store {
             principal,
             query,
             high_water,
-            replay_floor,
+            replay_floor: 0,
             issue,
         })
     }
 
     pub(crate) fn check_issue_subscription(&self, subscription: &Subscription) -> Result<()> {
         match &subscription.principal {
-            FeedPrincipal::Integration {
-                principal,
-                grant_id,
-            } => external_project_grants::project_grant_for(
-                &self.db,
-                *principal,
-                agent_work::PROJECT,
-            )?
-            .filter(|scope| scope.grant.grant_id == *grant_id)
-            .map(|_| ())
-            .ok_or(Error::Unauthorized),
             FeedPrincipal::Owner { locator } => {
                 if let Some(locator) = locator
                     && !execution_access::owner_locator_active(&self.db, locator)?
@@ -232,7 +177,6 @@ impl Store {
         let viewer = match &subscription.principal {
             FeedPrincipal::Owner { .. } => Some("user"),
             FeedPrincipal::Member { id, .. } => Some(id.as_str()),
-            FeedPrincipal::Integration { .. } => None,
         };
         let through = self.activity_page_end(after, ceiling)?;
         if through == after {
@@ -354,15 +298,19 @@ mod tests {
         };
         for issue_id in [sibling, Uuid::nil()] {
             assert!(matches!(
-                store.open_activity("sk-she-test", query(issue_id)),
+                store.open_activity("test-user", query(issue_id)),
                 Err(Error::Missing)
             ));
         }
         let direct = store.open_activity("test-user", query(local))?;
         assert_eq!(direct.issue.unwrap().issue_id, local);
-        let subscription = store.open_activity("sk-she-test", query(local))?;
-        assert_eq!(subscription.issue.unwrap().issue_id, local);
-        assert_eq!(subscription.high_water, high_water(&store.db)?);
+        assert_eq!(direct.high_water, high_water(&store.db)?);
+        for issue_id in [local, sibling, Uuid::nil()] {
+            assert!(matches!(
+                store.open_activity("sk-she-test", query(issue_id)),
+                Err(Error::Unauthorized)
+            ));
+        }
         Ok(())
     }
 
@@ -391,7 +339,7 @@ mod tests {
             )?
             .issue_id;
         let sub = store.open_activity(
-            actor,
+            "user",
             IssueQuery {
                 issue_id,
                 state: Some(WorkflowStateId::IMPLEMENT),

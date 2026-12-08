@@ -111,7 +111,7 @@ fn member_edits_labels_without_disturbing_a_live_claim() {
         ]),
         json!({"version":version + 2,"labels":[]})
     );
-    let events = issue_activity_as(url, issue, 0, &actor);
+    let events = issue_activity_as(url, issue, 0, owner);
     let edits: Vec<_> = events
         .iter()
         .filter(|event| event["kind"].as_str().unwrap().starts_with("issue_labels_"))

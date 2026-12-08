@@ -236,7 +236,7 @@ fn frozen_guidance_and_live_journal_survive_transition_retries_and_offline_resto
             "{}/v1/issues/{issue}/activity?snapshot=true&after=0",
             instance.url
         ),
-        &actor,
+        &instance.owner,
     );
     let assert_private = |packet: &Value| {
         let encoded = packet.to_string();

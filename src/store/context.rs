@@ -1419,7 +1419,7 @@ mod tests {
             .issue_id;
         let issue_sub = store
             .open_activity(
-                "sk-she-actor",
+                "user",
                 IssueQuery {
                     issue_id,
                     state: Some(WorkflowStateId::IMPLEMENT),
