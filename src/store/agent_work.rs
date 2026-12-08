@@ -33,24 +33,27 @@ pub(super) fn registered_scope(db: &Connection, run: &str) -> Result<(String, St
     )?)
 }
 
-fn pair_allowed(
+fn runner_supports_capability(
     db: &Connection,
     run: &str,
     project: &str,
-    state: &str,
-    connection: Option<&RunnerConnection>,
+    connection: &RunnerConnection,
 ) -> Result<bool> {
     let (model, effort, harness, profile) = Store::registered_capability(db, run)?;
     let pair = ModelEffort {
         model: &model,
         effort: &effort,
     };
-    Ok(agent_settings::allows_pair(db, project, state, pair)?
-        && connection.is_none_or(|connection| {
-            connection.declaration().is_some_and(|declaration| {
-                declaration.permits_profile(&profile, pair, &harness, project)
-            })
-        }))
+    Ok(connection
+        .declaration()
+        .is_some_and(|declaration| declaration.permits_profile(&profile, pair, &harness, project)))
+}
+
+fn model_effort(choice: &shunt_policy::Choice) -> ModelEffort<'_> {
+    ModelEffort {
+        model: &choice.model,
+        effort: &choice.effort,
+    }
 }
 
 fn available_pairs<'a>(
@@ -73,7 +76,7 @@ pub(super) fn allow_declared_scope(
     run: &str,
 ) -> Result<()> {
     let (project, workflow, state) = registered_scope(db, run)?;
-    if !pair_allowed(db, run, &project, &state, Some(connection))? {
+    if !runner_supports_capability(db, run, &project, connection)? {
         return Err(Error::CapabilityUnavailable);
     }
     if !connection
@@ -713,22 +716,12 @@ impl Store {
             if project_pause::paused(tx, project)? {
                 return Ok(Some("project_pickup_paused"));
             }
-            let allowed_route = route_pairs
-                .map(|pairs| agent_settings::allowed_route_pairs(tx, project, state, pairs))
-                .transpose()?;
-            use agent_settings::RouteStateAllowance::*;
-            let allowed_pairs = match &allowed_route {
-                Some(Allowed(pairs)) => pairs.as_slice(),
-                Some(Unconfigured) => return Ok(Some("agent_pairs_unconfigured")),
-                Some(Disabled) => return Ok(Some("agent_pickup_disabled")),
-                Some(NoneAllowed) => return Ok(Some("agent_pair_not_allowed")),
-                None => &[],
-            };
-            let allowed_refs: Vec<_> = allowed_pairs
+            let routed: Vec<_> = route_pairs
+                .unwrap_or_default()
                 .iter()
-                .map(agent_settings::Pair::borrowed)
+                .map(model_effort)
                 .collect();
-            let mut declared = Vec::new();
+            let mut any_declared = false;
             let mut matching = 0;
             let mut unpaused = 0;
             let mut free_match = false;
@@ -749,11 +742,8 @@ impl Store {
                     continue;
                 }
                 let pairs = available_pairs(connection, project, &[]);
-                let runner_matches = if agent {
-                    allowed_refs.iter().any(|pair| pairs.contains(pair))
-                } else {
-                    agent_settings::accepts_any(tx, project, state, &pairs)?
-                };
+                any_declared |= !pairs.is_empty();
+                let runner_matches = routed.iter().any(|pair| pairs.contains(pair));
                 if runner_matches {
                     matching += 1;
                     if !runner_pickup::paused(tx, *runner)? {
@@ -765,12 +755,10 @@ impl Store {
                                 .map(dispatch::Reservation::charge)
                                 .collect();
                             let free = available_pairs(connection, project, &charges);
-                            free_match =
-                                !agent || allowed_refs.iter().any(|pair| free.contains(pair));
+                            free_match = routed.iter().any(|pair| free.contains(pair));
                         }
                     }
                 }
-                declared.extend(pairs);
             }
             let all_paused = if agent && self.connections.is_empty() {
                 tx.query_row(
@@ -781,10 +769,10 @@ impl Store {
             } else {
                 matching > 0 && unpaused == 0
             };
-            if agent && all_paused && !allowed_refs.is_empty() {
+            if agent && all_paused {
                 return Ok(Some("runner_pickup_paused"));
             }
-            if !agent && project != PROJECT && declared.is_empty() {
+            if !agent && project != PROJECT && !any_declared {
                 return Ok(Some("runner_unavailable"));
             }
             if agent {
@@ -793,7 +781,7 @@ impl Store {
                         tx,
                         (project, workflow, state),
                         issue,
-                        &allowed_refs,
+                        &routed,
                         &self.connections,
                         now,
                     )?
@@ -914,24 +902,7 @@ impl Store {
                     .available_for_project(project, &charges)
                     .collect();
                 profiles.sort_unstable_by_key(|capability| (capability.pair, capability.profile));
-                let state_allowed = agent_settings::allowed_pairs(tx, project, &state)?;
-                let all_declared_pairs = available_pairs(&connection, project, &[]);
-                let free_pairs = available_pairs(&connection, project, &charges);
-                if !state_allowed
-                    .iter()
-                    .any(|pair| all_declared_pairs.contains(&pair.borrowed()))
-                {
-                    return Err(Error::OfferPairWithdrawn);
-                }
-                let allowed_free: Vec<_> = free_pairs
-                    .into_iter()
-                    .filter(|pair| {
-                        state_allowed
-                            .iter()
-                            .any(|allowed| allowed.borrowed() == *pair)
-                    })
-                    .collect();
-                if allowed_free.is_empty() {
+                if profiles.is_empty() {
                     return Err(Error::Conflict("runner slot is occupied"));
                 }
                 if !agents::repository_selection_valid(
@@ -968,26 +939,12 @@ impl Store {
                 }
                 let route_pairs = agent_routes::decode_pairs(&winner.pairs)
                     .map_err(|_| Error::InvalidActivity)?;
-                let mut selection = None;
-                for choice in &route_pairs {
-                    let wanted = ModelEffort {
-                        model: &choice.model,
-                        effort: &choice.effort,
-                    };
-                    if !state_allowed
-                        .iter()
-                        .any(|allowed| allowed.borrowed() == wanted)
-                    {
-                        continue;
-                    }
-                    if let Some(capability) =
-                        profiles.iter().find(|capability| capability.pair == wanted)
-                    {
-                        selection = Some((capability.pair, capability.profile, capability.harness));
-                        break;
-                    }
-                }
-                selection.ok_or(Error::Conflict("work is no longer available"))
+                route_pairs
+                    .iter()
+                    .map(model_effort)
+                    .find_map(|wanted| profiles.iter().find(|capability| capability.pair == wanted))
+                    .map(|capability| (capability.pair, capability.profile, capability.harness))
+                    .ok_or(Error::Conflict("work is no longer available"))
             },
         )
     }
@@ -1007,7 +964,7 @@ impl Store {
             let connection = connections
                 .get(&runner)
                 .ok_or(Error::CapabilityUnavailable)?;
-            if !pair_allowed(tx, &id, &project, &state, Some(connection))?
+            if !runner_supports_capability(tx, &id, &project, connection)?
                 || !dispatch::pending_can_start(tx, connection, runner, &id)?
             {
                 return Err(Error::CapabilityUnavailable);
@@ -1047,10 +1004,7 @@ impl Store {
                 registered_scope(tx, &run.to_string())?;
             let runner = runner_registry::run_runner(tx, &run.to_string())?;
             let connection = connections.get(&runner);
-            if project_pause::paused(tx, &project)?
-                || runner_pickup::paused(tx, runner)?
-                || !pair_allowed(tx, &run.to_string(), &project, &state, connection)?
-            {
+            if project_pause::paused(tx, &project)? || runner_pickup::paused(tx, runner)? {
                 return Ok(Vec::new());
             }
             let declaration = connection.and_then(RunnerConnection::declaration);
@@ -1059,6 +1013,12 @@ impl Store {
             // these candidates could be claimed.
             if (declaration.is_none() && crate::deployment::attached(tx)?)
                 || declaration.is_some_and(|d| !permits_agent(d, &project, &workflow, &state))
+                || match connection {
+                    Some(connection) => {
+                        !runner_supports_capability(tx, &run.to_string(), &project, connection)?
+                    }
+                    None => false,
+                }
             {
                 return Ok(Vec::new());
             }
@@ -1100,7 +1060,7 @@ impl Store {
                 project_pause::allow_pickup(tx, stamp.project)?;
                 let runner = runner_registry::run_runner(tx, &run.to_string())?;
                 let connection = connections.get(&runner).ok_or(Error::CapabilityUnavailable)?;
-                if !pair_allowed(tx, &run.to_string(), stamp.project, stamp.state, Some(connection))?
+                if !runner_supports_capability(tx, &run.to_string(), stamp.project, connection)?
                     || !connection.declaration().is_some_and(|d| permits_agent(d, stamp.project, stamp.workflow, stamp.state)) {
                     return Err(Error::CapabilityUnavailable);
                 }
@@ -1134,24 +1094,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn allow_fixed_fixture(store: &mut Store, project: &str, states: &[&str]) -> Result<()> {
-        for state in states {
-            store.set_agent_pairs(
-                "test-user",
-                project,
-                parse_id(state)?,
-                agent_settings::SetPairs {
-                    base_revision: 0,
-                    pairs: vec![agent_settings::Pair {
-                        model: FIXED_CHOICE.model.into(),
-                        effort: FIXED_CHOICE.effort.into(),
-                    }],
-                },
-            )?;
-        }
-        Ok(())
-    }
 
     #[test]
     fn issue_show_reports_current_destination_without_resolving_or_reserving_work()
@@ -1378,7 +1320,6 @@ mod tests {
         let mut store = fixture.open();
         let state = WorkflowStateId::IMPLEMENT.as_str();
         let workflow = definitions::STARTER_WORKFLOW.to_string();
-        // The configured starter fixture already allows its Implement pair.
         let generation = store.declare("test-runner", None, Declaration::local_command())?;
         store.db.execute(
             "INSERT INTO issues(number,id,task,workflow_state) VALUES
@@ -1423,30 +1364,35 @@ mod tests {
         Ok(())
     }
 
+    fn routed_scope_work(store: &Store) -> anyhow::Result<([i32; 2], i32)> {
+        use rusqlite::StatementStatus::{Run, Sort, VmStep};
+        let mut runs = [0, 0];
+        let mut steps = 0;
+        for (index, same_workflow) in [true, false].into_iter().enumerate() {
+            let stmt = store
+                .db
+                .prepare_cached(&scheduling::routed_scope_query(same_workflow))?;
+            runs[index] = stmt.reset_status(Run);
+            assert_eq!(stmt.reset_status(Sort), 0);
+            steps += stmt.reset_status(VmStep);
+        }
+        Ok((runs, steps))
+    }
+
     #[test]
-    fn omitted_declaration_seeks_past_withdrawn_state_backlog() -> anyhow::Result<()> {
+    fn omitted_declaration_seeks_past_actor_only_state_backlog() -> anyhow::Result<()> {
         use rusqlite::StatementStatus::{Run, Sort, VmStep};
 
         let fixture = recovery_tests::Fixture::new();
         let mut store = fixture.open();
         let workflow = definitions::STARTER_WORKFLOW.to_string();
-        let withdrawn = WorkflowStateId::IMPLEMENT.as_str();
+        let actor_only = WorkflowStateId::IMPLEMENT.as_str();
         let allowed = Uuid::from_u128(71).to_string();
         store.db.execute(
             "INSERT INTO workflow_states(revision,id,kind,name,position)
              SELECT revision,?1,'active','Allowed',2 FROM workflow_heads WHERE id=?2",
             params![allowed, workflow],
         )?;
-        store.set_agent_pairs(
-            "test-user",
-            PROJECT,
-            parse_id(withdrawn)?,
-            agent_settings::SetPairs {
-                base_revision: 1,
-                pairs: vec![],
-            },
-        )?;
-        allow_fixed_fixture(&mut store, PROJECT, &[&allowed])?;
         let generation = store.declare("test-runner", None, Declaration::local_command())?;
         let sql = scheduling::candidate_query(false);
         let plan = store
@@ -1474,8 +1420,8 @@ mod tests {
             store.db.execute(
                 "WITH RECURSIVE numbers(n) AS (VALUES(?1) UNION ALL SELECT n+1 FROM numbers WHERE n<?2)
                  INSERT INTO issues(number,id,task,workflow_state)
-                 SELECT n,printf('00000000-0000-0000-0000-%012d',n),'withdrawn',?3 FROM numbers",
-                params![from, through, withdrawn],
+                 SELECT n,printf('00000000-0000-0000-0000-%012d',n),'actor_only',?3 FROM numbers",
+                params![from, through, actor_only],
             )?;
             store.db.execute(
                 "INSERT INTO issues(number,id,task,workflow_state)
@@ -1489,10 +1435,12 @@ mod tests {
                      workflow_revision,policy_revision,decision_id,outcome,pairs
                  )
                  SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
-                        h.revision,p.revision,i.id,'agent','[{\"model\":\"local-command\",\"effort\":\"fixed\"}]'
+                        h.revision,p.revision,i.id,
+                        CASE WHEN i.workflow_state=?2 THEN 'any_user' ELSE 'agent' END,
+                        CASE WHEN i.workflow_state<>?2 THEN '[{\"model\":\"local-command\",\"effort\":\"fixed\"}]' END
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p
                  WHERE i.number>=?1",
-                 [from],
+                 params![from,actor_only],
             )?;
             let start = std::time::Instant::now();
             assert_eq!(store.availability(generation)?.unwrap().state, allowed);
@@ -1501,11 +1449,15 @@ mod tests {
             assert_eq!(stmt.reset_status(Run), 1);
             assert_eq!(stmt.reset_status(Sort), 0);
             let steps = stmt.reset_status(VmStep);
+            drop(stmt);
+            let (scope_runs, scope_steps) = routed_scope_work(&store)?;
+            assert_eq!(scope_runs, [1, 2]);
+            let steps = steps + scope_steps;
             measurements.push(steps);
             eprintln!(
-                "omitted declaration, {through} withdrawn issues: {steps} VM steps, {elapsed:?} end to end"
+                "omitted declaration, {through} actor_only issues: {steps} VM steps, {elapsed:?} end to end"
             );
-            // Leave room for the next batch of withdrawn issues.
+            // Leave room for the next batch of actor_only issues.
             store.db.execute(
                 "UPDATE issues SET number=100000 WHERE workflow_state=?",
                 [&allowed],
@@ -1513,6 +1465,56 @@ mod tests {
         }
         assert!(measurements[1] < 5_000, "VM steps: {measurements:?}");
         assert_eq!(measurements[0], measurements[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn availability_does_not_visit_unrelated_workflow_definitions() -> anyhow::Result<()> {
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        recovery_tests::issue(&mut store);
+        fixed_policy(&mut store)?;
+        let generation = store.declare("test-runner", None, Declaration::local_command())?;
+        let measure = |store: &Store| -> anyhow::Result<i32> {
+            let offer = store.availability(generation)?.expect("routed issue");
+            assert_eq!(offer.workflow, definitions::STARTER_WORKFLOW.to_string());
+            let (runs, steps) = routed_scope_work(store)?;
+            assert_eq!(runs, [1, 2], "one scope, then exhaust both cursor queries");
+            Ok(steps)
+        };
+        for (same_workflow, values, range) in [
+            (true, vec![PROJECT, "", ""], "workflow_id=? AND state_id>?"),
+            (false, vec![PROJECT, ""], "workflow_id>?"),
+        ] {
+            let sql = scheduling::routed_scope_query(same_workflow);
+            let plan = store
+                .db
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map(rusqlite::params_from_iter(values), |row| {
+                    row.get::<_, String>(3)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert!(
+                plan.iter().any(|step| step.contains("agent_routes_launch_scopes") && step.contains(range)),
+                "{plan:?}"
+            );
+        }
+        let before = measure(&store)?;
+        let tx = store.db.transaction()?;
+        tx.execute_batch(
+            "PRAGMA defer_foreign_keys=ON;
+             WITH RECURSIVE revisions(n) AS (VALUES(10001) UNION ALL SELECT n+1 FROM revisions WHERE n<12000)
+             INSERT INTO workflow_heads(id,revision)
+             SELECT printf('00000000-1000-4000-8000-%012d',n),n FROM revisions;
+             INSERT INTO workflow_definitions(revision,initial,workflow_id,name)
+             SELECT revision,id,id,printf('Unrouted %d',revision) FROM workflow_heads WHERE revision>=10001;
+             INSERT INTO workflow_states(revision,id,kind,name,position)
+             SELECT revision,initial,'active','Unrouted',0 FROM workflow_definitions WHERE revision>=10001;",
+        )?;
+        tx.commit()?;
+        let after = measure(&store)?;
+        assert_eq!(before, after, "scope work depends only on matching routes");
+        assert!(after < 500, "scope seek took {after} VM steps");
         Ok(())
     }
 
@@ -1529,7 +1531,6 @@ mod tests {
              SELECT revision,?1,'active','Personal pickup',2 FROM workflow_heads WHERE id=?2",
             params![state, workflow],
         )?;
-        allow_fixed_fixture(&mut store, PROJECT, &[state])?;
         let member_key = format!("sk-shu-{}", "bc".repeat(32));
         let fingerprint = hex::encode(execution_access::fingerprint(&member_key).unwrap());
         store.grant_member("test-user", "member".into(), &fingerprint)?;
@@ -1598,11 +1599,6 @@ mod tests {
                 params![state.to_string(), name, position, workflow],
             )?;
         }
-        allow_fixed_fixture(
-            &mut store,
-            PROJECT,
-            &[&enabled.to_string(), &later.to_string()],
-        )?;
         store.db.execute(
             "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<65538)
              INSERT INTO issues(number,id,task,workflow_state)
@@ -1629,6 +1625,15 @@ mod tests {
                 "runs={runs}, steps={steps}, limit={limit}"
             );
             assert_eq!(stmt.reset_status(rusqlite::StatementStatus::Sort), 0);
+            drop(stmt);
+            // Both cursor seeks stay bounded even though one current agent scope
+            // has 65,536 matching routes. Measure the seeks, not just the candidate.
+            let (scope_runs, scope_steps) = routed_scope_work(store)?;
+            assert!(
+                scope_steps < 1_000,
+                "scope runs={scope_runs:?}, steps={scope_steps}"
+            );
+            assert!(min_runs == 0 || scope_runs.iter().all(|count| *count > 0));
             Ok(())
         };
         let declare = |store: &mut Store, states: &[&str]| {
@@ -1740,7 +1745,6 @@ mod tests {
                 later_state.to_string()
             ],
         )?;
-        allow_fixed_fixture(&mut store, "ops", &[first_state, &later_state.to_string()])?;
         let mut repo = recovery_tests::repository_fixture_item(
             "ops",
             Path::new("/synthetic-repository"),
@@ -1995,11 +1999,6 @@ mod tests {
             )
         };
 
-        allow_fixed_fixture(
-            &mut store,
-            "sibling",
-            &[WorkflowStateId::IMPLEMENT.as_str()],
-        )?;
         let candidates = queue(&mut store)?;
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].issue, issue);
@@ -2898,13 +2897,6 @@ destination := {"kind":"external_actor","actor":"tracer"}
         Ok(())
     }
 
-    fn pair(model: &str, effort: &str) -> agent_settings::Pair {
-        agent_settings::Pair {
-            model: model.into(),
-            effort: effort.into(),
-        }
-    }
-
     type ProfileSpec<'a> = (&'a str, u16, &'a [(&'a str, &'a str)]);
 
     fn multi_pair_declaration(
@@ -2976,17 +2968,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
     fn ordered_pair_selection_fallback_and_admission_recheck() -> anyhow::Result<()> {
         let fixture = recovery_tests::Fixture::new();
         let mut store = fixture.open();
-        let state = WorkflowStateId::IMPLEMENT.as_str();
         let first = recovery_tests::issue(&mut store);
-        store.set_agent_pairs(
-            "test-user",
-            PROJECT,
-            parse_id(state)?,
-            agent_settings::SetPairs {
-                base_revision: 1,
-                pairs: vec![pair("astra", "high"), pair("sol", "medium")],
-            },
-        )?;
         store.install_destination(
             "test-user",
             ReplacePolicy {
@@ -3054,7 +3036,7 @@ destination := {"kind":"agent","pairs":[{"model":"astra","effort":"high"},{"mode
         );
         store.cancel_agent("test-user", astra_run.run_id)?;
 
-        // Unlisted pairs never fall back, even when state and runner share another pair.
+        // A free runner profile cannot serve a pair the router did not list.
         store.install_destination(
             "test-user",
             ReplacePolicy {
@@ -3084,6 +3066,12 @@ destination := {"kind":"agent","pairs":[{"model":"astra","effort":"high"},{"mode
                 available: store.availability_for(sol_runner.id, sol_gen)?.unwrap(),
             },
         )?;
+        let exec = Uuid::new_v4();
+        let agents::Admission::Pending(plan) =
+            store.plan_registered_admission(reserved_sol.run_id, &reserved_sol.run_key, exec)?
+        else {
+            anyhow::bail!("expected no-repository admission to be pending");
+        };
         store.install_destination(
             "test-user",
             ReplacePolicy {
@@ -3094,9 +3082,13 @@ destination := {"kind":"agent","pairs":[{"model":"astra","effort":"high"}]}"#
             },
         )?;
         publish_all(&mut store, PROJECT)?;
-        let exec = Uuid::new_v4();
         assert!(matches!(
             store.plan_registered_admission(reserved_sol.run_id, &reserved_sol.run_key, exec),
+            Err(Error::CapabilityUnavailable)
+        ));
+        // A plan begun before the route edit is also fenced at commit.
+        assert!(matches!(
+            store.finish_registered_admission(*plan, &reserved_sol.run_key, Ok(vec![])),
             Err(Error::CapabilityUnavailable)
         ));
         let shown = store.show_project_issue("test-user", PROJECT, "1")?;
@@ -3105,10 +3097,9 @@ destination := {"kind":"agent","pairs":[{"model":"astra","effort":"high"}]}"#
     }
 
     #[test]
-    fn route_hold_diagnostics_distinguish_not_allowed_from_unavailable() -> anyhow::Result<()> {
+    fn route_hold_diagnostics_report_an_unavailable_pair_or_slot() -> anyhow::Result<()> {
         let fixture = recovery_tests::Fixture::new();
         let mut store = fixture.open();
-        let state = WorkflowStateId::IMPLEMENT.as_str();
         let other_state = Uuid::from_u128(91);
         store.db.execute(
             "INSERT INTO workflow_states(revision,id,kind,name,position)
@@ -3119,15 +3110,6 @@ destination := {"kind":"agent","pairs":[{"model":"astra","effort":"high"}]}"#
             ],
         )?;
         recovery_tests::issue(&mut store);
-        store.set_agent_pairs(
-            "test-user",
-            PROJECT,
-            parse_id(state)?,
-            agent_settings::SetPairs {
-                base_revision: 1,
-                pairs: vec![pair("sol", "medium")],
-            },
-        )?;
         store.install_destination(
             "test-user",
             ReplacePolicy {
@@ -3142,20 +3124,6 @@ destination := {"kind":"agent","pairs":[{"model":"astra","effort":"high"}]}"#
             "test-runner",
             None,
             multi_pair_declaration(1, 1, &[("sol", 1, &[("sol", "medium")])])?,
-        )?;
-        let not_allowed = store.show_project_issue("test-user", PROJECT, "1")?;
-        assert_eq!(not_allowed["pickup_hold_reason"], "agent_pair_not_allowed");
-        assert_eq!(not_allowed["hold_reason"], "agent_pair_not_allowed");
-
-        // Now state allows both, but the connected runner only has a sol/medium slot.
-        store.set_agent_pairs(
-            "test-user",
-            PROJECT,
-            parse_id(state)?,
-            agent_settings::SetPairs {
-                base_revision: 2,
-                pairs: vec![pair("astra", "high"), pair("sol", "medium")],
-            },
         )?;
         let unavailable = store.show_project_issue("test-user", PROJECT, "1")?;
         assert_eq!(unavailable["pickup_hold_reason"], "agent_pair_unavailable");
@@ -3174,15 +3142,6 @@ destination := {"kind":"agent","pairs":[{"model":"astra","effort":"high"}]}"#
                     ("sol", 1, &[("sol", "medium")]),
                 ],
             )?,
-        )?;
-        store.set_agent_pairs(
-            "test-user",
-            PROJECT,
-            other_state,
-            agent_settings::SetPairs {
-                base_revision: 0,
-                pairs: vec![pair("astra", "high")],
-            },
         )?;
         store.db.execute(
             "INSERT INTO issues(number,id,task,workflow_state) VALUES (2,?,'other',?)",
@@ -3230,15 +3189,6 @@ destination := {"kind":"agent","pairs":[{"model":"astra","effort":"high"}]}"#
         let fixture = recovery_tests::Fixture::new();
         let mut store = fixture.open();
         let state = WorkflowStateId::IMPLEMENT.as_str();
-        store.set_agent_pairs(
-            "test-user",
-            PROJECT,
-            parse_id(state)?,
-            agent_settings::SetPairs {
-                base_revision: 1,
-                pairs: vec![pair("sol", "medium"), pair("astra", "high")],
-            },
-        )?;
         for n in 1..=40 {
             let task = if n <= 35 { "sol-only" } else { "astra-ok" };
             store.db.execute(
@@ -3283,18 +3233,8 @@ destination := {"kind":"agent","pairs":[{"model":"astra","effort":"high"}]} if i
     -> anyhow::Result<()> {
         let fixture = recovery_tests::Fixture::new();
         let mut store = fixture.open();
-        let state = WorkflowStateId::IMPLEMENT.as_str();
         let first = recovery_tests::issue(&mut store);
         let second = recovery_tests::issue(&mut store);
-        store.set_agent_pairs(
-            "test-user",
-            PROJECT,
-            parse_id(state)?,
-            agent_settings::SetPairs {
-                base_revision: 1,
-                pairs: vec![pair("sol", "medium"), pair("astra", "high")],
-            },
-        )?;
         store.install_destination(
             "test-user",
             ReplacePolicy {
@@ -3589,15 +3529,6 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
     -> anyhow::Result<()> {
         let fixture = recovery_tests::Fixture::new();
         let mut store = fixture.open();
-        store.set_agent_pairs(
-            "test-user",
-            PROJECT,
-            parse_id(WorkflowStateId::IMPLEMENT.as_str())?,
-            agent_settings::SetPairs {
-                base_revision: 1,
-                pairs: vec![pair("astra", "high"), pair("sol", "medium")],
-            },
-        )?;
         store.install_destination(
             "test-user",
             ReplacePolicy {

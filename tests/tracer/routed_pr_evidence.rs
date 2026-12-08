@@ -1,4 +1,4 @@
-use super::deployment::{NamedInstance, success};
+use super::deployment::NamedInstance;
 use super::quarantine::post;
 use super::*;
 
@@ -322,18 +322,6 @@ fn routed_pr_from_the_current_entry_survives_ci_attachment_but_not_pr_replacemen
     http().put(format!("{url}/v1/integrations/tracer/grant")).bearer_auth(instance.owner.as_str())
         .json(&json!({"expected":grant["version"],"grant":{"scope":"selected","project_ids":["default","ops"]}}))
         .send().unwrap().error_for_status().unwrap();
-    success(instance.cli().args([
-        "--project",
-        "work/ops",
-        "project",
-        "set-agent-pairs",
-        &implement.to_string(),
-        "--base-revision",
-        "0",
-        "--pair",
-        "local-command",
-        "fixed",
-    ]));
     let origin = &instance.origin;
     register_fixture_runner_as(origin, &instance.owner, RUNNER).unwrap();
     let policy = |target: &str| {

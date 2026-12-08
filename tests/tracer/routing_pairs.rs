@@ -4,7 +4,7 @@ use super::transitions::{Agent, post};
 use super::*;
 
 #[test]
-fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
+fn withdrawing_a_routed_pair_fences_pending_start_and_new_claims() {
     let root = tempfile::tempdir().unwrap();
     let (_server, instance) = NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
@@ -19,40 +19,29 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
     let first = create("finish a claim after withdrawing its pair");
     let spare = create("do not take a fresh claim after withdrawal");
 
-    let set_pair = |revision, allowed| {
-        let pairs = if allowed {
-            json!([{"model":"local-command","effort":"fixed"}])
-        } else {
-            json!([])
-        };
-        let result: Value = http()
-            .put(format!(
-                "{url}/v1/projects/default/states/{}/agent-pairs",
-                WorkflowStateId::IMPLEMENT.as_str()
-            ))
-            .bearer_auth(&instance.owner)
-            .json(&json!({"base_revision":revision,"pairs":pairs}))
-            .send()
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .unwrap();
-        assert_eq!(result["revision"], revision + 1);
-        assert_eq!(result["pairs"], pairs);
+    let route_pair = |revision, model| {
+        let route = json!({"kind":"agent","pairs":[{"model":model,"effort":"fixed"}]});
+        instance.set_policy(
+            revision,
+            &format!("package shunt.routing\ndestination := {route}"),
+        );
+        wait_until_named("the spare issue reflects the policy edit", || {
+            instance.issue(&["show", &spare])["route"] == route
+        });
     };
-    let pair_refused = |response: reqwest::blocking::Response, message| {
-        assert_eq!(response.status(), 503);
+    let refused = |response: reqwest::blocking::Response, status, message| {
+        assert_eq!(response.status(), status);
         assert_eq!(response.text().unwrap(), message);
     };
     let mut stream = instance.availability(RUNNER, WAIT);
     let runner_generation = generation(stream.get_ref());
     let offer = frame(&mut stream);
     let request = Uuid::new_v4();
-    set_pair(1, false);
-    pair_refused(
+    route_pair(2, "different-model");
+    refused(
         register(origin, request, &offer),
-        "offered model and effort pair is no longer allowed",
+        409,
+        "work is no longer available",
     );
     let active: Value = http()
         .get(format!("{url}/v1/agents"))
@@ -65,7 +54,7 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
         .unwrap();
     assert_eq!(active, json!([]));
 
-    set_pair(2, true);
+    route_pair(3, "local-command");
     let assignment: Value = register(origin, request, &offer)
         .error_for_status()
         .unwrap()
@@ -85,23 +74,25 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
         );
     };
     declare_harness(2, "other-harness");
-    pair_refused(
+    refused(
         run.start(origin),
+        503,
         "frozen runner capability is currently unavailable",
     );
     assert_eq!(instance.history(&run.id)["harness"], "local-command");
     declare_harness(3, "local-command");
 
-    set_pair(3, false);
-    pair_refused(
+    route_pair(4, "different-model");
+    refused(
         run.start(origin),
+        503,
         "frozen runner capability is currently unavailable",
     );
     let pending = instance.history(&run.id);
     assert!(pending["activity_cutoff"].is_null());
     assert_eq!(pending["claims"], json!([]));
 
-    set_pair(4, true);
+    route_pair(5, "local-command");
     run.start(origin).error_for_status().unwrap();
     let mut queue = Vec::<Value>::new();
     wait_until_named("both issues are routed to the admitted run", || {
@@ -138,8 +129,9 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
     let spare_before = instance.issue(&["show", &spare]);
 
     declare_harness(4, "other-harness");
-    pair_refused(
+    refused(
         claim(&spare_request),
+        503,
         "frozen runner capability is currently unavailable",
     );
     assert_eq!(
@@ -150,7 +142,8 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
             .unwrap(),
         held
     );
-    set_pair(5, false);
+    declare_harness(5, "local-command");
+    route_pair(6, "different-model");
     assert_eq!(
         run.queue(origin, &run.key)
             .error_for_status()
@@ -159,9 +152,10 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
             .unwrap(),
         json!([])
     );
-    pair_refused(
+    refused(
         claim(&spare_request),
-        "frozen runner capability is currently unavailable",
+        409,
+        "issue is not currently routed to this run's model and effort",
     );
     assert_eq!(
         claim(&first_request)
@@ -175,7 +169,7 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
     assert_eq!(spare_after["version"], spare_before["version"]);
     assert!(spare_after["claim"].is_null());
 
-    // The replacement harness stays declared while the old claim completes.
+    // The route withdrawal does not revoke the existing claim.
     let current = instance.issue(&["show", &first]);
     run.action(
         origin,

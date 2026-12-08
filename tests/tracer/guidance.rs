@@ -714,7 +714,6 @@ fn imported_activation_and_handoff_freeze_distinct_attempts_and_isolate_same_nam
         0,
         "starter only",
     );
-    enable_named_pair(&instance, &implement.to_string());
     register_fixture_runner_as(url, &instance.owner, RUNNER).unwrap();
     instance.set_policy(
         1,
@@ -1042,20 +1041,6 @@ fn launch_named_at(
     (stream, registration)
 }
 
-fn enable_named_pair(instance: &NamedInstance, state: &str) {
-    http()
-        .put(format!(
-            "{}/v1/projects/default/states/{state}/agent-pairs",
-            instance.url
-        ))
-        .bearer_auth(&instance.owner)
-        .json(&json!({"base_revision":0,"pairs":[shunt::protocol::FIXED_CHOICE]}))
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-}
-
 #[test]
 fn canonical_agent_inspects_frozen_context_and_the_live_journal_across_rename() {
     let (root, server, instance) = named_fixture();
@@ -1264,7 +1249,6 @@ fn canonical_required_context_holds_admission_before_the_command_can_start() {
         "states":[{"id":state,"name":"Build fixture","position":0,"category":"active"}],
         "transitions":[]
     }));
-    enable_named_pair(&instance, &state.to_string());
     for position in 0..2 {
         put_named_prompt(
             &instance,

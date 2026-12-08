@@ -19,7 +19,7 @@ The evaluation snapshot contains `input.project.id`, `input.workflow.id`, `input
 | `user` | `user_id` with a user identifier. |
 | `any_user` | None. |
 
-The last two shapes are recognized by the evaluator. The local tracer's supported pickup paths are the state-agent and configured external-actor queues. A destination grants neither claim nor action authority on its own. The server checks route freshness, state-allowed model and effort pairs, and runner capacity separately from the destination result. At launch, it selects the first listed pair that the state allows and a free profile on the requesting runner offers; at claim time, any listed and allowed pair matches.
+The last two shapes are recognized by the evaluator. The local tracer's supported pickup paths are the state-agent and configured external-actor queues. A destination grants neither claim nor action authority on its own. The server checks route freshness, runner authority, and capacity. At launch, it selects the first listed pair that a free profile on the requesting runner offers. At claim time, the current route must include the run’s pair.
 
 The owner reads or replaces the source at [`/instances/{instance}/v1/policy`](../docs/local-tracer.md#instance-routing-policy). The server parses nonempty source before updating its revision. It evaluates a snapshot outside the Store lock and checks that the issue version, current state entry, workflow revision, and policy revision still match before publishing a route. Ready issues without a program are held. Undefined, conflicting, invalid, or failed results also hold the issue. A busy evaluator defers the evaluation until capacity becomes available.
 

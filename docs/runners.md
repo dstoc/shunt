@@ -54,9 +54,9 @@ shunt runner --config runner.toml
 - `work/default` selects one project by ID. `work` selects every eligible
   project in that instance, including projects added later. List more selectors
   for other projects or instances. Selectors don't grant access or bypass
-  issue consent, routing, or project state settings.
-- The project's agent state must allow at least one pair from `models` that
-  is also listed in the issue's routed `pairs` list.
+  issue consent, routing, or a paused project.
+- A profile can serve an issue when a pair in `models` also appears in the
+  issue's routed `pairs` list.
   `harness` names what executed the run in history; it does not select or
   install a harness. The command is responsible for applying the chosen model
   and effort.
@@ -65,22 +65,13 @@ Restart the daemon to load a changed TOML file. For a single command with one
 slot and the `local-command/fixed` pair, see the
 [quickstart](installed-server.md#run-one-issue).
 
-## Configure model and effort pairs
+## Choose model and effort pairs
 
-Use your member credential, not the runner key. Find the workflow with
-`shunt --project work/ops project show` and the state ID with
-`shunt --instance work workflow definition show WORKFLOW_ID`. Then inspect
-its current setting. Use the returned revision when you replace it:
-
-```sh
-shunt --project work/ops project agent-pairs STATE_ID
-shunt --project work/ops project set-agent-pairs STATE_ID --base-revision 0 \
-  --pair local-command fixed
-```
-
-Revision `0` means no setting exists. Repeat `--pair MODEL EFFORT` to allow
-several pairs, or use `--clear` to make the state ineligible for new agent runs.
-Existing claims can finish.
+The [instance routing policy](../policy/README.md#destination-routing) lists
+acceptable pairs for each issue routed to an agent. Use project and state IDs
+in the rule if different queues should use different pairs. To stop new agent
+pickup for a queue, stop routing those issues to agents. Existing claims can
+finish.
 
 ## How Shunt uses a free slot
 
@@ -88,7 +79,7 @@ Shunt first considers work that no reserved or active run can claim. It picks
 the oldest eligible issue in that group, breaking ties by issue ID. If every
 eligible issue is covered, it picks the oldest covered issue instead. The issue's
 route lists acceptable model and effort pairs in order. Shunt uses the first
-pair that the state allows and a free profile on this runner can serve. It does
+pair that a free profile on this runner can serve. It does
 not wait for a different runner.
 
 A new reservation gets five minutes to make its first claim before Shunt

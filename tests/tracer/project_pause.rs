@@ -1052,38 +1052,6 @@ fn project_archive_requires_verified_stop_and_unarchive_keeps_pickup_paused() {
         archived
     );
     assert_eq!(archive(owner_key, 1, false).status(), 409);
-    let pair_path = format!("{url}/v1/projects/default/states/{state}/agent-pairs");
-    let read_pairs = || {
-        http()
-            .get(&pair_path)
-            .bearer_auth(owner_key)
-            .send()
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json::<Value>()
-            .unwrap()
-    };
-    let pairs = read_pairs();
-    let put_pairs = |base_revision, pairs: &Value| {
-        http()
-            .put(&pair_path)
-            .bearer_auth(owner_key)
-            .json(&json!({"base_revision":base_revision,"pairs":pairs}))
-            .send()
-            .unwrap()
-    };
-    assert_eq!(
-        put_pairs(1, &pairs["pairs"]).json::<Value>().unwrap(),
-        pairs
-    );
-    let stale = put_pairs(0, &pairs["pairs"]);
-    assert_eq!(stale.status(), 409);
-    assert_eq!(stale.text().unwrap(), "stale project/state agent setting");
-    let declined = put_pairs(1, &json!([]));
-    assert_eq!(declined.status(), 409);
-    assert_eq!(declined.text().unwrap(), "project is archived");
-    assert_eq!(read_pairs(), pairs);
     assert_eq!(
         instance.issue(&["show", &first])["title"],
         "archive fixture"
@@ -1136,139 +1104,36 @@ fn project_archive_requires_verified_stop_and_unarchive_keeps_pickup_paused() {
 }
 
 #[test]
-fn project_agent_pairs_cli_reads_replaces_and_clears_an_exact_project_setting() {
+fn project_pair_controls_are_not_exposed() {
     let root = tempfile::tempdir().unwrap();
     let (_server, instance) = NamedInstance::start(root.path(), "work");
-    instance.configure_fixed_runner();
-    let origin = &instance.origin;
-    let owner_key = &instance.owner;
-    let state = WorkflowStateId::IMPLEMENT.as_str();
-    let configured = project(&instance, &["show"]);
-    let workflow = configured["default_workflow_id"].as_str().unwrap();
-    project(
-        &instance,
-        &[
-            "create",
-            "work/ops",
-            "--name",
-            "Ops / Night Shift",
-            "--workflow-id",
-            workflow,
-            "--workflow-revision",
-            &shunt::workflow::WORKFLOW_REVISION.to_string(),
-        ],
-    );
-    let invoke = |key: &str, selector: Option<&str>, args: &[&str]| {
-        let mut command = command();
-        command
-            .env("SHUNT_API_KEY", key)
-            .env("SHUNT_SERVER", origin)
-            .env("SHUNT_PROJECT", "work/default");
-        if let Some(selector) = selector {
-            command.args(["--project", selector]);
-        }
-        command.arg("project").args(args).output().unwrap()
-    };
-    let read = |selector| {
-        let result = invoke(owner_key, selector, &["agent-pairs", state]);
-        assert!(result.status.success(), "{result:?}");
-        serde_json::from_slice::<Value>(&result.stdout).unwrap()
-    };
-    let selected = Some("work/ops");
-    let default = read(None);
-    assert_eq!(
-        default,
-        json!({"revision":1,"pairs":[{"model":"local-command","effort":"fixed"}]})
-    );
-    assert_eq!(read(selected), json!({"revision":0,"pairs":null}));
-    let help = invoke(owner_key, selected, &["set-agent-pairs", "--help"]);
+    let help = instance.cli().args(["project", "--help"]).output().unwrap();
     assert!(help.status.success(), "{help:?}");
-    let help = String::from_utf8(help.stdout).unwrap();
-    assert!(help.contains("pairs: Array<Pair> | null"));
-    assert_eq!(help.matches("type Pair =").count(), 1);
-    assert!(help.contains("--pair <MODEL> <EFFORT>"));
-    assert!(!help.contains("JSON Input"));
-
-    for args in [
-        vec!["set-agent-pairs", state, "--base-revision", "0"],
-        vec!["set-agent-pairs", state, "--clear"],
-        vec![
-            "set-agent-pairs",
-            state,
-            "--base-revision",
-            "0",
-            "--clear",
-            "--pair",
-            "local-command",
-            "fixed",
-        ],
-    ] {
-        let invalid = invoke(owner_key, selected, &args);
-        assert_eq!(invalid.status.code(), Some(2), "{invalid:?}");
-        assert!(invalid.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&help.stdout).contains("agent-pairs"));
+    let state = WorkflowStateId::IMPLEMENT.as_str();
+    // Clap rejects both legacy commands before trying to reach a server.
+    for command in ["agent-pairs", "set-agent-pairs"] {
+        let output = instance
+            .cli()
+            .args(["project", command, state])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"));
     }
-    assert_eq!(read(selected), json!({"revision":0,"pairs":null}));
-
-    let replacement = invoke(
-        owner_key,
-        selected,
-        &[
-            "set-agent-pairs",
-            state,
-            "--base-revision",
-            "0",
-            "--pair",
-            "namespace/model",
-            "high",
-            "--pair",
-            "local-command",
-            "fixed",
-        ],
+    let path = format!(
+        "{}/v1/projects/default/states/{state}/agent-pairs",
+        instance.url
     );
-    assert!(replacement.status.success(), "{replacement:?}");
-    let pairs = json!({"revision":1,"pairs":[{"model":"local-command","effort":"fixed"},{"model":"namespace/model","effort":"high"}]});
-    assert_eq!(
-        serde_json::from_slice::<Value>(&replacement.stdout).unwrap(),
-        pairs
-    );
-    assert_eq!(read(Some("work/ops")), pairs);
-    assert_eq!(read(None), default);
-    assert!(
-        !invoke(
-            owner_key,
-            Some("work/ops / night shift"),
-            &["agent-pairs", state]
-        )
-        .status
-        .success()
-    );
-    let denied = invoke(RUNNER, None, &["agent-pairs", state]);
-    assert!(!denied.status.success() && denied.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&denied.stderr).contains("HTTP 403"));
-
-    let clear = |revision| {
-        invoke(
-            owner_key,
-            selected,
-            &[
-                "set-agent-pairs",
-                state,
-                "--base-revision",
-                revision,
-                "--clear",
-            ],
-        )
-    };
-    let stale = clear("0");
-    assert!(!stale.status.success() && stale.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&stale.stderr).contains("HTTP 409"));
-    assert_eq!(read(selected), pairs);
-    let cleared = clear("1");
-    assert!(cleared.status.success(), "{cleared:?}");
-    assert_eq!(
-        serde_json::from_slice::<Value>(&cleared.stdout).unwrap(),
-        json!({"revision":2,"pairs":[]})
-    );
-    assert_eq!(read(selected), json!({"revision":2,"pairs":[]}));
-    assert_eq!(read(None), default);
+    for method in [reqwest::Method::GET, reqwest::Method::PUT] {
+        assert_eq!(
+            http()
+                .request(method, &path)
+                .bearer_auth(&instance.owner)
+                .send()
+                .unwrap()
+                .status(),
+            404
+        );
+    }
 }

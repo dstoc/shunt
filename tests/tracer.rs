@@ -82,6 +82,8 @@ mod reentry;
 mod restore;
 #[path = "tracer/routed_pr_evidence.rs"]
 mod routed_pr_evidence;
+#[path = "tracer/routing_pairs.rs"]
+mod routing_pairs;
 #[path = "tracer/run_issue_watch.rs"]
 mod run_issue_watch;
 #[path = "tracer/runner_activity.rs"]
@@ -98,8 +100,6 @@ mod runner_wrapper_profiles;
 mod self_development;
 #[path = "tracer/shutdown.rs"]
 mod shutdown;
-#[path = "tracer/state_agent_configuration.rs"]
-mod state_agent_configuration;
 #[path = "tracer/transitions.rs"]
 mod transitions;
 #[path = "tracer/two_project_pickup.rs"]

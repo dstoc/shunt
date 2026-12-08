@@ -22,3 +22,7 @@ CREATE TABLE agent_routes (
 ) STRICT;
 
 CREATE INDEX agent_routes_project ON agent_routes(project_id, outcome, target);
+
+CREATE INDEX agent_routes_launch_scopes
+    ON agent_routes(project_id,policy_revision,workflow_id,state_id,workflow_revision)
+    WHERE outcome='agent';

@@ -490,10 +490,6 @@ const LIVE_STATE_REFERENCES: &str = "
     SELECT NULL,j.state_id,'journal in project',j.project_id FROM journals j
     UNION ALL
     SELECT j.workflow_id,j.state,'legacy journal for workflow',j.workflow_id FROM journal_entries j
-    UNION ALL
-    SELECT NULL,s.state_id,'agent pairs for project',s.project_id
-    FROM projects p CROSS JOIN project_state_agent_settings s ON s.project_id=p.id
-    WHERE json_array_length(s.pairs)>0
 ";
 
 fn require_unused_state<'a>(
@@ -691,7 +687,6 @@ pub(crate) fn verify_project_references(db: &Connection) -> anyhow::Result<()> {
     anyhow::ensure!(!collision, "inconsistent project name and ID namespace");
     super::project_registry::verify_names(db)?;
     super::blockers::verify_project_endpoints(db)?;
-    super::agent_settings::verify(db)?;
 
     let valid: bool = db.query_row(
         "SELECT NOT EXISTS(
@@ -725,7 +720,7 @@ pub(crate) fn verify_project_references(db: &Connection) -> anyhow::Result<()> {
          ) AND NOT EXISTS (
              SELECT 1 FROM activity a JOIN workflow_definitions d ON d.revision=a.definition_revision
              JOIN workflow_heads h ON h.id=d.workflow_id
-             WHERE (a.project_default_workflow_revision IS NOT NULL OR a.kind='project_agent_pairs_changed')
+             WHERE a.project_default_workflow_revision IS NOT NULL
                  AND a.sequence>=h.retired_sequence
          )", [], |row| row.get(0),
     )?;
@@ -969,15 +964,6 @@ mod tests {
         )?;
         blocked(retire(&mut store), "runner declaration for project", "ops");
         assert!(store.stream_closed(generation));
-        store.set_agent_pairs(
-            USER,
-            "default",
-            state,
-            super::super::agent_settings::SetPairs {
-                base_revision: 0,
-                pairs: vec![],
-            },
-        )?;
         let run = store.register_agent(
             RUNNER,
             Uuid::new_v4(),
@@ -1108,42 +1094,29 @@ mod tests {
         let old_manifest = std::fs::read(bundle.join("manifest.json"))?;
         let corrupt = scratch.path().join("corrupt");
         std::fs::create_dir(&corrupt)?;
-        for (kind, reason) in [
-            (
-                "run_finished",
-                "inconsistent retired workflow run lifecycle",
-            ),
-            (
-                "project_agent_pairs_changed",
-                "inconsistent workflow retirement history",
-            ),
-        ] {
-            let image = corrupt.join("shunt.sqlite");
-            std::fs::write(&image, &old_image)?;
-            std::fs::write(corrupt.join("manifest.json"), &old_manifest)?;
-            let db = Connection::open(&image)?;
-            let later: i64 =
-                db.query_row("SELECT max(sequence)+1 FROM activity", [], |row| row.get(0))?;
-            assert_eq!(
-                db.execute(
-                    "UPDATE activity SET sequence=? WHERE kind=?",
-                    params![later, kind]
-                )?,
-                1
-            );
-            if kind == "run_finished" {
-                assert_eq!(
-                    db.execute(
-                        "UPDATE runs SET settlement_sequence=? WHERE id=?",
-                        params![later, run.to_string()]
-                    )?,
-                    1
-                );
-            }
-            drop(db);
-            rehash(&corrupt)?;
-            refuse(&corrupt, reason);
-        }
+        let image = corrupt.join("shunt.sqlite");
+        std::fs::write(&image, &old_image)?;
+        std::fs::write(corrupt.join("manifest.json"), &old_manifest)?;
+        let db = Connection::open(&image)?;
+        let later: i64 =
+            db.query_row("SELECT max(sequence)+1 FROM activity", [], |row| row.get(0))?;
+        assert_eq!(
+            db.execute(
+                "UPDATE activity SET sequence=? WHERE kind=?",
+                params![later, "run_finished"]
+            )?,
+            1
+        );
+        assert_eq!(
+            db.execute(
+                "UPDATE runs SET settlement_sequence=? WHERE id=?",
+                params![later, run.to_string()]
+            )?,
+            1
+        );
+        drop(db);
+        rehash(&corrupt)?;
+        refuse(&corrupt, "inconsistent retired workflow run lifecycle");
         assert_eq!(std::fs::read(bundle.join("shunt.sqlite"))?, old_image);
         assert_eq!(std::fs::read(bundle.join("manifest.json"))?, old_manifest);
 

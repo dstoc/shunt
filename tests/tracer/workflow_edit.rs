@@ -1263,19 +1263,6 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
         .unwrap()
         .json()
         .unwrap();
-    let allow_pair = |project| {
-        http()
-            .put(format!(
-                "{url}/v1/projects/{project}/states/{target}/agent-pairs"
-            ))
-            .bearer_auth(owner)
-            .json(&json!({"base_revision":0,"pairs":[shunt::protocol::FIXED_CHOICE]}))
-            .send()
-            .unwrap()
-            .error_for_status()
-            .unwrap();
-    };
-    allow_pair("default");
     let sibling: Value = quarantine::post(
         &format!("{url}/v1/projects"),
         owner,
@@ -1287,7 +1274,6 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
     .json()
     .unwrap();
     assert_eq!(sibling["id"], "ops");
-    allow_pair("ops");
     let parent = issue_id(&instance, "Parent");
     let begin = |instance: &NamedInstance, state: &str| {
         let mut scope = instance.default_scope();
@@ -1403,25 +1389,6 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
     let run = agent.id.clone();
     drop(work_stream);
 
-    let setting_path =
-        |project: &str| format!("/v1/projects/{project}/states/{target}/agent-pairs");
-    let clear_pairs = |project: &str| {
-        let cleared: Value = http()
-            .put(format!("{url}{}", setting_path(project)))
-            .bearer_auth(owner)
-            .json(&json!({"base_revision":1,"pairs":[]}))
-            .send()
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .unwrap();
-        assert_eq!(cleared, json!({"revision":2,"pairs":[]}));
-    };
-    clear_pairs("default");
-    refused("agent pairs for project", "ops");
-    clear_pairs("ops");
-
     let declaration = |sequence: u64, scopes: Value| {
         let mut declaration =
             declarations::declaration(sequence, "local", &[("local-command", "fixed")]);
@@ -1455,39 +1422,13 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
     stop_activity_server(server);
     let snapshot = super::named_backup::Snapshot::new(root.path(), &instance).unwrap();
     let restored_path = root.path().join("restored");
-    let restored_image = snapshot.verify_and_restore(&restored_path);
-    {
-        let db = Connection::open_with_flags(
-            &restored_image,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
-        for project in ["default", "ops"] {
-            let cleared: (i64, String) = db.query_row(
-                "SELECT revision,pairs FROM project_state_agent_settings WHERE project_id=? AND state_id=?",
-                [project, &target],
-                |row| Ok((row.get(0)?,row.get(1)?)),
-            ).unwrap();
-            assert_eq!(cleared, (2, "[]".to_owned()));
-        }
-    }
+    snapshot.verify_and_restore(&restored_path);
     let restored_for_boot = root.path().join("invalid-boot");
     let boot_image = snapshot.verify_and_restore(&restored_for_boot);
     let (_server, instance) = NamedInstance::open(restored_path, "work", instance.owner);
     let url = &instance.url;
     let origin = &instance.origin;
     let owner = &instance.owner;
-    for project in ["default", "ops"] {
-        assert_eq!(
-            http()
-                .get(format!("{url}{}", setting_path(project)))
-                .bearer_auth(owner)
-                .send()
-                .unwrap()
-                .status(),
-            404
-        );
-    }
     assert_eq!(head_as(url, STARTER, owner), current);
     assert_eq!(
         read(
@@ -1610,19 +1551,6 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
         .unwrap();
     snapshot
         .require_startup_rejection(&restored_for_boot, &boot_image, &context_error)
-        .unwrap();
-
-    let pairs_error = "missing current workflow state for agent pairs for project ops";
-    snapshot
-        .reject_with(
-            "UPDATE project_state_agent_settings SET pairs=? WHERE project_id='ops' AND state_id=?",
-            rusqlite::params![json!([shunt::protocol::FIXED_CHOICE]).to_string(), target],
-            pairs_error,
-            &root.path().join("rejected-live-agent-pairs"),
-        )
-        .unwrap();
-    snapshot
-        .require_startup_rejection(&restored_for_boot, &boot_image, pairs_error)
         .unwrap();
 }
 

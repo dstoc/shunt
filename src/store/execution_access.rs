@@ -553,7 +553,7 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
          ) AND NOT EXISTS(
             SELECT 1 FROM activity a LEFT JOIN instance_users u ON a.actor=u.id
             WHERE (a.kind IN ('project_pickup_paused','project_pickup_resumed',
-                              'project_default_workflow_changed','project_archived','project_unarchived','project_agent_pairs_changed')
+                              'project_default_workflow_changed','project_archived','project_unarchived')
                    OR (a.kind='project_created' AND a.actor<>'server'))
               AND (u.id IS NULL OR (u.id<>'user' AND
                    (u.grant_sequence>=a.sequence OR u.revoke_sequence<=a.sequence)))

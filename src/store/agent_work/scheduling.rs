@@ -85,7 +85,7 @@ fn live_cover(
             .declaration()
             .is_some_and(|d| permits_agent(d, scope.project, scope.workflow, scope.state))
             || runner_pickup::paused(db, runner)?
-            || !pair_allowed(db, &run, scope.project, scope.state, Some(connection))?
+            || !runner_supports_capability(db, &run, scope.project, connection)?
             || (pending
                 && (runner_backoff::active(db, runner, now.backoff)?
                     || !dispatch::pending_can_start(db, connection, runner, &run)?))
@@ -195,17 +195,8 @@ struct Picker<'a> {
 
 impl Picker<'_> {
     fn in_scope(&self, scope: &Scope<'_>, free: &[ModelEffort<'_>]) -> Result<Option<RankedOffer>> {
-        let allowed = agent_settings::allowed_pairs(self.db, scope.project, scope.state)?;
-        let pairs: Vec<_> = allowed
-            .iter()
-            .map(agent_settings::Pair::borrowed)
-            .filter(|p| free.contains(p))
-            .collect();
-        if pairs.is_empty() {
-            return Ok(None);
-        }
         let cover = live_cover(self.db, scope, self.connections, self.now)?;
-        let free = serde_json::to_string(&pairs)?;
+        let free = serde_json::to_string(free)?;
         let covers = serde_json::to_string(&cover)?;
         let sql = candidate_query(self.user.is_some());
         let mut stmt = self.db.prepare_cached(&sql)?;
@@ -253,6 +244,27 @@ impl Picker<'_> {
     }
 }
 
+pub(super) fn routed_scope_query(same_workflow: bool) -> String {
+    // A row-value comparison would seek to the current workflow, then scan
+    // the rest of the prior state's routes. Use scalar ranges on the index.
+    let range = if same_workflow {
+        "r.workflow_id=?2 AND r.state_id>?3"
+    } else {
+        "r.workflow_id>?2"
+    };
+    format!(
+        "SELECT r.workflow_id,r.state_id
+         FROM routing_policy p
+         CROSS JOIN agent_routes r INDEXED BY agent_routes_launch_scopes
+         CROSS JOIN active_workflow_heads h ON (h.id,h.revision)=(r.workflow_id,r.workflow_revision)
+         CROSS JOIN workflow_states s ON (s.revision,s.id)=(h.revision,r.state_id)
+         WHERE p.singleton=1 AND p.source IS NOT NULL AND r.outcome='agent'
+           AND (r.project_id,r.policy_revision)=(?1,p.revision) AND s.kind='active'
+           AND {range}
+         ORDER BY r.workflow_id,r.state_id LIMIT 1"
+    )
+}
+
 pub(super) fn best(
     db: &Connection,
     runner: Uuid,
@@ -277,17 +289,29 @@ pub(super) fn best(
         if free.is_empty() || project_pause::paused(db, &project)? {
             continue;
         }
-        // Scopes and settings limit this query before it looks at issues.
-        let mut states = db.prepare_cached(
-            "SELECT s.workflow_id,s.id FROM project_state_agent_settings config
-             JOIN current_workflow_states s ON s.id=config.state_id
-             WHERE config.project_id=? AND s.kind='active' AND json_array_length(config.pairs)>0",
-        )?;
-        let rows = states.query_map([&project], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (workflow, state) = row?;
+        // Seek by scope, not by issue. Neither seek touches other projects
+        // or the remaining rows in an already visited scope.
+        let mut states = db.prepare_cached(&routed_scope_query(true))?;
+        let mut workflows = db.prepare_cached(&routed_scope_query(false))?;
+        let read_scope =
+            |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
+        let (mut workflow, mut state) = (String::new(), String::new());
+        loop {
+            let next_state = if state.is_empty() {
+                None
+            } else {
+                states
+                    .query_row(params![project, workflow, state], read_scope)
+                    .optional()?
+            };
+            let next = match next_state {
+                Some(next) => Some(next),
+                None => workflows
+                    .query_row(params![project, workflow], read_scope)
+                    .optional()?,
+            };
+            let Some(next) = next else { break };
+            (workflow, state) = next;
             if !permits_agent(declaration, &project, &workflow, &state) {
                 continue;
             }

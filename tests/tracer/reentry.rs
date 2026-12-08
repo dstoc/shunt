@@ -2837,14 +2837,6 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
         .unwrap()
         .error_for_status()
         .unwrap();
-    http()
-        .put(format!("{url}/v1/projects/ops/states/{BUILD}/agent-pairs"))
-        .bearer_auth(owner_key)
-        .json(&json!({"base_revision":0,"pairs":[shunt::protocol::FIXED_CHOICE]}))
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
     let create_default = |extra: &[&str]| {
         read_result(owner(
             &instance,
@@ -3750,21 +3742,8 @@ fn state_agents_check_review_and_merge_after_rework() {
     instance.configure_fixed_runner();
     let graph = instance.install_default_workflow(graph);
     let workflow = graph["id"].as_str().unwrap();
-    let url = &instance.url;
     let origin = &instance.origin;
     let states = [BUILD, CHECK, REVIEW];
-    for state in states {
-        http()
-            .put(format!(
-                "{url}/v1/projects/default/states/{state}/agent-pairs"
-            ))
-            .bearer_auth(&instance.owner)
-            .json(&json!({"base_revision":0,"pairs":[shunt::protocol::FIXED_CHOICE]}))
-            .send()
-            .unwrap()
-            .error_for_status()
-            .unwrap();
-    }
     let issue = instance.issue(&["create", "--title", "delivery fixture"]);
     let issue = issue["issue_id"].as_str().unwrap();
     let declaration = serde_json::to_value(

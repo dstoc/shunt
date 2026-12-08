@@ -99,16 +99,6 @@ fn one_config_launches_distinct_profiles_and_cancels_only_the_wrapped_run() {
         "--workflow-revision",
         &rev,
     ]);
-    secondary(&[
-        "project",
-        "set-agent-pairs",
-        state,
-        "--base-revision",
-        "0",
-        "--pair",
-        "local-command",
-        "fixed",
-    ]);
     let mut graph =
         success(
             instance

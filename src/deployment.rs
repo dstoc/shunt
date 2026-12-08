@@ -1318,20 +1318,6 @@ mod tests {
         for index in 0..33 {
             let model = format!("fixture-{index}");
             let route = json!({"kind":"agent","pairs":[{"model":model,"effort":"fixed"}]});
-            store.set_agent_pairs(
-                &owner,
-                "default",
-                shunt::workflow::WorkflowStateId::IMPLEMENT
-                    .as_str()
-                    .parse()?,
-                crate::store::agent_settings::SetPairs {
-                    base_revision: index + 1,
-                    pairs: vec![crate::store::agent_settings::Pair {
-                        model,
-                        effort: "fixed".into(),
-                    }],
-                },
-            )?;
             store.install_destination(
                 &owner,
                 ReplacePolicy {

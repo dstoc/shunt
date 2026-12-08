@@ -307,17 +307,6 @@ destination := {"kind":"agent","pairs":[{"model":"fixture-a","effort":"high"},{"
     let state = WorkflowStateId::IMPLEMENT.as_str();
     let mut runs = Vec::new();
     for scoped in &users {
-        let pairs_path = format!("/v1/projects/{}/states/{state}/agent-pairs", scoped.project);
-        let pairs = ok(read(url, &pairs_path, owner));
-        send(
-            url,
-            Method::PUT,
-            &pairs_path,
-            owner,
-            json!({"base_revision": pairs["revision"],"pairs":[{"model":scoped.model,"effort":scoped.effort}]}),
-        )
-        .error_for_status()
-        .unwrap();
         let collection = format!("/v1/projects/{}/issues", scoped.project);
         let parent = create_issue(
             url,

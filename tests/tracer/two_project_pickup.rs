@@ -100,7 +100,6 @@ fn one_local_slot_runs_two_explicit_projects_and_restores_exact_stop_hold() {
             &revision,
         ],
     );
-    named_sibling_fixed_pair(&instance);
     let state = WorkflowStateId::IMPLEMENT.as_str();
     let primary_context = Uuid::new_v4();
     http().put(format!("{url}/v1/projects/default/context/items/{primary_context}"))
@@ -109,10 +108,6 @@ fn one_local_slot_runs_two_explicit_projects_and_restores_exact_stop_hold() {
             "scope":{"scope":"project","project_id":"default"},"position":0,"name":"primary-repo",
             "payload":{"kind":"repository","source":default_repo,"reference":"main","checkout_dir":"primary"}
         }})).send().unwrap().error_for_status().unwrap();
-    assert_eq!(
-        named_owner(&instance, &["project", "agent-pairs", state]),
-        json!({"revision":1,"pairs":[shunt::protocol::FIXED_CHOICE]})
-    );
     let workflow_path = format!("{url}/v1/workflows/{workflow}");
     let mut graph = named_owner(&instance, &["workflow", "definition", "show", workflow]);
     graph["transitions"]
@@ -656,30 +651,6 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
         .unwrap();
     assert_eq!(unrelated.status(), 404);
     assert_eq!(instance.issue(&["show", "work/ops/1"])["issue_id"], sibling);
-    let pair_path = format!("{url}/v1/projects/ops/states/{state}/agent-pairs");
-    let restored_setting: Value = http()
-        .get(&pair_path)
-        .bearer_auth(&instance.owner)
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(
-        restored_setting,
-        json!({"revision":1,"pairs":[shunt::protocol::FIXED_CHOICE]})
-    );
-    assert_eq!(
-        http()
-            .put(&pair_path)
-            .bearer_auth(&instance.owner)
-            .json(&json!({"base_revision":1,"pairs":[]}))
-            .send()
-            .unwrap()
-            .status(),
-        409
-    );
     assert_eq!(instance.history(&sibling_run), settled);
     assert_eq!(instance.history(barrier_run), barrier_history);
     stop(origin, barrier_run, &Uuid::new_v4().to_string());
@@ -804,7 +775,6 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
             &shunt::workflow::WORKFLOW_REVISION.to_string(),
         ],
     );
-    named_sibling_fixed_pair(&instance);
     http().put(format!("{url}/v1/projects/ops/context/items/{}", Uuid::new_v4()))
         .bearer_auth(instance.owner.as_str())
         .json(&json!({"base_revision":0,"item":{
@@ -1337,46 +1307,6 @@ fn named_owner(instance: &NamedInstance, args: &[&str]) -> Value {
     success(command.args(args))
 }
 
-fn named_sibling_fixed_pair(instance: &NamedInstance) {
-    let project = named_owner(instance, &["--project", "work/ops", "project", "show"]);
-    let workflow = project["default_workflow_id"].as_str().unwrap();
-    let definition = named_owner(instance, &["workflow", "definition", "show", workflow]);
-    let state = definition["initial_state_id"].as_str().unwrap();
-    assert_eq!(state, WorkflowStateId::IMPLEMENT.as_str());
-    let path = format!(
-        "{}/v1/projects/ops/states/{state}/agent-pairs",
-        instance.url
-    );
-    let current: Value = http()
-        .get(&path)
-        .bearer_auth(instance.owner.as_str())
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(current, json!({"revision":0,"pairs":null}));
-    assert_eq!(
-        named_owner(
-            instance,
-            &[
-                "--project",
-                "work/ops",
-                "project",
-                "set-agent-pairs",
-                state,
-                "--base-revision",
-                "0",
-                "--pair",
-                "local-command",
-                "fixed",
-            ]
-        ),
-        json!({"revision":1,"pairs":[shunt::protocol::FIXED_CHOICE]})
-    );
-}
-
 #[test]
 fn shared_workflow_edit_changes_claim_actions_in_both_projects() {
     let root = tempfile::tempdir().unwrap();
@@ -1403,42 +1333,7 @@ fn shared_workflow_edit_changes_claim_actions_in_both_projects() {
         ],
     );
 
-    named_sibling_fixed_pair(&instance);
     let state = WorkflowStateId::IMPLEMENT.as_str();
-    let default_pairs = json!({"revision":1,"pairs":[shunt::protocol::FIXED_CHOICE]});
-    let ops_pairs = json!({"revision":2,"pairs":[
-        shunt::protocol::FIXED_CHOICE,
-        {"model":"namespace/model","effort":"high"},
-    ]});
-    let read_pairs = |selector| {
-        named_owner(
-            &instance,
-            &["--project", selector, "project", "agent-pairs", state],
-        )
-    };
-    assert_eq!(
-        named_owner(
-            &instance,
-            &[
-                "--project",
-                "work/ops",
-                "project",
-                "set-agent-pairs",
-                state,
-                "--base-revision",
-                "1",
-                "--pair",
-                "local-command",
-                "fixed",
-                "--pair",
-                "namespace/model",
-                "high",
-            ],
-        ),
-        ops_pairs
-    );
-    assert_eq!(read_pairs("work/default"), default_pairs);
-    assert_eq!(read_pairs("work/ops"), ops_pairs);
     let projects = [
         ("default", "work/default", "primary"),
         ("ops", "work/ops", "operations"),
@@ -1493,8 +1388,6 @@ fn shared_workflow_edit_changes_claim_actions_in_both_projects() {
         .json()
         .unwrap();
     assert_ne!(edited["revision"], graph["revision"]);
-    assert_eq!(read_pairs("work/default"), default_pairs);
-    assert_eq!(read_pairs("work/ops"), ops_pairs);
 
     instance.configure_fixed_runner();
     for ((project, selector, checkout_dir), (item, before)) in projects.into_iter().zip(fixtures) {
@@ -1646,7 +1539,6 @@ fn owner_moves_a_claimed_issue_by_qualified_reference_and_shell_project() {
             &revision.to_string(),
         ],
     );
-    named_sibling_fixed_pair(&instance);
     let context = format!("{url}/v1/projects/ops/context/items/{}", Uuid::new_v4());
     http().put(context).bearer_auth(instance.owner.as_str())
         .json(&json!({"base_revision":0,"item":{

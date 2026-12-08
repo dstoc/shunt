@@ -9,11 +9,17 @@ use shunt::claim_lifecycle::IssueStatus;
 use shunt_policy::{Choice, Destination, DestinationError, evaluate_destination};
 use uuid::Uuid;
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(serde::Deserialize, serde::Serialize, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
-struct StoredPair {
+pub(crate) struct RoutePair {
     model: String,
     effort: String,
+}
+
+impl From<Choice> for RoutePair {
+    fn from(Choice { model, effort }: Choice) -> Self {
+        Self { model, effort }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -180,7 +186,7 @@ struct Stored {
 }
 
 pub(crate) fn decode_pairs(raw: &str) -> std::result::Result<Vec<Choice>, String> {
-    let stored: Vec<StoredPair> = serde_json::from_str(raw).map_err(|err| err.to_string())?;
+    let stored: Vec<RoutePair> = serde_json::from_str(raw).map_err(|err| err.to_string())?;
     if stored.is_empty() {
         return Err("empty routed agent pairs".into());
     }
@@ -322,9 +328,9 @@ pub(crate) fn publish(
 
     let (kind, target, pairs) = match &outcome {
         Outcome::Destination(Destination::Agent { pairs }) => {
-            let stored: Vec<StoredPair> = pairs
+            let stored: Vec<RoutePair> = pairs
                 .iter()
-                .map(|pair| StoredPair {
+                .map(|pair| RoutePair {
                     model: pair.model.clone(),
                     effort: pair.effort.clone(),
                 })
