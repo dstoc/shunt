@@ -498,17 +498,19 @@ fn agent_issue_selected() -> bool {
             .any(|name| std::env::var_os(name).is_some())
 }
 
-fn agent_issue_credentials() -> Result<(Uuid, Uuid, String)> {
+fn agent_ids() -> Result<(Uuid, Uuid)> {
     let read = |name| {
         std::env::var(name)
             .map_err(|_| anyhow::anyhow!("configure {name} as UTF-8 in the environment"))
     };
     let parse_id =
         |name| Uuid::parse_str(&read(name)?).map_err(|_| anyhow::anyhow!("{name} must be a UUID"));
-    let run = parse_id(AGENT_RUN)?;
-    let execution = parse_id(AGENT_EXECUTION)?;
-    let key = api_key::read()?;
-    Ok((run, execution, key))
+    Ok((parse_id(AGENT_RUN)?, parse_id(AGENT_EXECUTION)?))
+}
+
+fn agent_issue_credentials() -> Result<(Uuid, Uuid, String)> {
+    let (run, execution) = agent_ids()?;
+    Ok((run, execution, api_key::read()?))
 }
 
 fn require_agent_work_credentials() -> Result<(Uuid, Uuid, String)> {
@@ -604,6 +606,8 @@ fn main() -> Result<()> {
         return client::supervise_local_run();
     }
     let mut matches = cli_help::matches(Cli::command());
+    let explicit_instance =
+        matches.value_source("instance") == Some(clap::parser::ValueSource::CommandLine);
     let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
     let human_issue_selector = !agent_issue_selected()
         && matches!(
@@ -676,7 +680,9 @@ fn main() -> Result<()> {
     match cli.command {
         Command::Config(options) => options.run(server()?, server_source),
         Command::Context { command } => command.run(server()?, cli.project.as_deref()),
-        Command::Journal { command } => command.run(server()?, cli.project.as_deref()),
+        Command::Journal { command } => {
+            command.run(server()?, cli.project.as_deref(), explicit_instance)
+        }
         Command::Artifact { command } => command.run(server()?, cli.project.as_deref()),
         Command::Instance { command } => command.run(server),
         Command::Serve(options) => tokio::runtime::Builder::new_multi_thread()

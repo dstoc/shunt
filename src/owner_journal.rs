@@ -1,6 +1,6 @@
 use std::{fs::File, io::Read, path::PathBuf};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use shunt::context::{JOURNAL_BODY_LIMIT, JOURNAL_ENTRY_LIMIT};
@@ -32,8 +32,8 @@ pub(crate) enum Command {
     /// Read the live journal or an exact retained version.
     Show {
         /// Workflow state UUID.
-        #[arg(long)]
-        state: Uuid,
+        #[arg(long, required = crate::api_key::Kind::from_env() != Some(crate::api_key::Kind::Run))]
+        state: Option<Uuid>,
         /// Exact journal version to read.
         #[arg(long)]
         version: Option<i64>,
@@ -92,12 +92,33 @@ fn read_text(file: PathBuf, limit: usize) -> Result<String> {
 }
 
 impl Command {
-    pub fn run(self, server: &str, project: Option<&str>) -> Result<()> {
-        let api = client::Api::new(server)?;
+    pub fn run(self, server: &str, project: Option<&str>, explicit_instance: bool) -> Result<()> {
+        use crate::api_key::Kind;
+
         let key = crate::api_key::read()?;
+        let api = client::Api::new(server)?;
+        if Kind::of(&key) == Some(Kind::Run) {
+            let Self::Show { state, version } = self else {
+                anyhow::bail!("only journal show is available to a run");
+            };
+            ensure!(
+                project.is_none() && !explicit_instance && state.is_none() && version.is_none(),
+                "run journal show does not accept --project, --instance, --state, or --version"
+            );
+            let (run, execution) = crate::agent_ids()?;
+            let request = api
+                .get(&format!("/v1/agents/{run}/journal"), &key)
+                .query(&[("execution_id", execution)]);
+            return print_json(&client::request_bounded(request, 512 * 1024)?);
+        }
+        ensure!(
+            Kind::of(&key) != Some(Kind::Runner),
+            "the runner daemon key cannot access journals"
+        );
         let project = selected_project(project)?;
         let request = match self {
             Self::Show { state, version } => {
+                let state = state.context("journal show requires --state")?;
                 let request = api.get(&path(&project, state)?, &key);
                 match version {
                     Some(version) => request.query(&[("version", version)]),

@@ -108,10 +108,14 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
     let launch = read_launch();
     let agent_route = format!("{origin}/v1/agents/{run}/journal");
     let read_agent = || {
-        ok(get(&agent_route, key)
-            .query(&[("execution_id", execution)])
-            .send()
-            .unwrap())
+        super::deployment::success(
+            instance
+                .cli()
+                .env("SHUNT_API_KEY", key)
+                .env("SHUNT_AGENT_RUN", run)
+                .env("SHUNT_AGENT_EXECUTION", execution.to_string())
+                .args(["journal", "show"]),
+        )
     };
     assert_eq!(read_agent()["body"], entry);
     assert_eq!(
