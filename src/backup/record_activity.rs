@@ -40,16 +40,25 @@ fn verify_settlements(db: &Connection) -> Result<()> {
                      AND ((a.kind='duplicate_changed' AND p.kind IN ('duplicate_changed','blocker_resolution_changed'))
                           OR (a.kind='issue_created' AND p.kind='blocking_relations_added')))
                     OR (p.kind='blocker_reopened' AND r.recovery='blocked_before_start'
-                        AND a.kind='issue_transitioned' AND EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor AND
-                        (u.id='user' OR (u.grant_sequence<a.sequence
-                        AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence)))) AND a.run_id IS NULL AND a.claim_id IS NULL
-                        AND a.issue_id<>p.issue_id AND EXISTS (
-                            SELECT 1 FROM workflow_edges e
-                            JOIN workflow_states source ON (source.revision,source.id)=(e.revision,e.source)
-                            JOIN workflow_states target ON (target.revision,target.id)=(e.revision,e.destination)
-                            WHERE (e.revision,e.source,e.action,e.destination)=
-                                  (a.workflow_revision,a.from_state,a.action,a.workflow_state)
-                              AND source.kind='terminal' AND target.kind='active' AND e.user_action))
+                        AND a.run_id IS NULL AND a.claim_id IS NULL AND a.issue_id<>p.issue_id AND (
+                          (a.kind='issue_transitioned' AND EXISTS (
+                              SELECT 1 FROM instance_users u WHERE u.id=a.actor AND
+                              (u.id='user' OR (u.grant_sequence<a.sequence
+                              AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence))))
+                            AND EXISTS (
+                              SELECT 1 FROM workflow_edges e
+                              JOIN workflow_states source ON (source.revision,source.id)=(e.revision,e.source)
+                              JOIN workflow_states target ON (target.revision,target.id)=(e.revision,e.destination)
+                              WHERE (e.revision,e.source,e.action,e.destination)=
+                                    (a.workflow_revision,a.from_state,a.action,a.workflow_state)
+                                AND source.kind='terminal' AND target.kind='active' AND e.user_action))
+                          OR (a.kind='issue_directly_moved' AND EXISTS (
+                              SELECT 1 FROM direct_move_audit move
+                              JOIN workflow_states source ON (source.revision,source.id)=(move.source_revision,a.from_state)
+                              JOIN workflow_states target ON (target.revision,target.id)=(a.workflow_revision,a.workflow_state)
+                              WHERE (move.sequence,move.issue_id)=(a.sequence,a.issue_id)
+                                AND source.kind='terminal' AND target.kind IN ('active','backlog')))
+                        ))
                 ))
               ) IS NOT TRUE)
         )",

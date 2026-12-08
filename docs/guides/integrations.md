@@ -66,7 +66,7 @@ shunt --instance work integration grant revoke ci --base-version "$grant_version
 | Capability | What it allows within granted projects |
 | --- | --- |
 | `create-issue` | Create new issues (`issue create`). |
-| `direct-move` | Move an issue between active states or workflows without taking a configured transition (`issue move`). |
+| `direct-move` | Move an approved issue between different backlog, active, or terminal states without taking a configured transition (`issue move`). |
 | `manage-context` | Read and write project-scoped launch context items (`context`). Excludes instance-wide shared items. |
 | `manage-journals` | Read, append, and rewrite project state journals (`journal`). |
 | `read-projects` | List granted projects and inspect their default workflow, pause, and archive settings. |

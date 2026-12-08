@@ -1,6 +1,8 @@
 //! Configured workflow actions share one versioned state and evidence writer.
 
 use super::*;
+use std::collections::BTreeMap;
+
 use shunt::workflow::{Actor, StateEntry, TransitionError};
 use shunt::workflow_graph::MAX_REQUIREMENTS;
 use shunt_policy::Destination;
@@ -438,14 +440,12 @@ impl Store {
             .ok_or(Error::Conflict("issue has no approved workflow entry"))?;
         let destination = body.state.to_string();
         let target_workflow = body.workflow_id.map(|id| id.to_string());
-        let target_revision = tx
+        let (target_revision, source_kind, destination_kind) = tx
             .query_row(
-                "SELECT h.revision FROM issues i JOIN active_workflow_heads h
+                "SELECT h.revision,source.kind,target.kind FROM issues i JOIN active_workflow_heads h
                    ON h.id=coalesce(?2,i.workflow_id)
-                 JOIN workflow_states source
-                   ON (source.revision,source.id)=(?3,i.workflow_state) AND source.kind='active'
-                 JOIN workflow_states target
-                   ON (target.revision,target.id)=(h.revision,?4) AND target.kind='active'
+                 JOIN workflow_states source ON (source.revision,source.id)=(?3,i.workflow_state)
+                 JOIN workflow_states target ON (target.revision,target.id)=(h.revision,?4)
                  WHERE i.id=?1 AND (i.workflow_id<>h.id OR i.workflow_state<>target.id)",
                 params![
                     issue,
@@ -453,11 +453,11 @@ impl Store {
                     current.workflow_revision,
                     destination
                 ],
-                |r| r.get::<_, u32>(0),
+                |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
             )
             .optional()?
             .ok_or(Error::Conflict(
-                "direct move requires distinct active source and destination",
+                "direct move requires a different existing destination state",
             ))?;
         let next = StateEntry {
             state: WorkflowStateId::from(destination),
@@ -476,6 +476,12 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?;
+        // Moving between terminal states does not change whether a blocker is complete.
+        let dependents = if source_kind == "terminal" && destination_kind != "terminal" {
+            Some(blockers::affected_rows(&tx, &issue)?)
+        } else {
+            None
+        };
         write_entry(
             &tx,
             &issue,
@@ -499,6 +505,7 @@ impl Store {
                 target_revision,
             ],
         )?;
+        let sequence = tx.last_insert_rowid();
         let registry_key_through = if registry_key.is_some() {
             Some(tx.query_row(
                 "SELECT coalesce(max(sequence),0) FROM registry.deployment_user_key_events",
@@ -514,7 +521,7 @@ impl Store {
                 deployment_credential,deployment_key_through)
              VALUES(?,?,?,?,?,?,?,?,?,?)",
             params![
-                tx.last_insert_rowid(),
+                sequence,
                 issue,
                 current.workflow_revision,
                 claim,
@@ -529,6 +536,16 @@ impl Store {
         if let Some(claim) = claim {
             super::agent_controls::revoke_as(&tx, &claim, &actor)?;
         }
+        record_state_change_effects(
+            &tx,
+            &issue,
+            sequence,
+            dependents,
+            source_kind != "terminal" && destination_kind == "terminal",
+            &destination_kind,
+            // A reservation withdrawn by the state change is not a manual cancellation.
+            "server",
+        )?;
         tx.commit()?;
         self.dispatch_changed |= recovered;
         Ok(())
@@ -966,17 +983,15 @@ pub(super) fn change_state(
             params![sequence, position, issue, file.then_some(&id), (!file).then_some(&id)],
         )?;
     }
-    if let Some(before) = dependents {
-        blockers::reopened(tx, sequence, before)?;
-    }
-    if destination_kind == "terminal" {
-        blockers::completed(tx, sequence, issue)?;
-    }
-    if destination_kind != "active"
-        && let Some(run) = recovery::cancel_before_start(tx, issue)?
-    {
-        pending_cancel::record_cancellation(tx, actor, issue, &run)?;
-    }
+    record_state_change_effects(
+        tx,
+        issue,
+        sequence,
+        dependents,
+        destination_kind == "terminal",
+        &destination_kind,
+        actor,
+    )?;
     let mut result = workflow(tx, issue, role)?;
     // The old route was withdrawn by the state write. An integration
     // must inspect the new route before it can take another action.
@@ -984,6 +999,29 @@ pub(super) fn change_state(
         result.available_actions.clear();
     }
     Ok(result)
+}
+
+fn record_state_change_effects(
+    tx: &Transaction<'_>,
+    issue: &str,
+    sequence: i64,
+    reopened: Option<BTreeMap<String, Vec<blockers::Blocker>>>,
+    completes: bool,
+    destination_kind: &str,
+    cancellation_actor: &str,
+) -> Result<()> {
+    if let Some(before) = reopened {
+        blockers::reopened(tx, sequence, before)?;
+    }
+    if completes {
+        blockers::completed(tx, sequence, issue)?;
+    }
+    if destination_kind != "active"
+        && let Some(run) = recovery::cancel_before_start(tx, issue)?
+    {
+        pending_cancel::record_cancellation(tx, cancellation_actor, issue, &run)?;
+    }
+    Ok(())
 }
 
 fn write_entry(
@@ -1021,6 +1059,106 @@ fn write_entry(
 mod tests {
     use super::super::recovery_tests::{Fixture, issue};
     use super::*;
+
+    #[test]
+    fn direct_reopen_to_backlog_settles_pending_dependent_reservation() -> anyhow::Result<()> {
+        use super::super::recovery_tests::claim;
+
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let owner = "test-user";
+        let prerequisite = issue(&mut store);
+        let dependent = store
+            .create(
+                owner,
+                None,
+                CreateIssue {
+                    workflow_id: None,
+                    request_id: Uuid::new_v4(),
+                    title: "Wait for the prerequisite".into(),
+                    description: None,
+                    blocked_by: [prerequisite.to_string()].into(),
+                    blocks: Default::default(),
+                    duplicate_of: None,
+                },
+            )?
+            .issue_id;
+        let prerequisite_version = store.db.query_row(
+            "SELECT version FROM issues WHERE id=?",
+            [prerequisite.to_string()],
+            |r| r.get(0),
+        )?;
+        let backlog = Uuid::new_v4();
+        let workflow_id = Uuid::new_v4();
+        store.create_workflow(
+            owner,
+            &serde_json::to_vec(&json!({
+                "id":workflow_id,"name":"Backlog destination","initial_state_id":backlog,
+                "states":[{"id":backlog,"name":"Backlog","category":"backlog","position":0}],
+                "transitions":[]
+            }))?,
+        )?;
+        store.move_issue(
+            owner,
+            Some(agent_work::PROJECT),
+            prerequisite,
+            DirectMove {
+                state: Uuid::parse_str(WorkflowStateId::DONE.as_str())?,
+                workflow_id: None,
+                base_version: prerequisite_version,
+            },
+        )?;
+        let pending = claim(&mut store);
+        let (reserved_issue, execution, pending_version): (String, Option<String>, i64) =
+            store.db.query_row(
+                "SELECT r.issue_id,r.execution_id,i.version FROM runs r
+                 JOIN issues i ON i.id=r.issue_id WHERE r.id=?",
+                [pending.run_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+        assert_eq!((reserved_issue, execution), (dependent.to_string(), None));
+
+        store.move_issue(
+            owner,
+            Some(agent_work::PROJECT),
+            prerequisite,
+            DirectMove {
+                state: backlog,
+                workflow_id: Some(workflow_id),
+                base_version: prerequisite_version + 1,
+            },
+        )?;
+        let record: (String, String, String, i64) = store.db.query_row(
+            "SELECT r.recovery,a.kind,related.kind,related.issue_version
+             FROM runs r JOIN activity a ON a.sequence=r.settlement_sequence
+             JOIN activity_related related ON (related.sequence,related.issue_id,related.run_id)=(a.sequence,r.issue_id,r.id)
+             WHERE r.id=? AND a.issue_id=?",
+            params![pending.run_id.to_string(),prerequisite.to_string()],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+        )?;
+        assert_eq!(
+            record,
+            (
+                "blocked_before_start".into(),
+                "issue_directly_moved".into(),
+                "blocker_reopened".into(),
+                pending_version + 1
+            )
+        );
+        assert!(
+            store
+                .start(
+                    pending.run_id,
+                    &pending.run_key,
+                    Start {
+                        execution_id: Uuid::new_v4()
+                    }
+                )
+                .is_err()
+        );
+        crate::backup::validate(&store.db, &crate::store::schema_reference()?)?;
+        Ok(())
+    }
 
     #[test]
     fn denied_qualified_transition_leaves_due_work_and_parked_issue_unchanged() -> anyhow::Result<()>

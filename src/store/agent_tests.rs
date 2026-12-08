@@ -2550,11 +2550,11 @@ fn qualified_move_rolls_back_recovery_on_refusal_and_expires_before_success() ->
         ),
         (
             body(destination, 1, Some(Uuid::nil())),
-            "direct move requires distinct active source and destination",
+            "direct move requires a different existing destination state",
         ),
         (
             body(Uuid::nil(), 1, None),
-            "direct move requires distinct active source and destination",
+            "direct move requires a different existing destination state",
         ),
     ] {
         assert!(matches!(

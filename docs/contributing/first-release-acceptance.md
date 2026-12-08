@@ -4,7 +4,7 @@ Use one owner, one configured project, synthetic credentials, loopback networkin
 
 ## First-release controls
 
-The owner can [move an issue directly](../local-tracer.md#move-an-issue-directly) between distinct active states in its workflow. The move records a state entry and revokes the live claim atomically. Without a direct-move grant, external actors use configured actions on issues routed to them. The owner can also [pause project pickup](../local-tracer.md#pause-project-pickup), [revoke a claim or cancel an agent](../local-tracer.md#cancel-an-agent-or-revoke-a-claim), and inspect verified process stop. Scoped direct moves by external actors, per-runner pause, and execution-access withdrawal are [later delivery gates](../proposal.md#later-delivery-gates).
+The owner can [move an issue directly](../local-tracer.md#move-an-issue-directly) between distinct backlog, active, and terminal states. The move records a state entry and revokes the live claim atomically. Without a direct-move grant, external actors use configured actions on issues routed to them. The owner can also [pause project pickup](../local-tracer.md#pause-project-pickup), [revoke a claim or cancel an agent](../local-tracer.md#cancel-an-agent-or-revoke-a-claim), and inspect verified process stop. Scoped direct moves by external actors, per-runner pause, and execution-access withdrawal are [later delivery gates](../proposal.md#later-delivery-gates).
 
 ## Run the installed command check
 

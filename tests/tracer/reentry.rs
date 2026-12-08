@@ -1376,6 +1376,165 @@ fn terminal_reopen_requires_current_owner_observation_evidence_and_active_store(
 }
 
 #[test]
+fn direct_lifecycle_moves_update_blockers_without_bypassing_workflow_actions() -> anyhow::Result<()>
+{
+    use super::named_backup::Snapshot;
+
+    const BACKLOG: &str = "00000000-0000-0000-0000-000000000067";
+    const ABANDONED: &str = "00000000-0000-0000-0000-000000000068";
+    let root = tempfile::tempdir()?;
+    let mut spec: Value = serde_json::from_str(DEFINITION)?;
+    spec["initial_state_id"] = json!(BACKLOG);
+    spec["states"].as_array_mut().unwrap().extend([
+        json!({"id":BACKLOG,"name":"Backlog","position":3,"category":"backlog"}),
+        json!({"id":ABANDONED,"name":"Abandoned","position":4,"category":"terminal"}),
+    ]);
+    spec["transitions"][2]["requirements"] = json!([{"kind":"file","name":"proof"}]);
+    let (process, instance, _, actor) = named_reentry(root.path(), spec);
+
+    let prerequisite = instance.issue(&["create", "--title", "A prerequisite"])["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let alias = instance.issue(&[
+        "create",
+        "--title",
+        "Its alias",
+        "--duplicate-of",
+        &prerequisite,
+    ])["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dependent = instance.issue(&[
+        "create",
+        "--title",
+        "Wait on its alias",
+        "--blocked-by",
+        &alias,
+    ])["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let show = |issue: &str| instance.issue(&["show", issue]);
+    let action = |issue: &str, verb: &str, options: &[&str]| {
+        let version = show(issue)["version"].as_i64().unwrap().to_string();
+        let output = instance
+            .cli()
+            .args([
+                "--project",
+                "work/default",
+                "issue",
+                verb,
+                issue,
+                "--base-version",
+                &version,
+            ])
+            .args(options)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty());
+    };
+    assert_eq!(show(&prerequisite)["effective_status"], "backlog");
+    action(&prerequisite, "move", &["--state", CHECK]);
+    action(&dependent, "move", &["--state", CHECK]);
+    assert_eq!(show(&dependent)["effective_status"], "blocked");
+    action(&dependent, "park", &[]);
+    let blocked = show(&dependent);
+
+    let current = activation::named_observation(&instance, &actor, &prerequisite);
+    let mut watch = activity::stream_as(
+        &format!("{}/v1/activity?state={CHECK}&snapshot=true", instance.url),
+        &actor,
+    );
+    assert_eq!(frame(&mut watch)["issues"][0]["issue_id"], prerequisite);
+    let gated = named_act(
+        &instance,
+        &prerequisite,
+        "accept",
+        &actor,
+        json!({"base_version":current["version"]}),
+    );
+    assert_eq!(gated.status(), 409);
+    assert_eq!(show(&prerequisite)["version"], current["version"]);
+    let mut wait_for_exit = |issue: &str| {
+        loop {
+            let packet = frame(&mut watch);
+            assert_ne!(packet["type"], "eof");
+            if packet["event"]["issue_id"] == issue && packet["event"]["membership"] == "exited" {
+                break;
+            }
+        }
+    };
+    action(&prerequisite, "move", &["--state", DONE]);
+    assert_eq!(show(&prerequisite)["effective_status"], "terminal");
+    assert!(show(&prerequisite)["transition_evidence"].is_null());
+    wait_for_exit(&prerequisite);
+    let parked = show(&dependent);
+    assert_eq!(parked["effective_status"], "parked");
+    assert_eq!(parked["version"], blocked["version"].as_i64().unwrap() + 1);
+
+    action(&prerequisite, "move", &["--state", ABANDONED]);
+    assert_eq!(show(&dependent)["version"], parked["version"]);
+    action(&dependent, "resume", &[]);
+    let ready = activation::named_observation(&instance, &actor, &dependent);
+    action(&prerequisite, "move", &["--state", BACKLOG]);
+    assert_eq!(show(&prerequisite)["effective_status"], "backlog");
+    assert_eq!(show(&dependent)["effective_status"], "blocked");
+    assert_eq!(
+        show(&dependent)["version"],
+        ready["version"].as_i64().unwrap() + 1
+    );
+    wait_for_exit(&dependent);
+    drop(watch);
+
+    restore::stop_server(process);
+    let snapshot = Snapshot::new(root.path(), &instance)?;
+    let restored = snapshot.verify_and_restore(&root.path().join("restored"));
+    let db = Connection::open(restored)?;
+    let events = db
+        .prepare(
+            "SELECT a.from_state,a.workflow_state,r.kind
+         FROM activity a LEFT JOIN activity_related r ON (r.sequence,r.issue_id)=(a.sequence,?2)
+         WHERE a.issue_id=?1 AND a.kind='issue_directly_moved' ORDER BY a.sequence",
+        )?
+        .query_map([&prerequisite, &dependent], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        events,
+        [
+            (BACKLOG.into(), CHECK.into(), None),
+            (CHECK.into(), DONE.into(), Some("blocker_completed".into())),
+            (DONE.into(), ABANDONED.into(), None),
+            (
+                ABANDONED.into(),
+                BACKLOG.into(),
+                Some("blocker_reopened".into())
+            ),
+        ]
+    );
+    snapshot.reject_with(
+        "UPDATE activity_related SET kind='blocker_reopened'
+         WHERE issue_id=? AND kind='blocker_completed'",
+        [&dependent],
+        "inconsistent direct issue move activity",
+        &root.path().join("corrupt-restore"),
+    )?;
+    Ok(())
+}
+
+#[test]
 fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
     use super::blockers::issue_activity_at;
     use shunt::workflow::WorkflowStateId;
@@ -1431,8 +1590,31 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
     .json()
     .unwrap();
     let child = child["issue_id"].as_str().unwrap();
-    assert_eq!(request(url, child, owner, CHECK, 1), 409);
+    for state in [CHECK, DONE] {
+        assert_eq!(request(url, child, owner, state, 1), 409);
+    }
     assert_eq!(instance.issue(&["show", child])["status"], "quarantined");
+    assert_eq!(
+        post(
+            &format!("{url}/v1/projects/default/issues/{child}/review"),
+            owner,
+            json!({"base_version":1,"decision":"reject"}),
+        )
+        .status(),
+        204,
+    );
+    let rejected = instance.issue(&["show", child]);
+    assert_eq!(rejected["status"], "rejected");
+    assert_eq!(
+        request(
+            url,
+            child,
+            owner,
+            DONE,
+            rejected["version"].as_i64().unwrap()
+        ),
+        409
+    );
     let before = instance.issue(&["show", &issue]);
     let base = before["version"].as_i64().unwrap();
     let history_before = history_for(&instance);
@@ -1440,7 +1622,7 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
     for key in [actor.as_str(), RUNNER, &agent.key] {
         assert_eq!(request(url, &issue, key, CHECK, base), 403);
     }
-    for state in [BUILD, DONE, WorkflowStateId::IMPLEMENT.as_str()] {
+    for state in [BUILD, WorkflowStateId::IMPLEMENT.as_str()] {
         assert_eq!(request(url, &issue, owner, state, base), 409);
     }
     assert_eq!(request(url, &issue, owner, CHECK, base + 1), 409);
@@ -1769,7 +1951,7 @@ fn scoped_external_move_preserves_source_claim_and_authorization_through_restore
     assert_eq!(rejected.status(), 409);
     assert_eq!(rejected.text().unwrap(), shunt::protocol::STALE_ISSUE_MOVE);
     let mut prohibited = payload.clone();
-    prohibited["state"] = json!(terminal);
+    prohibited["state"] = json!(Uuid::new_v4());
     assert_eq!(request(url, "default", &actor, prohibited).status(), 409);
     let mut override_revision = payload.clone();
     override_revision["workflow_revision"] = graph["revision"].clone();
@@ -1835,8 +2017,27 @@ fn scoped_external_move_preserves_source_claim_and_authorization_through_restore
     );
     instance.set_policy(3, ACTOR);
     activation::named_observation(&instance, &actor, &issue);
+    let close = instance
+        .cli()
+        .env("SHUNT_API_KEY", &actor)
+        .args([
+            "issue",
+            "move",
+            "work/default/1",
+            "--state",
+            &terminal.to_string(),
+            "--base-version",
+            &(base + 1).to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(close.status.success(), "{close:?}");
+    assert_eq!(
+        instance.issue(&["show", &issue])["effective_status"],
+        "terminal"
+    );
     let back = json!({
-        "state": BUILD, "workflow_id": "00000000-0000-0000-0000-000000000061", "base_version":base+1
+        "state": BUILD, "workflow_id": "00000000-0000-0000-0000-000000000061", "base_version":base+2
     });
     assert_eq!(request(url, "default", &actor, back.clone()).status(), 204);
     assert_eq!(instance.issue(&["show", &issue])["workflow_state"], BUILD);
@@ -1864,7 +2065,7 @@ fn scoped_external_move_preserves_source_claim_and_authorization_through_restore
         .json()
         .unwrap();
     let replacement = rotated["bearer"].as_str().unwrap();
-    let forward_again = json!({"state":state,"workflow_id":target,"base_version":base+2});
+    let forward_again = json!({"state":state,"workflow_id":target,"base_version":base+3});
     assert_eq!(
         request(url, "default", &actor, forward_again.clone()).status(),
         403

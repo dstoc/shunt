@@ -390,12 +390,12 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
         );
     }
     drop(db);
-    let invalid_history = |name: &str, change: &str, value: &str| {
+    let invalid_history = |name: &str, change: &str, value: &str, expected: &str| {
         snapshot
             .reject_with(
                 change,
                 [value, approved.as_str()],
-                "inconsistent integration proposal review",
+                expected,
                 &root.path().join(name),
             )
             .unwrap();
@@ -404,16 +404,19 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
         "approval-with-stale-state",
         "UPDATE issues SET workflow_state=?1 WHERE id=?2",
         &initial_state,
+        "inconsistent direct issue move activity",
     );
     invalid_history(
         "approval-with-stale-entry",
         "UPDATE issues SET state_entry_version=?1 WHERE id=?2",
         "2",
+        "inconsistent direct issue move activity",
     );
     // A later credential is valid history, but cannot account for the earlier decision.
     invalid_history(
         "approval-with-later-credential",
         "UPDATE external_proposal_review_audit SET credential_id=?1 WHERE child=?2",
         rotated["credential_id"].as_str().unwrap(),
+        "inconsistent integration proposal review",
     );
 }
