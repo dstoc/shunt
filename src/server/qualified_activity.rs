@@ -5,6 +5,8 @@ use crate::store::actor_activity::{
     QUALIFIED_RESUME_TOKEN_LEN, QualifiedActorEvent, QualifiedActorIssue,
 };
 use axum::{Extension, extract::RawQuery};
+use std::io;
+use tokio::sync::OwnedSemaphorePermit;
 
 const STREAM_LIMIT: usize = 4;
 const SNAPSHOT_BYTES: usize = 256 * 1024;
@@ -22,11 +24,16 @@ struct Scope {
     key: String,
     actor: String,
     project: String,
+    issue: Option<Uuid>,
 }
 
 #[derive(serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Frame {
+    #[serde(rename = "snapshot")]
+    IssueSnapshot {
+        issue: QualifiedActorIssue,
+    },
     Snapshot {
         issues: Vec<QualifiedActorIssue>,
     },
@@ -63,15 +70,46 @@ fn resume_header(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
         .map_err(|_| invalid())
 }
 
-async fn frame_still_authorized(app: &App, scope: Arc<Scope>, token: String) -> bool {
+fn open_resume(
+    db: &mut Store,
+    scope: &Scope,
+    token: &str,
+) -> Result<crate::store::actor_activity::QualifiedActorPosition, Error> {
+    if let Some(issue) = scope.issue {
+        db.open_qualified_actor_resume_scoped(
+            &scope.key,
+            &scope.actor,
+            &scope.project,
+            Some(issue),
+            token,
+        )
+    } else {
+        db.open_qualified_actor_resume(&scope.key, &scope.actor, &scope.project, token)
+    }
+}
+
+fn stream_failure() -> io::Error {
+    io::Error::other("qualified activity stream interrupted")
+}
+
+fn stream_read<T>(result: Result<T, ApiError>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(ApiError::Domain(Error::Unauthorized | Error::Missing)) => Ok(None),
+        Err(_) => Err(stream_failure()),
+    }
+}
+
+async fn frame_still_authorized(app: &App, scope: Arc<Scope>, token: String) -> io::Result<bool> {
     // Authorization is checked again after serialization. Revocation can
     // still race delivery once bytes have entered the HTTP stack.
-    app.db(move |db| {
-        db.open_qualified_actor_resume(&scope.key, &scope.actor, &scope.project, &token)?;
-        Ok(())
-    })
-    .await
-    .is_ok()
+    let result = app
+        .db(move |db| {
+            open_resume(db, &scope, &token)?;
+            Ok(())
+        })
+        .await;
+    Ok(stream_read(result)?.is_some())
 }
 
 async fn subscribe(
@@ -90,6 +128,7 @@ async fn subscribe(
         key,
         actor,
         project,
+        issue: None,
     });
     if query.is_some_and(|query| !query.is_empty()) {
         return Err(ApiError::Domain(Error::Invalid(
@@ -104,55 +143,91 @@ async fn subscribe(
         )
             .into_response());
     };
+    subscribe_scoped(app, scope, resume, permit).await
+}
+
+pub(super) async fn subscribe_issue(
+    app: App,
+    key: String,
+    project: String,
+    reference: String,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    permit: OwnedSemaphorePermit,
+) -> Result<Response, ApiError> {
+    if uri.query().is_some_and(|query| !query.is_empty()) {
+        return Err(ApiError::Domain(Error::Invalid(
+            "qualified activity does not accept query parameters",
+        )));
+    }
+    let resume = resume_header(&headers)?;
+    let scope = app
+        .db(move |db| {
+            let actor = db.integration_actor_name(&key)?;
+            let issue =
+                db.resolve_qualified_actor_issue_watch(&key, &actor, &project, &reference)?;
+            Ok(Scope {
+                key,
+                actor,
+                project,
+                issue: Some(issue),
+            })
+        })
+        .await?;
+    subscribe_scoped(app, Arc::new(scope), resume, permit).await
+}
+
+async fn subscribe_scoped(
+    app: App,
+    scope: Arc<Scope>,
+    resume: Option<String>,
+    permit: OwnedSemaphorePermit,
+) -> Result<Response, ApiError> {
     let initial_scope = Arc::clone(&scope);
     let (mut position, initial) = if let Some(token) = resume {
         let position = app
-            .db(move |db| {
-                db.open_qualified_actor_resume(
-                    &initial_scope.key,
-                    &initial_scope.actor,
-                    &initial_scope.project,
-                    &token,
-                )
-            })
+            .db(move |db| open_resume(db, &initial_scope, &token))
             .await?;
         (position, None)
     } else {
-        let (snapshot, token) = app
+        let (position, snapshot, token) = app
             .db(move |db| {
-                let snapshot = db.qualified_actor_snapshot(
-                    &initial_scope.key,
-                    &initial_scope.actor,
-                    &initial_scope.project,
-                )?;
-                let token = db.seal_qualified_actor_resume(
-                    &initial_scope.key,
-                    &initial_scope.actor,
-                    &initial_scope.project,
-                    &snapshot.position,
-                )?;
-                Ok((snapshot, token))
+                let Scope {
+                    key,
+                    actor,
+                    project,
+                    issue,
+                } = initial_scope.as_ref();
+                let (position, frame) = if let Some(id) = issue {
+                    let (position, issue) =
+                        db.qualified_actor_issue_snapshot(key, actor, project, *id)?;
+                    (position, Frame::IssueSnapshot { issue })
+                } else {
+                    let snapshot = db.qualified_actor_snapshot(key, actor, project)?;
+                    (
+                        snapshot.position,
+                        Frame::Snapshot {
+                            issues: snapshot.issues,
+                        },
+                    )
+                };
+                let token = db.seal_qualified_actor_resume(key, actor, project, &position)?;
+                Ok((position, frame, token))
             })
             .await?;
-        let event = frame(
-            Frame::Snapshot {
-                issues: snapshot.issues,
-            },
-            &token,
-            SNAPSHOT_BYTES,
-        )?;
-        (snapshot.position, Some((event, token)))
+        let event = frame(snapshot, &token, SNAPSHOT_BYTES)?;
+        (position, Some((event, token)))
     };
 
     let stopped = app.stopped.clone();
     let mut wake = app.wake.subscribe();
-    let stream = async_stream::stream! {
+    let stream = async_stream::try_stream! {
         let _permit = permit;
         if let Some((event, token)) = initial {
-            if !frame_still_authorized(&app, Arc::clone(&scope), token).await {
+            if !frame_still_authorized(&app, Arc::clone(&scope), token).await? {
                 return;
             }
-            yield Ok::<Event, std::io::Error>(event);
+            yield event;
         }
         loop {
             let poll_scope = Arc::clone(&scope);
@@ -167,25 +242,25 @@ async fn subscribe(
                 )?;
                 Ok(Some((page, token)))
             }).await;
+            let Some(next) = stream_read(next)? else { return; };
             match next {
-                Ok(Some((page, token))) => {
-                    let Ok(event) = frame(Frame::Page { events: page.events, more: page.more }, &token, PAGE_BYTES) else {
-                        break;
-                    };
-                    if !frame_still_authorized(&app, Arc::clone(&scope), token).await {
-                        break;
+                Some((page, token)) => {
+                    let event = frame(Frame::Page { events: page.events, more: page.more }, &token, PAGE_BYTES)
+                        .map_err(|_| stream_failure())?;
+                    if !frame_still_authorized(&app, Arc::clone(&scope), token).await? {
+                        return;
                     }
                     position = page.position;
-                    yield Ok(event);
+                    yield event;
                 }
-                Ok(None) => tokio::select! {
+                None => tokio::select! {
                     _ = wake.changed() => {},
                     _ = tokio::time::sleep(IDLE_POLL) => {},
                 },
-                Err(_) => break,
             }
         }
     };
+    let stream = stream.map(|item: io::Result<Event>| item);
     let mut response = Sse::new(stream.take_until(stopped.wait()))
         .keep_alive(KeepAlive::default())
         .into_response();

@@ -779,3 +779,25 @@ fn qualified_frame_rejects_before_returning_oversized_data() {
         Err(ApiError::Domain(Error::Conflict(_)))
     ));
 }
+
+#[test]
+fn qualified_watch_closes_quietly_only_after_confirmed_loss_of_authority() {
+    assert_eq!(stream_read(Ok(3)).unwrap(), Some(3));
+    for known in [Error::Unauthorized, Error::Missing] {
+        assert_eq!(
+            stream_read::<()>(Err(ApiError::Domain(known))).unwrap(),
+            None
+        );
+    }
+    for unexpected in [
+        ApiError::Domain(Error::Database(rusqlite::Error::InvalidQuery)),
+        ApiError::Domain(Error::InvalidActivity),
+        ApiError::Domain(Error::Invalid("invalid qualified actor resume token")),
+        ApiError::Internal,
+    ] {
+        assert_eq!(
+            stream_read::<()>(Err(unexpected)).unwrap_err().to_string(),
+            "qualified activity stream interrupted"
+        );
+    }
+}

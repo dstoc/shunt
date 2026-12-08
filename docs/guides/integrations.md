@@ -89,16 +89,18 @@ This endpoint takes no query parameters:
 3. Reconnect from a fresh snapshot after a grant replacement, key rotation, or server restore.
 4. A grant withdrawal or restore hold closes the stream (a frame already in transit may still arrive).
 
-### Default-project CLI feed
+### CLI queue and issue watch
 
-For an instance's `default` project, integrations can also watch their queue from the CLI:
+Select any granted project. Watch a single issue by UUID or number in that project, or by a fully qualified issue number.
 
 ```sh
-shunt --instance work issue watch --queue --snapshot
-shunt --instance work issue watch "$issue_uuid" --snapshot
+shunt --project work/ops issue watch --queue --snapshot
+shunt issue watch work/ops/42 --snapshot
 ```
 
-This feed emits newline-delimited JSON with numeric checkpoints (`--after`) and optional workflow state UUID filtering. Starting from a snapshot, apply each `entered` or `updated` event and remove an issue on `exited`. Save the queue state and checkpoint together.
+The CLI writes one JSON object per line. Start from the snapshot, apply each subsequent `page`, and save the line’s opaque `through` token only after processing the whole line. Pass it as `--after TOKEN` to resume the same watch. To select a project without `--project`, set `SHUNT_PROJECT=work/ops`. Watch each granted project separately. Follow a single issue only while it is routed to that integration.
+
+An integration watch does not accept state, kind, or time filters. For a large snapshot, Shunt can refuse the connection instead of returning an incomplete queue.
 
 ## 4. Inspect and act on issues
 
@@ -139,4 +141,4 @@ Restoring a deployment backup **retires all integration credentials and withdraw
 
 - [Routing policies](routing.md) — Route ready issues to `external_actor` or `any_actor`.
 - [Issues and workflows](issues-and-workflows.md) — Full details on actions, artifact gates, and direct moves.
-- [Issue activity](issue-activity.md) — Member and agent-run issue watch streams.
+- [Issue activity](issue-activity.md) — CLI watch modes and checkpoint formats.

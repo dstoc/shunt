@@ -75,9 +75,10 @@ fn replace_policy_routes_each_ready_issue_and_preserves_the_claim_through_restar
         assert_eq!(view["hold_reason"], "missing_policy");
         assert!(view["claim"].is_null());
     }
-    let mut watch = instance.instance_cli();
+    let mut watch = instance.cli();
     watch
         .env("SHUNT_API_KEY", &integration)
+        .env("SHUNT_PROJECT", "work/default")
         .args(["issue", "watch", "--queue", "--snapshot"]);
     let (watch, frames) = watch_frames(watch);
     let snapshot = queue_frame(&frames);

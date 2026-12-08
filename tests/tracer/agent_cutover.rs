@@ -761,9 +761,10 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
     );
     let sentinel = named_new_issue(&instance, "eligible actor queue control");
     wait_until(|| inspect(&sentinel)["route_decision"].is_string());
-    let mut watcher = instance.instance_cli();
+    let mut watcher = instance.cli();
     watcher
         .env("SHUNT_API_KEY", &actor)
+        .env("SHUNT_PROJECT", "work/default")
         .args(["issue", "watch", "--queue", "--snapshot"]);
     let (watch, frames) = watch_frames(watcher);
     let snapshot = queue_frame(&frames);

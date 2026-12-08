@@ -907,15 +907,7 @@ fn main() -> Result<()> {
                             instance_selected,
                         ),
                         Some(api_key::Kind::Integration) => {
-                            anyhow::ensure!(
-                                cli.project.is_none(),
-                                "integration issue watch does not support --project"
-                            );
-                            anyhow::ensure!(
-                                instance_selected,
-                                "select an instance with --instance or SHUNT_INSTANCE"
-                            );
-                            watch.run_for_integration(&api, &key)
+                            watch.run_for_integration(&api, &key, cli.project.as_deref())
                         }
                         _ => anyhow::bail!("issue watch is not available for these credentials"),
                     };

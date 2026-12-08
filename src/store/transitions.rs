@@ -679,19 +679,36 @@ pub(super) fn require_routed_issue(
     actor: &str,
     grant_id: Uuid,
 ) -> Result<(Uuid, Uuid)> {
-    let issue = issues::resolve_project_path_issue(tx, project, reference).map_err(|err| {
+    let issue = resolve_integration_issue(tx, project, reference)?;
+    let decision = current_integration_route(tx, issue, project, actor, grant_id)?;
+    Ok((issue, decision))
+}
+
+pub(super) fn resolve_integration_issue(
+    tx: &Transaction<'_>,
+    project: &str,
+    reference: &str,
+) -> Result<Uuid> {
+    issues::resolve_project_path_issue(tx, project, reference).map_err(|err| {
         if matches!(err, Error::Missing) {
             Error::Unauthorized
         } else {
             err
         }
-    })?;
+    })
+}
+
+pub(super) fn current_integration_route(
+    tx: &Transaction<'_>,
+    issue: Uuid,
+    project: &str,
+    actor: &str,
+    grant_id: Uuid,
+) -> Result<Uuid> {
     if !qualified_actor_route(tx, &issue.to_string(), project, actor, grant_id)? {
         return Err(Error::Unauthorized);
     }
-    let decision =
-        agent_work::actor_route(tx, issue, project, actor)?.ok_or(Error::Unauthorized)?;
-    Ok((issue, decision))
+    agent_work::actor_route(tx, issue, project, actor)?.ok_or(Error::Unauthorized)
 }
 
 fn qualified_actor_route(
