@@ -35,7 +35,6 @@ impl Fixture {
         let store = Store::open_at(
             path,
             Keys::new(&"ab".repeat(32), USER, RUNNER, Some("sk-she-test")).unwrap(),
-            String::new(),
             None,
             Box::new(move || clock.load(Ordering::SeqCst)),
         )
@@ -1848,7 +1847,6 @@ fn issue_handoff_refuses_ambiguous_history_without_appending_evidence() {
     let startup = Store::open(
         &fixture.path(),
         Keys::new(&"ab".repeat(32), USER, RUNNER, Some("sk-she-test")).unwrap(),
-        String::new(),
         None,
     );
     assert_eq!(startup.err().unwrap().to_string(), message);

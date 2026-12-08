@@ -487,7 +487,7 @@ impl Store {
                     .ok_or(Error::Conflict("runner capability changed"))?;
                 let state = &work.state;
                 let Some((guidance, prompt_versions)) =
-                    guidance::resolve(&tx, &self.guidance, &work.workflow_id, state)?
+                    guidance::resolve(&tx, &work.workflow_id, state)?
                 else {
                     return hold(tx, &work, "guidance_too_large");
                 };

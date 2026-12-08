@@ -126,7 +126,8 @@ The profile command starts at the workspace root. If the run has repository
 context, its pinned repositories are checked out into their configured
 subdirectories. A run without repositories still gets a workspace. Read the
 launch JSON from stdin to get the run's selected model and effort and its
-context. The command also gets the run key and `SHUNT_AGENT_CLI`, which
+context. Read the prompt text from `context.instructions` and skill files from
+`context.skills`. The command also gets the run key and `SHUNT_AGENT_CLI`, which
 identifies the Shunt executable it can use for issue operations. Don't assume
 the daemon's shell environment carries over to the command.
 

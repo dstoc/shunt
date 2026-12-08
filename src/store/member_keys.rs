@@ -295,7 +295,7 @@ mod tests {
         let owner = format!("sk-shu-{}", "89".repeat(32));
         let member = format!("sk-shu-{}", "a8".repeat(32));
         let keys = Keys::server(&"56".repeat(32), &owner)?;
-        let mut store = Store::open(Path::new(":memory:"), keys, String::new(), None)?;
+        let mut store = Store::open(Path::new(":memory:"), keys, None)?;
         let proof = |key: &str| hex::encode(execution_access::fingerprint(key).unwrap());
         assert!(
             store
@@ -316,7 +316,7 @@ mod tests {
     #[test]
     fn verifier_requires_issuance_and_same_account_event_provenance() -> anyhow::Result<()> {
         let keys = Keys::server(&"12".repeat(32), "owner-key")?;
-        let mut store = Store::open(Path::new(":memory:"), keys, String::new(), None)?;
+        let mut store = Store::open(Path::new(":memory:"), keys, None)?;
         let alice = format!("sk-shu-{}", "ab".repeat(32));
         let bob = format!("sk-shu-{}", "cd".repeat(32));
         let extra = format!("sk-shu-{}", "ef".repeat(32));

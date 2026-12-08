@@ -60,7 +60,8 @@ import json, os, pathlib, subprocess, sys, time, uuid
 root = pathlib.Path(sys.argv[1])
 assert pathlib.Path("source/fixture").read_text() == "committed fixture\n"
 launch = json.load(sys.stdin)
-assert launch["launch"]["guidance"] == "state agent fixture"
+assert "guidance" not in launch["launch"]
+assert launch["context"]["instructions"] == "state agent fixture"
 assert launch["launch"]["workflow_revision"] == 2
 assert launch["launch"]["model"] == "local-command"
 assert launch["launch"]["harness"] == "fixture-python"

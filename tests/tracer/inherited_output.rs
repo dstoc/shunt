@@ -38,7 +38,6 @@ struct AdmittedLaunch {
     runner_name: String,
     model: String,
     effort: String,
-    guidance: String,
     workflow_revision: u32,
     admitted_at: Option<i64>,
 }
@@ -125,10 +124,25 @@ fn inherited_reader_cannot_block_a_large_launch_after_command_exit() {
     let root = tempfile::tempdir().unwrap();
     let (server, instance) = NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
-    // The escaped prompt in both launch guidance and resolved context exceeds
-    // a 64 KiB pipe without requiring a repository checkout.
-    let text = "prompt".to_owned() + &"\u{1b}".repeat(8192 - 6);
-    instance.write_prompt(Uuid::new_v4(), 0, &text);
+    // Real skill data fills a 64 KiB pipe without a repository checkout.
+    let text = "read the skill";
+    instance.write_prompt(Uuid::new_v4(), 0, text);
+    let skill = "x".repeat(shunt::context::SKILL_MAX_FILE_BYTES);
+    http()
+        .put(format!(
+            "{}/v1/projects/default/context/items/{}",
+            instance.url,
+            Uuid::new_v4()
+        ))
+        .bearer_auth(&instance.owner)
+        .json(&json!({"base_revision":0,"item":{
+            "scope":{"scope":"project","project_id":"default"},"position":0,"name":"fixture",
+            "payload":{"kind":"skill","files":[{"path":"SKILL.md","content":skill}]}
+        }}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     let first = instance.issue(&["create", "--title", "hold stdin"]);
     let next = instance.issue(&["create", "--title", "read the complete launch"]);
     let marker = root.path().join("stdin-holder");
@@ -185,15 +199,11 @@ with urllib.request.urlopen(request, timeout=5) as response:
         serde_json::from_slice::<Value>(&payload).unwrap(),
         serde_json::from_slice::<Value>(&response).unwrap()
     );
-    // Launch guidance is populated from resolved context, not the stored launch.
-    let mut stored_launch: Value = serde_json::from_str(&launch).unwrap();
-    assert_eq!(stored_launch["guidance"], "");
-    assert!(
-        inputs.launch.guidance == text,
-        "launch guidance lost the prompt"
-    );
+    let stored_launch: Value = serde_json::from_str(&launch).unwrap();
+    assert!(stored_launch.get("guidance").is_none());
+    assert_eq!(inputs.context.instructions, text);
+    assert_eq!(inputs.context.skills[0].files[0].content, skill);
     assert!(inputs.launch.repositories.is_empty());
-    stored_launch["guidance"] = run["launch_context"]["instructions"].clone();
     assert_eq!(serde_json::to_value(&inputs.launch).unwrap(), stored_launch);
     assert_eq!(json!(inputs.activity_cutoff), run["activity_cutoff"]);
     assert_eq!(

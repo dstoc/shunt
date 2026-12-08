@@ -716,7 +716,6 @@ pub fn plan_context_resolution(
     project_id: &str,
     state_id: Uuid,
     activity_sequence: i64,
-    base_instructions: &str,
     candidates: &[ContextItemMetadata],
     bounds: &LaunchBounds,
 ) -> Result<ContextPlanOutcome, &'static str> {
@@ -724,9 +723,6 @@ pub fn plan_context_resolution(
     validate_state_id(state_id)?;
     if activity_sequence < 0 {
         return Err("invalid activity sequence cutoff");
-    }
-    if base_instructions.contains('\0') {
-        return Err("base instructions must not contain NUL");
     }
 
     let mut ordered: Vec<&ContextItemMetadata> = candidates
@@ -748,8 +744,7 @@ pub fn plan_context_resolution(
         )
     });
 
-    let mut required_bytes = base_instructions.len();
-    let mut required_parts = usize::from(!base_instructions.is_empty());
+    let mut required_bytes = 0usize;
     let mut required_prompt_count = 0usize;
     let mut prompt_candidates = Vec::new();
     let mut skills_map: BTreeMap<&str, &ContextItemMetadata> = BTreeMap::new();
@@ -760,11 +755,10 @@ pub fn plan_context_resolution(
         match candidate.kind {
             ContextKind::Prompt => {
                 if candidate.required {
-                    let sep = if required_parts == 0 { 0 } else { 2 };
+                    let sep = if required_prompt_count == 0 { 0 } else { 2 };
                     required_bytes = required_bytes
                         .checked_add(sep + candidate.content_bytes)
                         .ok_or("instruction byte count overflow")?;
-                    required_parts += 1;
                     required_prompt_count += 1;
                 }
                 prompt_candidates.push(candidate);
@@ -798,7 +792,6 @@ pub fn plan_context_resolution(
     }
 
     let mut running_bytes = required_bytes;
-    let mut running_parts = required_parts;
     let mut running_prompt_count = required_prompt_count;
     let mut included_prompts = Vec::with_capacity(prompt_candidates.len());
     let mut omitted_prompts = Vec::new();
@@ -807,13 +800,12 @@ pub fn plan_context_resolution(
             included_prompts.push(candidate.clone());
             continue;
         }
-        let sep = if running_parts == 0 { 0 } else { 2 };
+        let sep = if running_prompt_count == 0 { 0 } else { 2 };
         let added = sep + candidate.content_bytes;
         if running_prompt_count < bounds.max_prompts
             && running_bytes.saturating_add(added) <= bounds.max_instruction_bytes
         {
             running_bytes += added;
-            running_parts += 1;
             running_prompt_count += 1;
             included_prompts.push(candidate.clone());
         } else {
@@ -913,7 +905,6 @@ pub fn assemble_resolved_context(
     project_id: &str,
     state_id: Uuid,
     activity_sequence: i64,
-    base_instructions: &str,
     plan: ContextResolutionPlan,
     payloads: &BTreeMap<(Uuid, i64), ContextPayload>,
     bounds: &LaunchBounds,
@@ -923,11 +914,8 @@ pub fn assemble_resolved_context(
     if activity_sequence < 0 {
         return Err("invalid activity sequence cutoff");
     }
-    if base_instructions.contains('\0') {
-        return Err("base instructions must not contain NUL");
-    }
 
-    let mut instructions = String::from(base_instructions);
+    let mut instructions = String::new();
     let mut prompts = Vec::with_capacity(plan.included_prompts.len());
     for meta in plan.included_prompts {
         let Some(ContextPayload::Prompt(spec)) =
@@ -1055,7 +1043,6 @@ pub fn resolve_context(
     project_id: &str,
     state_id: Uuid,
     activity_sequence: i64,
-    base_instructions: &str,
     candidates: &[ContextItemSnapshot],
     bounds: &LaunchBounds,
 ) -> Result<LaunchContextOutcome, &'static str> {
@@ -1081,20 +1068,12 @@ pub fn resolve_context(
         );
     }
 
-    match plan_context_resolution(
-        project_id,
-        state_id,
-        activity_sequence,
-        base_instructions,
-        &metadata,
-        bounds,
-    )? {
+    match plan_context_resolution(project_id, state_id, activity_sequence, &metadata, bounds)? {
         ContextPlanOutcome::Held(hold) => Ok(LaunchContextOutcome::Held(hold)),
         ContextPlanOutcome::Planned(plan) => assemble_resolved_context(
             project_id,
             state_id,
             activity_sequence,
-            base_instructions,
             plan,
             &payloads,
             bounds,
@@ -1293,15 +1272,8 @@ mod tests {
             },
         ];
 
-        let outcome = resolve_context(
-            project,
-            state.id,
-            99,
-            "base",
-            &candidates,
-            &LaunchBounds::default(),
-        )
-        .unwrap();
+        let outcome =
+            resolve_context(project, state.id, 99, &candidates, &LaunchBounds::default()).unwrap();
         let LaunchContextOutcome::Resolved(resolved) = outcome else {
             panic!("expected resolved launch context");
         };
@@ -1309,7 +1281,7 @@ mod tests {
         assert_eq!(resolved.state_id, state.id);
         assert_eq!(
             resolved.instructions,
-            "base\n\nglobal first\n\nglobal tie-high\n\nglobal second\n\nglobal-state prompt\n\nproject prompt\n\nproject-state prompt"
+            "global first\n\nglobal tie-high\n\nglobal second\n\nglobal-state prompt\n\nproject prompt\n\nproject-state prompt"
         );
         assert_eq!(
             resolved
@@ -1404,7 +1376,6 @@ mod tests {
                 "project-shunt",
                 Uuid::nil(),
                 1,
-                "",
                 &[],
                 &LaunchBounds::default(),
             )
@@ -1458,7 +1429,7 @@ mod tests {
             ..LaunchBounds::default()
         };
         assert_eq!(
-            plan_context_resolution("p1", state_id, 1, "", &too_many, &tight_candidates).unwrap(),
+            plan_context_resolution("p1", state_id, 1, &too_many, &tight_candidates).unwrap(),
             ContextPlanOutcome::Held(LaunchContextHold::LaunchInputExceedsBound {
                 detail: "matching context items exceed launch candidate limit".into(),
             })
@@ -1470,7 +1441,7 @@ mod tests {
             ..LaunchBounds::default()
         };
         assert_eq!(
-            plan_context_resolution("p1", state_id, 1, "", &too_many, &tight_prompts).unwrap(),
+            plan_context_resolution("p1", state_id, 1, &too_many, &tight_prompts).unwrap(),
             ContextPlanOutcome::Held(LaunchContextHold::LaunchInputExceedsBound {
                 detail: "required prompts exceed launch count limit".into(),
             })
@@ -1504,15 +1475,10 @@ mod tests {
             max_decoded_payload_bytes: 512,
             ..LaunchBounds::default()
         };
-        let ContextPlanOutcome::Planned(plan) = plan_context_resolution(
-            "p1",
-            state_id,
-            1,
-            "",
-            &overridden_skills,
-            &tight_skill_bytes,
-        )
-        .unwrap() else {
+        let ContextPlanOutcome::Planned(plan) =
+            plan_context_resolution("p1", state_id, 1, &overridden_skills, &tight_skill_bytes)
+                .unwrap()
+        else {
             panic!("expected winning small skill to pass plan bounds");
         };
         assert_eq!(plan.skills.len(), 1);
@@ -1524,8 +1490,7 @@ mod tests {
             ..LaunchBounds::default()
         };
         assert_eq!(
-            plan_context_resolution("p1", state_id, 1, "", &overridden_skills, &payload_over)
-                .unwrap(),
+            plan_context_resolution("p1", state_id, 1, &overridden_skills, &payload_over).unwrap(),
             ContextPlanOutcome::Held(LaunchContextHold::LaunchInputExceedsBound {
                 detail: "resolved payloads exceed launch decode byte limit".into(),
             })
@@ -1536,6 +1501,14 @@ mod tests {
     fn required_instructions_hold_launch_while_optional_prompts_omit_with_report() {
         let state_id = Uuid::from_u128(0xAA);
         let candidates = vec![
+            ContextItemSnapshot {
+                name: "note".into(),
+                source: source(5, 1, ContextScope::Global, -1),
+                payload: ContextPayload::Prompt(PromptSpec {
+                    body: "note".into(),
+                    required: true,
+                }),
+            },
             ContextItemSnapshot {
                 name: "req".into(),
                 source: source(1, 1, ContextScope::Global, 0),
@@ -1585,32 +1558,32 @@ mod tests {
             },
         ];
 
-        // "base" (4) + "\n\n" (2) + "12345" (5) = 11 bytes required.
+        // "note" (4) + "\n\n" (2) + "12345" (5) = 11 bytes required.
         let tight = LaunchBounds {
             max_instruction_bytes: 10,
             ..LaunchBounds::default()
         };
         assert_eq!(
-            resolve_context("p1", state_id, 1, "base", &candidates, &tight).unwrap(),
+            resolve_context("p1", state_id, 1, &candidates, &tight).unwrap(),
             LaunchContextOutcome::Held(LaunchContextHold::RequiredInstructionsExceedBound {
                 limit_bytes: 10,
                 required_bytes: 11,
             })
         );
 
-        // 21 bytes allows base (4) + req (2+5) + opt-fits (2+4) + opt-small-after (2+2) = 21,
+        // 21 bytes allows note (4) + req (2+5) + opt-fits (2+4) + opt-small-after (2+2) = 21,
         // while omitting opt-over (would make 27).
         let fitted = LaunchBounds {
             max_instruction_bytes: 21,
             ..LaunchBounds::default()
         };
         let LaunchContextOutcome::Resolved(resolved) =
-            resolve_context("p1", state_id, 1, "base", &candidates, &fitted).unwrap()
+            resolve_context("p1", state_id, 1, &candidates, &fitted).unwrap()
         else {
             panic!("expected resolved");
         };
-        assert_eq!(resolved.instructions, "base\n\n12345\n\nabcd\n\nxy");
-        assert_eq!(resolved.prompts.len(), 3);
+        assert_eq!(resolved.instructions, "note\n\n12345\n\nabcd\n\nxy");
+        assert_eq!(resolved.prompts.len(), 4);
         assert_eq!(resolved.omitted_prompts.len(), 1);
         assert_eq!(resolved.omitted_prompts[0].name, "opt-over");
         assert_eq!(
@@ -1653,7 +1626,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            resolve_context("p1", state_id, 1, "", &candidates, &LaunchBounds::default()).unwrap(),
+            resolve_context("p1", state_id, 1, &candidates, &LaunchBounds::default()).unwrap(),
             LaunchContextOutcome::Held(LaunchContextHold::RepositoryDestinationConflict {
                 checkout_dir: "deps".into(),
                 conflicting_dir: "deps/sub".into(),
@@ -1683,7 +1656,6 @@ mod tests {
                 "p1",
                 state_id,
                 1,
-                "",
                 &resolved_candidates,
                 &LaunchBounds::default()
             )

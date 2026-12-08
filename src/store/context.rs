@@ -65,7 +65,6 @@ pub(crate) struct LaunchContextQuery {
     pub project_id: String,
     pub state_id: Uuid,
     pub activity_sequence: i64,
-    pub base_instructions: String,
     pub bounds: LaunchBounds,
 }
 
@@ -471,7 +470,6 @@ fn resolve_launch_context_inner(
         &query.project_id,
         query.state_id,
         query.activity_sequence,
-        &query.base_instructions,
         &candidates,
         &query.bounds,
     )
@@ -512,7 +510,6 @@ fn resolve_launch_context_inner(
         &query.project_id,
         query.state_id,
         query.activity_sequence,
-        &query.base_instructions,
         plan,
         &payloads,
         &query.bounds,
@@ -540,7 +537,6 @@ pub(super) fn resolve_repository_context(
         project_id: project.into(),
         state_id: state,
         activity_sequence: cutoff,
-        base_instructions: String::new(),
         bounds: LaunchBounds::default(),
     };
     resolve_launch_context_inner(db, &query, Some(ContextKind::Repository))
@@ -757,7 +753,6 @@ mod tests {
         Store::open(
             Path::new(":memory:"),
             Keys::new(&"ab".repeat(32), "user", "runner", Some("sk-she-actor")).unwrap(),
-            String::new(),
             None,
         )
         .unwrap()
@@ -1041,7 +1036,6 @@ mod tests {
                 project_id: "project-shunt".into(),
                 state_id: state.id,
                 activity_sequence: cutoff,
-                base_instructions: String::new(),
                 bounds: LaunchBounds::default(),
             })
             .unwrap();
@@ -1148,7 +1142,6 @@ mod tests {
                 project_id: "project-shunt".into(),
                 state_id,
                 activity_sequence: store.current_activity_sequence().unwrap(),
-                base_instructions: String::new(),
                 bounds: LaunchBounds::default(),
             })
             .unwrap()
@@ -1261,7 +1254,6 @@ mod tests {
                 project_id: "proj-bound".into(),
                 state_id: STATE_IMPLEMENT,
                 activity_sequence: cutoff_override,
-                base_instructions: String::new(),
                 bounds: LaunchBounds {
                     max_skill_total_bytes: 256,
                     max_decoded_payload_bytes: 512,
@@ -1308,7 +1300,6 @@ mod tests {
                 project_id: "proj-bound".into(),
                 state_id: STATE_IMPLEMENT,
                 activity_sequence: cutoff_prompts,
-                base_instructions: String::new(),
                 bounds: LaunchBounds {
                     max_instruction_bytes: 250,
                     ..LaunchBounds::default()
@@ -1327,7 +1318,6 @@ mod tests {
                 project_id: "proj-bound".into(),
                 state_id: STATE_IMPLEMENT,
                 activity_sequence: cutoff_prompts,
-                base_instructions: String::new(),
                 bounds: LaunchBounds {
                     max_instruction_bytes: 100,
                     ..LaunchBounds::default()
@@ -1346,7 +1336,6 @@ mod tests {
                 project_id: "proj-bound".into(),
                 state_id: STATE_IMPLEMENT,
                 activity_sequence: cutoff_prompts,
-                base_instructions: String::new(),
                 bounds: LaunchBounds {
                     max_matched_candidates: 2,
                     ..LaunchBounds::default()
@@ -1365,7 +1354,6 @@ mod tests {
                 project_id: "proj-bound".into(),
                 state_id: STATE_IMPLEMENT,
                 activity_sequence: cutoff_prompts,
-                base_instructions: String::new(),
                 bounds: LaunchBounds {
                     max_decoded_payload_bytes: 100,
                     ..LaunchBounds::default()
@@ -1505,7 +1493,6 @@ mod tests {
                 project_id: "proj-a".into(),
                 state_id: STATE_IMPLEMENT,
                 activity_sequence: launch_cutoff_3 + 1,
-                base_instructions: String::new(),
                 bounds: LaunchBounds::default(),
             }),
             Err(Error::Invalid(_))
@@ -1517,7 +1504,6 @@ mod tests {
                 project_id: "proj-a".into(),
                 state_id: STATE_IMPLEMENT,
                 activity_sequence: launch_cutoff_1,
-                base_instructions: String::new(),
                 bounds: LaunchBounds::default(),
             })
             .unwrap()
@@ -1535,7 +1521,6 @@ mod tests {
                 project_id: "proj-a".into(),
                 state_id: STATE_IMPLEMENT,
                 activity_sequence: launch_cutoff_2,
-                base_instructions: String::new(),
                 bounds: LaunchBounds::default(),
             })
             .unwrap()
@@ -1553,7 +1538,6 @@ mod tests {
                 project_id: "proj-a".into(),
                 state_id: STATE_IMPLEMENT,
                 activity_sequence: launch_cutoff_3,
-                base_instructions: String::new(),
                 bounds: LaunchBounds::default(),
             })
             .unwrap()
@@ -1681,7 +1665,6 @@ mod tests {
                 project_id: "p1".into(),
                 state_id: STATE_IMPLEMENT,
                 activity_sequence: cutoff_opt_omitted,
-                base_instructions: String::new(),
                 bounds: LaunchBounds::default(),
             })
             .unwrap()
@@ -1710,7 +1693,6 @@ mod tests {
                     project_id: "p1".into(),
                     state_id: STATE_IMPLEMENT,
                     activity_sequence: cutoff_held,
-                    base_instructions: String::new(),
                     bounds: LaunchBounds::default(),
                 })
                 .unwrap(),
@@ -1735,7 +1717,6 @@ mod tests {
                     project_id: "p1".into(),
                     state_id: STATE_IMPLEMENT,
                     activity_sequence: cutoff_held,
-                    base_instructions: String::new(),
                     bounds: LaunchBounds::default(),
                 })
                 .unwrap(),
@@ -1746,7 +1727,6 @@ mod tests {
                 project_id: "p1".into(),
                 state_id: STATE_IMPLEMENT,
                 activity_sequence: cutoff_fixed,
-                base_instructions: String::new(),
                 bounds: LaunchBounds::default(),
             })
             .unwrap()

@@ -105,7 +105,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 const RUNNER_ID: &str = "11111111-1111-4111-8111-111111111111";
-pub(crate) const SCHEMA_VERSION: u32 = 81;
+pub(crate) const SCHEMA_VERSION: u32 = 82;
 
 #[cfg(test)]
 enum RunAccess {
@@ -294,7 +294,6 @@ pub struct Store {
     pending_runner_disconnects: BTreeMap<Uuid, (Uuid, i64)>,
     keys: Keys,
     repository_lookup_failure: Option<(Uuid, Vec<shunt::context::ContextSource>)>,
-    guidance: String,
 }
 
 /// Build an empty reference for offline schema validation.
@@ -353,7 +352,6 @@ impl Store {
     pub fn open(
         path: &Path,
         keys: Keys,
-        guidance: String,
         definition: Option<&WorkflowDefinition>,
     ) -> anyhow::Result<Self> {
         let origin = Instant::now();
@@ -361,7 +359,6 @@ impl Store {
         Self::open_at_bound(
             path,
             keys,
-            guidance,
             definition,
             Box::new(move || epoch + origin.elapsed().as_secs() as i64),
             None,
@@ -378,7 +375,6 @@ impl Store {
         Self::open_at_bound(
             path,
             keys,
-            String::new(),
             None,
             Box::new(move || epoch + origin.elapsed().as_secs() as i64),
             Some(boundary),
@@ -389,17 +385,15 @@ impl Store {
     fn open_at(
         path: &Path,
         keys: Keys,
-        guidance: String,
         definition: Option<&WorkflowDefinition>,
         clock: Box<dyn Fn() -> i64 + Send>,
     ) -> anyhow::Result<Self> {
-        Self::open_at_bound(path, keys, guidance, definition, clock, None)
+        Self::open_at_bound(path, keys, definition, clock, None)
     }
 
     fn open_at_bound(
         path: &Path,
         keys: Keys,
-        guidance: String,
         definition: Option<&WorkflowDefinition>,
         clock: Box<dyn Fn() -> i64 + Send>,
         boundary: Option<crate::deployment::Boundary<'_>>,
@@ -507,7 +501,6 @@ impl Store {
             db,
             keys,
             repository_lookup_failure: None,
-            guidance,
         })
     }
 

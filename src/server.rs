@@ -1748,7 +1748,6 @@ mod tests {
         let mut store = Store::open(
             &db,
             crate::auth::Keys::new(&"ab".repeat(32), OWNER, "test-runner", Some("sk-she-test"))?,
-            String::new(),
             None,
         )?;
         let workflow = Uuid::parse_str(&store.project_pickup(OWNER, None)?.default_workflow_id)?;
@@ -1828,7 +1827,6 @@ destination := {"kind":"external_actor","actor":"tracer"}
         let mut store = Store::open(
             std::path::Path::new(":memory:"),
             crate::auth::Keys::new(&"ab".repeat(32), OWNER, "test-runner", Some("sk-she-test"))?,
-            String::new(),
             None,
         )?;
         let workflow = Uuid::parse_str(&store.project_pickup(OWNER, None)?.default_workflow_id)?;
@@ -1928,7 +1926,6 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.project.id ==
         let mut store = Store::open(
             std::path::Path::new(":memory:"),
             crate::auth::Keys::new(&"ab".repeat(32), OWNER, RUNNER, None).unwrap(),
-            String::new(),
             None,
         )
         .unwrap();

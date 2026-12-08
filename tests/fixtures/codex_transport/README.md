@@ -11,9 +11,10 @@ The transport owns one peer process and one turn. It exchanges newline-delimited
 JSON, admits one outstanding numeric request ID, and requires its reply to
 match. The client negotiates `fixture-model/medium` on the first model page.
 An inconclusive paginated catalog produces an error. The actual Shunt
-assignment stays `local-command/fixed`. The command passes the checked-out
-working directory and frozen task and guidance to the peer. The test reads a
-committed sentinel to distinguish the checkout from the source working tree.
+assignment stays `local-command/fixed`. The command builds its prompt from
+`context.instructions` and a fixed rehearsal task. It passes the prompt and the
+checkout working directory to the peer. The test reads a committed sentinel
+to distinguish the checkout from the source working tree.
 
 The matching thread and turn identify the usage updates and terminal result.
 Notifications received while awaiting the start or interrupt reply can still

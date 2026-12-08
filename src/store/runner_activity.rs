@@ -295,7 +295,7 @@ mod tests {
     #[test]
     fn private_activity_pages_are_bounded_and_preserve_every_offset() {
         let keys = Keys::new(&"ac".repeat(32), "owner", "fixture-runner", None).unwrap();
-        let mut store = Store::open(Path::new(":memory:"), keys, String::new(), None).unwrap();
+        let mut store = Store::open(Path::new(":memory:"), keys, None).unwrap();
         let runner = parse_id(RUNNER_ID).unwrap();
         for change in 0..101 {
             let paused = change % 2 == 0;
@@ -338,7 +338,7 @@ mod tests {
     #[test]
     fn audit_failure_leaves_pickup_unchanged_and_inconsistent_history_is_rejected() {
         let keys = Keys::new(&"ac".repeat(32), "owner", "fixture-runner", None).unwrap();
-        let mut store = Store::open(Path::new(":memory:"), keys, String::new(), None).unwrap();
+        let mut store = Store::open(Path::new(":memory:"), keys, None).unwrap();
         let runner = parse_id(RUNNER_ID).unwrap();
         let pause = |store: &mut Store| {
             store.set_runner_pickup(
@@ -402,7 +402,6 @@ mod tests {
             Store::open_at(
                 &db,
                 keys,
-                String::new(),
                 None,
                 Box::new(move || now.load(Ordering::Relaxed)),
             )
@@ -443,7 +442,7 @@ mod tests {
     #[test]
     fn failed_disconnect_is_retried_without_closing_a_replacement_generation() {
         let keys = Keys::new(&"ac".repeat(32), "owner", "fixture-runner", None).unwrap();
-        let mut store = Store::open(Path::new(":memory:"), keys, String::new(), None).unwrap();
+        let mut store = Store::open(Path::new(":memory:"), keys, None).unwrap();
         let connect = |store: &mut Store| {
             store
                 .declare_runner(

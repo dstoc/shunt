@@ -201,7 +201,7 @@ fn project_registry_fixture_restores_under_hold_and_validates_before_publication
         if change == creation_after_pickup {
             let before_start = fs::read(&image)?;
             let keys = crate::auth::Keys::new(&"ab".repeat(32), "test-user", "test-runner", None)?;
-            let start = store::Store::open(&image, keys, String::new(), None);
+            let start = store::Store::open(&image, keys, None);
             assert_eq!(
                 start
                     .err()
@@ -233,7 +233,7 @@ fn claim_and_proposal_ownership_distinguish_projects_sharing_a_workflow() -> Res
                           agent_activity_cutoff)
          SELECT 'agent','request',p.id,d.workflow_id,d.initial,runner.id,runner.seed_id,
                 json_object('repositories',json_array(),
-                            'model','local-command','effort','fixed','guidance','',
+                            'model','local-command','effort','fixed',
                             'harness','local-command','runner_name','fixture runner',
                             'workflow_revision',d.revision,'admitted_at',10),
                 15,'execution',20,1
@@ -996,7 +996,6 @@ fn credential_and_grant_restore_validation_rejects_matching_checksum_forgery() -
             let mut store = crate::store::Store::open(
                 &f.source,
                 crate::auth::Keys::server(&"ab".repeat(32), "test-user")?,
-                String::new(),
                 None,
             )?;
             store.change_integration_key(
@@ -1089,14 +1088,7 @@ fn issue_labels_restore_exact_names_and_reject_inconsistent_history() -> Result<
             }),
         )
     };
-    let open = |path: &Path| {
-        Store::open(
-            path,
-            Keys::server(&"ab".repeat(32), "test-user")?,
-            String::new(),
-            None,
-        )
-    };
+    let open = |path: &Path| Store::open(path, Keys::server(&"ab".repeat(32), "test-user")?, None);
     let issue = {
         let mut store = open(&source)?;
         let issue = store
@@ -1299,7 +1291,7 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
                           recovery,settlement_sequence,settlement_timestamp)
          SELECT fixture.id,fixture.request,p.id,d.workflow_id,d.initial,(SELECT id FROM runners),(SELECT seed_id FROM runners),
                 json_object('repositories',json_array(),
-                            'model','local-command','effort','fixed','guidance','',
+                            'model','local-command','effort','fixed',
                             'harness','local-command','runner_name','fixture runner',
                             'workflow_revision',d.revision,'admitted_at',fixture.admitted_at),
                 10,fixture.execution,fixture.owner_deadline,fixture.cutoff,

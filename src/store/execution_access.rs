@@ -103,7 +103,7 @@ mod tests {
     #[test]
     fn owner_enrolls_a_member_without_receiving_its_key_and_runners_stay_private() {
         let keys = Keys::server(&"a5".repeat(32), "owner-key").unwrap();
-        let mut db = Store::open(Path::new(":memory:"), keys, String::new(), None).unwrap();
+        let mut db = Store::open(Path::new(":memory:"), keys, None).unwrap();
         let member_key = format!("sk-shu-{}", "bc".repeat(32));
         let proof = hex::encode(fingerprint(&member_key).unwrap());
         let another = hex::encode(fingerprint(&format!("sk-shu-{}", "cd".repeat(32))).unwrap());
@@ -165,7 +165,7 @@ mod tests {
     #[test]
     fn consent_edits_are_personal_and_replay_is_bound_to_the_user() {
         let keys = Keys::server(&"a5".repeat(32), "owner-key").unwrap();
-        let mut store = Store::open(Path::new(":memory:"), keys, String::new(), None).unwrap();
+        let mut store = Store::open(Path::new(":memory:"), keys, None).unwrap();
         let member = format!("sk-shu-{}", "bc".repeat(32));
         let proof = hex::encode(fingerprint(&member).unwrap());
         store

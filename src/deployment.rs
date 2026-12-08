@@ -611,7 +611,7 @@ fn provision_instance(
 ) -> Result<Instance> {
     registry.provision(id, owner, |path, _| {
         let keys = crate::auth::Keys::deployment(seed)?;
-        crate::store::Store::open(path, keys, String::new(), None)?;
+        crate::store::Store::open(path, keys, None)?;
         Ok(())
     })
 }
@@ -878,12 +878,7 @@ mod tests {
         let owner = owner.parse()?;
         let locator = registry.first_locator(&owner)?.context("missing owner")?;
         registry.provision(id.parse()?, owner, |path, _| {
-            Store::open(
-                path,
-                Keys::for_instance(SEED, locator)?,
-                String::new(),
-                None,
-            )?;
+            Store::open(path, Keys::for_instance(SEED, locator)?, None)?;
             Ok(())
         })
     }
@@ -1425,7 +1420,7 @@ mod tests {
             let keys = Keys::for_instance(SEED, locator)?;
             assert!(keys.user(&bearer));
             assert!(!keys.user(&format!("sk-shu-{}", "02".repeat(32))));
-            Store::open(path, keys, String::new(), None)?;
+            Store::open(path, keys, None)?;
             Ok(())
         };
         assert!(
