@@ -67,7 +67,7 @@ destination := {"kind":"any_actor"}
 #[test]
 fn routed_integration_comments_require_current_authority_even_on_retry() {
     let root = tempfile::tempdir().unwrap();
-    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let (server, instance) = NamedInstance::start(root.path(), "work");
     let workflow = instance.install_default_workflow(queue_definition());
     let mut peer = String::new();
     for project in ["ops", "peer"] {
@@ -205,6 +205,15 @@ fn routed_integration_comments_require_current_authority_even_on_retry() {
         json!([])
     );
 
+    assert_eq!(
+        read(&instance.owner).json::<Value>().unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    // Inspect the durable audit after shutdown, not alongside the routing scan.
+    stop_server(server);
     let db = Connection::open(instance.database()).unwrap();
     let audit: (String, String, String, String, i64) = db
         .query_row(
@@ -234,13 +243,6 @@ fn routed_integration_comments_require_current_authority_even_on_retry() {
             key_view["credential_id"].as_str().unwrap().into(),
             1
         )
-    );
-    assert_eq!(
-        read(&instance.owner).json::<Value>().unwrap()["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
     );
 }
 
