@@ -86,32 +86,45 @@ pub fn valid_actor_name(actor: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
 }
 
-fn parse_pairs(value: &Value) -> Option<Vec<Choice>> {
-    let items = value.as_array().ok()?;
+fn pair_parts(item: &Value) -> Option<(&str, &str)> {
+    if item.as_object().ok()?.len() != 2 {
+        return None;
+    }
+    let (Value::String(model), Value::String(effort)) = (&item["model"], &item["effort"]) else {
+        return None;
+    };
+    Some((model, effort))
+}
+
+fn parse_pairs(destination: &Value) -> Option<Vec<Choice>> {
+    let items = destination["pairs"].as_array().ok()?;
     if items.is_empty() {
         return None;
     }
-    let mut pairs = Vec::with_capacity(items.len());
+    // Bound temporary JSON before serialization, even for a much larger result.
+    const MIN_PAIR_BYTES: usize = r#"{"model":"","effort":""}"#.len();
+    let mut remaining = OUTPUT_MAX.checked_sub(items.len().checked_mul(MIN_PAIR_BYTES)?)?;
     for item in items {
-        let fields = item.as_object().ok()?;
-        if fields.len() != 2 {
-            return None;
-        }
-        let Value::String(model) = &item["model"] else {
-            return None;
-        };
-        let Value::String(effort) = &item["effort"] else {
-            return None;
-        };
+        let (model, effort) = pair_parts(item)?;
+        remaining = remaining
+            .checked_sub(model.len())?
+            .checked_sub(effort.len())?;
         if model.trim().is_empty() || effort.trim().is_empty() {
             return None;
         }
-        let choice = Choice {
-            model: model.to_string(),
-            effort: effort.to_string(),
-        };
-        if !pairs.contains(&choice) {
-            pairs.push(choice);
+    }
+    if destination.to_json_str().ok()?.len() > OUTPUT_MAX {
+        return None;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pairs = Vec::new();
+    for item in items {
+        let (model, effort) = pair_parts(item)?;
+        if seen.insert((model, effort)) {
+            pairs.push(Choice {
+                model: model.to_owned(),
+                effort: effort.to_owned(),
+            });
         }
     }
     Some(pairs)
@@ -129,9 +142,11 @@ fn parse_destination(value: &Value) -> Option<Destination> {
         _ => None,
     };
     let destination = match (kind.as_ref(), fields.len()) {
-        ("agent", 2) => Destination::Agent {
-            pairs: parse_pairs(&value["pairs"])?,
-        },
+        ("agent", 2) => {
+            return Some(Destination::Agent {
+                pairs: parse_pairs(value)?,
+            });
+        }
         ("external_actor", 2) => Destination::ExternalActor {
             actor: identifier("actor").filter(|name| valid_actor_name(name))?,
         },
@@ -166,6 +181,19 @@ destination := {"kind":"any_actor"}"#;
         assert_eq!(
             evaluate_destination(source, b"{}"),
             Ok(Destination::AnyActor)
+        );
+    }
+
+    #[test]
+    fn oversized_repeated_pairs_do_not_shrink_past_the_output_limit() {
+        let pair = r#"{"model":"sol","effort":"medium"}"#;
+        let raw = format!(
+            r#"{{"kind":"agent","pairs":[{}]}}"#,
+            vec![pair; OUTPUT_MAX / pair.len() + 1].join(",")
+        );
+        assert_eq!(
+            parse_destination(&Value::from_json_str(&raw).unwrap()),
+            None
         );
     }
 
