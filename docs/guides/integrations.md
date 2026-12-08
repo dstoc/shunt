@@ -67,6 +67,8 @@ shunt --instance work integration grant revoke ci --base-version "$grant_version
 | --- | --- |
 | `create-issue` | Create new issues (`issue create`). |
 | `direct-move` | Move an issue between active states or workflows without taking a configured transition (`issue move`). |
+| `edit-issue` | Change an issue title without changing its description (`issue edit`). |
+| `edit-labels` | Add or remove issue labels (`issue label add`, `issue label remove`). |
 | `manage-context` | Read and write project-scoped launch context items (`context`). Excludes instance-wide shared items. |
 | `manage-journals` | Read, append, and rewrite project state journals (`journal`). |
 | `read-projects` | List granted projects and inspect their default workflow, pause, and archive settings. |
@@ -149,6 +151,17 @@ With the corresponding capability granted, integrations can also:
 - Approve or reject quarantined agent issues (`shunt issue approve work/default/2 --base-version "$v"`)
 - Directly move issues (`shunt issue move work/default/2 --state "$state_id" --base-version "$v"`)
 - Manage project-scoped [context and journals](context-and-journals.md)
+
+### Change issue metadata
+
+`edit-issue` and `edit-labels` apply to issues in granted projects whether or not the issue is routed to the integration. Both commands require the current issue version. Read it with `issue show` and `read-issues`, or use a version you already obtained through an authorized observation of the issue.
+
+```sh
+shunt issue edit work/ops/42 --task "Verify upstream changes" --base-version "$version"
+shunt issue label add work/ops/42 manual-check --base-version "$version"
+```
+
+Use the current version for each command. A label change returns only `version` and `changed`, even if the label already had the requested state. Listing labels requires `read-issues`.
 
 ## Restore behavior
 

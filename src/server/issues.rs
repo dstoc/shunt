@@ -327,20 +327,31 @@ pub(super) async fn change_label(
     Path((project, BareIssuePath(issue))): Path<(String, BareIssuePath)>,
     headers: HeaderMap,
     body: Result<Json<crate::issue_labels::Change>, JsonRejection>,
-) -> Result<Json<crate::issue_labels::Labels>, ApiError> {
+) -> Result<Response, ApiError> {
+    use crate::api_key::Kind;
+    use crate::issue_labels::LabelChangeReceipt;
+
     let key = bearer(&headers)?;
+    let integration = Kind::of(&key) == Some(Kind::Integration);
     let change = body
         .map(|Json(change)| change)
         .map_err(|_| Error::Invalid("invalid issue label change"));
     let wake = app.wake.clone();
-    Ok(Json(
-        app.db(move |db| {
+    let (labels, changed) = app
+        .db(move |db| {
             let (labels, changed) = db.change_issue_label(&key, &project, &issue, change)?;
             if changed {
                 wake.send_replace(());
             }
-            Ok(labels)
+            Ok((labels, changed))
         })
-        .await?,
-    ))
+        .await?;
+    if integration {
+        return Ok(Json(LabelChangeReceipt {
+            version: labels.version,
+            changed,
+        })
+        .into_response());
+    }
+    Ok(Json(labels).into_response())
 }

@@ -57,6 +57,12 @@ pub(crate) struct Labels {
     pub(crate) labels: Vec<String>,
 }
 
+#[derive(Serialize, ts_rs::TS)]
+pub(crate) struct LabelChangeReceipt {
+    pub(crate) version: i64,
+    pub(crate) changed: bool,
+}
+
 impl Command {
     pub(crate) fn run(
         self,
@@ -65,9 +71,8 @@ impl Command {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             matches!(
-                (crate::api_key::Kind::of(project.owner_key), &self),
-                (Some(crate::api_key::Kind::Owner), _)
-                    | (Some(crate::api_key::Kind::Integration), Self::List { .. })
+                crate::api_key::Kind::of(project.owner_key),
+                Some(crate::api_key::Kind::Owner | crate::api_key::Kind::Integration)
             ),
             "issue label is not available with this credential"
         );

@@ -36,6 +36,8 @@ mod integration_comments;
 mod integration_grant;
 #[path = "tracer/integration_issue_create.rs"]
 mod integration_issue_create;
+#[path = "tracer/integration_issue_metadata.rs"]
+mod integration_issue_metadata;
 #[path = "tracer/integration_key.rs"]
 mod integration_key;
 #[path = "tracer/integration_proposal_review.rs"]

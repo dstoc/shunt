@@ -56,7 +56,13 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let actor = execution_access::direct_principal(&tx, &self.keys, key)?;
+        let editor = issue_metadata::Editor::authorize(
+            &tx,
+            &self.keys,
+            key,
+            Some(project),
+            issue_metadata::Field::Labels,
+        )?;
         let issue = issues::resolve_project_path_issue(&tx, project, reference)?.to_string();
         let change = change?;
         if !valid_label(&change.label) {
@@ -97,13 +103,7 @@ impl Store {
             "UPDATE issues SET version=? WHERE id=?",
             params![next, issue],
         )?;
-        let sequence: i64 = tx.query_row(
-            "INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version)
-             SELECT ?,?,id,workflow_state,version FROM issues WHERE id=?
-             RETURNING sequence",
-            params![kind, actor.id(), issue],
-            |row| row.get(0),
-        )?;
+        let sequence = editor.record(&tx, &issue, kind)?;
         if change.operation == Operation::Add {
             tx.execute(
                 "INSERT INTO issue_labels(issue_id,label,added_sequence) VALUES(?,?,?)",
@@ -162,7 +162,7 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
             WHERE version IS NULL OR issue_version IS NULL OR issue_version<=previous_version
               OR issue_version>version OR live_count NOT BETWEEN 0 AND ?1
               OR run_id IS NOT NULL OR claim_id IS NOT NULL OR route_actor IS NOT NULL
-              OR external_credential_id IS NOT NULL OR route_project_id IS NOT NULL
+              OR route_project_id IS NOT NULL
               OR route_grant_id IS NOT NULL OR action IS NOT NULL OR from_state IS NOT NULL
               OR from_entry_version IS NOT NULL OR workflow_revision IS NOT NULL
               OR definition_revision IS NULL OR project_id IS NOT NULL OR member_id IS NOT NULL

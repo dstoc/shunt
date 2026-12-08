@@ -579,6 +579,8 @@ CREATE TABLE external_project_grants (
     read_projects INTEGER NOT NULL DEFAULT 0 CHECK(read_projects IN (0,1) AND (scope<>'revoked' OR NOT read_projects)),
     read_issues INTEGER NOT NULL DEFAULT 0 CHECK(read_issues IN (0,1) AND (scope<>'revoked' OR NOT read_issues)),
     read_artifacts INTEGER NOT NULL DEFAULT 0 CHECK(read_artifacts IN (0,1) AND (scope<>'revoked' OR NOT read_artifacts)),
+    edit_issue INTEGER NOT NULL DEFAULT 0 CHECK(edit_issue IN (0,1) AND (scope<>'revoked' OR NOT edit_issue)),
+    edit_labels INTEGER NOT NULL DEFAULT 0 CHECK(edit_labels IN (0,1) AND (scope<>'revoked' OR NOT edit_labels)),
     PRIMARY KEY(integration_id,generation)
 ) STRICT;
 
@@ -594,6 +596,13 @@ CREATE TABLE external_issue_create_audit (
     sequence INTEGER PRIMARY KEY REFERENCES activity(sequence),
     issue_id TEXT NOT NULL UNIQUE REFERENCES issues(id),
     credential_id TEXT NOT NULL REFERENCES integration_key_history(credential_id),
+    grant_id TEXT NOT NULL REFERENCES external_project_grants(grant_id)
+) STRICT;
+
+-- A metadata edit uses a project capability, not a route. The activity
+-- records the credential; this binds it to the exact grant used by the edit.
+CREATE TABLE external_issue_metadata_audit (
+    sequence INTEGER PRIMARY KEY REFERENCES activity(sequence),
     grant_id TEXT NOT NULL REFERENCES external_project_grants(grant_id)
 ) STRICT;
 

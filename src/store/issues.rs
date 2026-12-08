@@ -250,8 +250,27 @@ impl Store {
         id: impl Into<OwnerIssueOperand<'a>>,
         edit: Result<EditIssue>,
     ) -> Result<()> {
-        let (project, actor) = self.work_project(key, project)?;
-        self.edit_issue_in_project_as(project, id, edit, actor.id())
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let editor = issue_metadata::Editor::authorize(
+            &tx,
+            &self.keys,
+            key,
+            project,
+            issue_metadata::Field::Title,
+        )?;
+        let project = project.unwrap_or(agent_work::PROJECT);
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",
+            [project],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Error::Missing);
+        }
+        Self::edit_issue_in_project_as(&tx, project, id, edit, &editor)?;
+        tx.commit()?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -261,23 +280,31 @@ impl Store {
         id: impl Into<OwnerIssueOperand<'a>>,
         edit: Result<EditIssue>,
     ) -> Result<()> {
-        self.edit_issue_in_project_as(project, id, edit, "user")
+        let tx = self.db.transaction()?;
+        Self::edit_issue_in_project_as(
+            &tx,
+            project,
+            id,
+            edit,
+            &issue_metadata::Editor::direct("user"),
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     fn edit_issue_in_project_as<'a>(
-        &mut self,
+        tx: &Transaction<'_>,
         project: &str,
         id: impl Into<OwnerIssueOperand<'a>>,
         edit: Result<EditIssue>,
-        actor: &str,
+        editor: &issue_metadata::Editor,
     ) -> Result<()> {
         let edit = edit?;
         blockers::validate_title(&edit.task)?;
         if edit.base_version < 1 {
             return Err(Error::Invalid("expected a positive issue version"));
         }
-        let tx = self.db.transaction()?;
-        let issue = id.into().resolve(&tx, Some(project))?;
+        let issue = id.into().resolve(tx, Some(project))?;
         let version: i64 = tx
             .query_row(
                 "SELECT version FROM issues WHERE id=? AND project_id=?",
@@ -286,7 +313,7 @@ impl Store {
             )
             .optional()?
             .ok_or(Error::Missing)?;
-        project_archive::allow_write(&tx, project)?;
+        project_archive::allow_write(tx, project)?;
         if version != edit.base_version {
             return Err(Error::Conflict("stale issue version"));
         }
@@ -297,8 +324,7 @@ impl Store {
             "UPDATE issues SET task=?,version=? WHERE id=?",
             params![edit.task, next, issue],
         )?;
-        event(&tx, "issue_edited", actor, &issue, None)?;
-        tx.commit()?;
+        editor.record(tx, &issue, "issue_edited")?;
         Ok(())
     }
 
