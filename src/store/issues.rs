@@ -308,6 +308,18 @@ impl Store {
         project: Option<&str>,
         query: Result<IssueList>,
     ) -> Result<IssuePage> {
+        if crate::api_key::Kind::of(key) == Some(crate::api_key::Kind::Integration) {
+            let project = project.ok_or(Error::Unauthorized)?;
+            let tx = self.db.unchecked_transaction()?;
+            external_project_grants::read_project_grant(
+                &tx,
+                &self.keys,
+                key,
+                project,
+                crate::integration_grant::Capability::ReadIssues,
+            )?;
+            return Self::list_issues_in(&tx, project, query?, None);
+        }
         let (project, _) = self.work_project(key, project)?;
         self.list_project_issues(project, query?)
     }

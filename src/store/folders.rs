@@ -117,25 +117,21 @@ impl Store {
         issue: impl Into<issues::OwnerIssueOperand<'a>>,
         name: String,
     ) -> Result<Receipt> {
-        let selected = project;
-        let (project, _) = self.work_project(key, selected)?;
-        let issue = issue.into().resolve(&self.db, selected)?;
-        issues::require_project_issue(&self.db, project, &issue)?;
-        self.db
-            .query_row(
-                "SELECT id,base_version+1,version FROM artifact_folders WHERE issue=? AND name=?
+        let (tx, issue) = self.artifact_read_scope(key, project, issue)?;
+        tx.query_row(
+            "SELECT id,base_version+1,version FROM artifact_folders WHERE issue=? AND name=?
                  ORDER BY base_version DESC LIMIT 1",
-                params![issue, name],
-                |row| {
-                    Ok(Receipt {
-                        version_id: row.get(0)?,
-                        issue_version: row.get(1)?,
-                        version: row.get(2)?,
-                    })
-                },
-            )
-            .optional()?
-            .ok_or(Error::MissingArtifact)
+            params![issue, name],
+            |row| {
+                Ok(Receipt {
+                    version_id: row.get(0)?,
+                    issue_version: row.get(1)?,
+                    version: row.get(2)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or(Error::MissingArtifact)
     }
 
     pub fn folder_manifest<'a>(
@@ -145,12 +141,9 @@ impl Store {
         issue: impl Into<issues::OwnerIssueOperand<'a>>,
         id: Uuid,
     ) -> Result<Vec<Entry>> {
-        let selected = project;
-        let (project, _) = self.work_project(key, selected)?;
-        let issue = issue.into().resolve(&self.db, selected)?;
-        issues::require_project_issue(&self.db, project, &issue)?;
+        let (tx, issue) = self.artifact_read_scope(key, project, issue)?;
         let version = id.to_string();
-        manifest(&self.db, &issue, &version)
+        manifest(&tx, &issue, &version)
     }
 
     pub fn folder_member<'a>(
@@ -161,21 +154,17 @@ impl Store {
         id: Uuid,
         path: String,
     ) -> Result<Vec<u8>> {
-        let selected = project;
-        let (project, _) = self.work_project(key, selected)?;
-        let issue = issue.into().resolve(&self.db, selected)?;
-        issues::require_project_issue(&self.db, project, &issue)?;
-        self.db
-            .query_row(
-                "SELECT b.content FROM artifact_folders f
+        let (tx, issue) = self.artifact_read_scope(key, project, issue)?;
+        tx.query_row(
+            "SELECT b.content FROM artifact_folders f
              JOIN artifact_folder_members m ON m.folder=f.id
              JOIN artifact_blobs b ON b.sha256=m.sha256
              WHERE f.issue=? AND f.id=? AND m.path=?",
-                params![issue, id.to_string(), path],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or(Error::MissingArtifact)
+            params![issue, id.to_string(), path],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(Error::MissingArtifact)
     }
 }
 

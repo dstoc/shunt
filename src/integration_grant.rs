@@ -25,6 +25,12 @@ pub(crate) enum Capability {
     ManageContext,
     /// Read and edit project journals.
     ManageJournals,
+    /// Read project information.
+    ReadProjects,
+    /// Read issues, labels, and comments.
+    ReadIssues,
+    /// Read attachment versions and contents.
+    ReadArtifacts,
     /// Approve or reject quarantined issues.
     ReviewProposals,
 }

@@ -184,6 +184,33 @@ impl Store {
         })
     }
 
+    /// Require the capability and resolve the exact issue inside the snapshot
+    /// from which the manifest, metadata or bytes will be read.
+    pub(super) fn artifact_read_scope<'a>(
+        &self,
+        key: &str,
+        project: Option<&str>,
+        issue: impl Into<issues::OwnerIssueOperand<'a>>,
+    ) -> Result<(Transaction<'_>, String)> {
+        let tx = self.db.unchecked_transaction()?;
+        let resolved = if crate::api_key::Kind::of(key) == Some(crate::api_key::Kind::Integration) {
+            let selected = project.ok_or(Error::Unauthorized)?;
+            external_project_grants::read_project_grant(
+                &tx,
+                &self.keys,
+                key,
+                selected,
+                crate::integration_grant::Capability::ReadArtifacts,
+            )?;
+            selected
+        } else {
+            self.work_project(key, project)?.0
+        };
+        let issue = issue.into().resolve(&tx, project)?;
+        issues::require_project_issue(&tx, resolved, &issue)?;
+        Ok((tx, issue))
+    }
+
     pub fn artifact_content<'a>(
         &self,
         key: &str,
@@ -191,19 +218,15 @@ impl Store {
         issue: impl Into<issues::OwnerIssueOperand<'a>>,
         version: Uuid,
     ) -> Result<Vec<u8>> {
-        let selected = project;
-        let (project, _) = self.work_project(key, selected)?;
-        let issue = issue.into().resolve(&self.db, selected)?;
-        issues::require_project_issue(&self.db, project, &issue)?;
-        self.db
-            .query_row(
-                "SELECT b.content FROM artifact_versions v JOIN artifact_blobs b USING(sha256)
+        let (tx, issue) = self.artifact_read_scope(key, project, issue)?;
+        tx.query_row(
+            "SELECT b.content FROM artifact_versions v JOIN artifact_blobs b USING(sha256)
             WHERE v.issue=? AND v.id=?",
-                params![issue, version.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or(Error::MissingArtifact)
+            params![issue, version.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(Error::MissingArtifact)
     }
 }
 

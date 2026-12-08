@@ -1007,8 +1007,11 @@ fn main() -> Result<()> {
                 }
                 Issue::CommentHistory { id, comment, page } => {
                     anyhow::ensure!(
-                        api_key::Kind::of(&key) == Some(api_key::Kind::Owner),
-                        "only direct users can read comment history"
+                        matches!(
+                            api_key::Kind::of(&key),
+                            Some(api_key::Kind::Owner | api_key::Kind::Integration)
+                        ),
+                        "comment history is not available with this credential"
                     );
                     let path = project.owner_scoped_issue_path(&id, cli.project.as_deref())?;
                     client::request(
@@ -1316,6 +1319,10 @@ fn main() -> Result<()> {
                     client::request(api.get(&format!("{path}/runs/{run}/usage"), &key))?
                 }
                 Issue::Show { id, run } => {
+                    anyhow::ensure!(
+                        run.is_none() || api_key::Kind::of(&key) == Some(api_key::Kind::Owner),
+                        "issue show does not support --run with this credential"
+                    );
                     let path = match run {
                         Some(run) => {
                             let path = project.owner_show_path(&id, cli.project.as_deref())?;

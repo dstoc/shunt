@@ -95,7 +95,26 @@ impl Store {
         after: Option<&str>,
     ) -> Result<crate::project_pause::ProjectPage> {
         use crate::project_pause::{PROJECT_PAGE_LIMIT, ProjectPage, ProjectRecord};
-        execution_access::direct_principal(&self.db, &self.keys, key)?;
+        use crate::{api_key::Kind, integration_grant::Capability};
+        use external_project_grants::GrantScope;
+        let tx = self.db.unchecked_transaction()?;
+        let selected_grant = if Kind::of(key) == Some(Kind::Integration) {
+            let grant = external_project_grants::read_grant(
+                &tx,
+                &self.keys,
+                key,
+                Capability::ReadProjects,
+            )?;
+            if let Some(project) = selector
+                && !grant.allows_project(&tx, project)?
+            {
+                return Err(Error::Unauthorized);
+            }
+            (grant.scope == GrantScope::Selected).then_some(grant.grant_id)
+        } else {
+            execution_access::direct_principal(&tx, &self.keys, key)?;
+            None
+        };
         if selector.is_some() && after.is_some() {
             return Err(Error::Invalid("choose a project selector or a page cursor"));
         }
@@ -107,16 +126,31 @@ impl Store {
             shunt::context::validate_id(cursor, "invalid project page cursor")
                 .map_err(Error::Invalid)?;
         }
-        let mut stmt = self.db.prepare(if selector.is_some() {
-            "SELECT id,name,default_workflow_id FROM projects WHERE id=?1
-             ORDER BY id LIMIT ?2"
-        } else {
-            "SELECT id,name,default_workflow_id FROM projects WHERE id>?1
-             ORDER BY id LIMIT ?2"
+        let selected = selector.is_some();
+        let mut stmt = tx.prepare(match (selected_grant.is_some(), selected) {
+            (true, false) => {
+                "SELECT p.id,p.name,p.default_workflow_id
+                FROM external_project_grant_members m JOIN projects p ON p.id=m.project_id
+                WHERE m.grant_id=?3 AND m.project_id>?1 ORDER BY m.project_id LIMIT ?2"
+            }
+            (true, true) => {
+                "SELECT p.id,p.name,p.default_workflow_id
+                FROM external_project_grant_members m JOIN projects p ON p.id=m.project_id
+                WHERE m.grant_id=?3 AND m.project_id=?1 ORDER BY m.project_id LIMIT ?2"
+            }
+            (false, true) => {
+                "SELECT id,name,default_workflow_id FROM projects WHERE id=?1
+                AND ?3 IS NULL ORDER BY id LIMIT ?2"
+            }
+            (false, false) => {
+                "SELECT id,name,default_workflow_id FROM projects WHERE id>?1
+                AND ?3 IS NULL ORDER BY id LIMIT ?2"
+            }
         })?;
         let mut rows = stmt.query(params![
             selector.or(after).unwrap_or(""),
-            PROJECT_PAGE_LIMIT + 1
+            PROJECT_PAGE_LIMIT + 1,
+            selected_grant.map(|id| id.to_string()),
         ])?;
         let mut items = Vec::new();
         while let Some(row) = rows.next()? {

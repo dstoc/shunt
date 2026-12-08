@@ -43,6 +43,20 @@ impl<'a> CommentTarget<'a> {
         }
     }
 
+    fn integration_issue(self, tx: &Transaction<'_>, keys: &Keys, key: &str) -> Result<String> {
+        let Self::Scoped { project, .. } = self else {
+            return Err(Error::Unauthorized);
+        };
+        external_project_grants::read_project_grant(
+            tx,
+            keys,
+            key,
+            project,
+            crate::integration_grant::Capability::ReadIssues,
+        )?;
+        self.resolve(tx, project)
+    }
+
     fn resolve_for_run(self, tx: &Transaction<'_>, run: &str) -> Result<String> {
         let (project, _) = agents::agent_scope(tx, run)?;
         if let Self::Scoped {
@@ -151,15 +165,20 @@ impl Store {
         query: Result<ListCommentHistory>,
     ) -> Result<CommentHistory> {
         let target = target.into();
-        let (project, _) = target.shared_project(self, key)?;
-        let issue = target.resolve(&self.db, project)?;
+        let tx = self.db.unchecked_transaction()?;
+        let issue = if crate::api_key::Kind::of(key) == Some(crate::api_key::Kind::Integration) {
+            target.integration_issue(&tx, &self.keys, key)?
+        } else {
+            let (project, _) = target.shared_project(self, key)?;
+            target.resolve(&tx, project)?
+        };
         let after = query?.after.unwrap_or(0);
         if after < 0 {
             return Err(Error::Invalid(
                 "comment history cursor must be a nonnegative revision",
             ));
         }
-        history_page(&self.db, &issue, comment_version, after)
+        history_page(&tx, &issue, comment_version, after)
     }
 
     pub(crate) fn list_comments<'a>(
@@ -173,6 +192,17 @@ impl Store {
         let after = comment_after(query?)?;
         let issue = target.resolve(&self.db, project)?;
         comment_page(&self.db, &issue, after)
+    }
+
+    pub(crate) fn list_comments_for_integration<'a>(
+        &self,
+        key: &str,
+        target: impl Into<CommentTarget<'a>>,
+        query: Result<ListComments>,
+    ) -> Result<CommentPage> {
+        let tx = self.db.unchecked_transaction()?;
+        let issue = target.into().integration_issue(&tx, &self.keys, key)?;
+        comment_page(&tx, &issue, comment_after(query?)?)
     }
 
     pub(crate) fn list_comments_for_agent<'a>(

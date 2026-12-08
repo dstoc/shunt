@@ -3,7 +3,7 @@ use crate::artifacts::{
     ArtifactName, ArtifactRevision, ListNames, NamePage, ShowVersions, Version, VersionPage,
     check_name,
 };
-use crate::store::{Error, Result, Store, agent_work, folders, issues};
+use crate::store::{Error, Result, Store, folders, issues};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 const PAGE_SIZE: usize = 32;
@@ -71,26 +71,23 @@ impl Store {
         name: &str,
         version: Option<i64>,
     ) -> Result<Version> {
-        self.work_project(key, project)?;
+        let (tx, issue) = self.artifact_read_scope(key, project, issue)?;
         check_name(name)?;
         if version.is_some_and(|version| version < 1) {
             return Err(Error::Invalid("expected a positive artifact version"));
         }
-        let issue = issue.into().resolve(&self.db, project)?;
-        issues::require_project_issue(&self.db, project.unwrap_or(agent_work::PROJECT), &issue)?;
-        self.artifact_at_or_before(&issue, name, version.unwrap_or(i64::MAX))?
+        Self::artifact_at_or_before(&tx, &issue, name, version.unwrap_or(i64::MAX))?
             .filter(|item| version.is_none_or(|version| item.version == version))
             .ok_or(Error::MissingArtifact)
     }
 
     fn artifact_at_or_before(
-        &self,
+        db: &Connection,
         issue: &str,
         name: &str,
         version: i64,
     ) -> Result<Option<Version>> {
-        Ok(self
-            .db
+        Ok(db
             .prepare_cached(REVISIONS)?
             .query_row(params![issue, name, version, 1], version_metadata)
             .optional()?)
@@ -103,16 +100,14 @@ impl Store {
         issue: impl Into<issues::OwnerIssueOperand<'a>>,
         query: Result<ListNames>,
     ) -> Result<NamePage> {
-        self.work_project(key, project)?;
+        let (tx, issue) = self.artifact_read_scope(key, project, issue)?;
         let query = query?;
         if let Some(after) = &query.after {
             check_name(after)?;
         }
-        let issue = issue.into().resolve(&self.db, project)?;
-        issues::require_project_issue(&self.db, project.unwrap_or(agent_work::PROJECT), &issue)?;
 
         // Seek to each next name without walking the preceding name's versions.
-        let mut seek = self.db.prepare_cached(NEXT_NAME)?;
+        let mut seek = tx.prepare_cached(NEXT_NAME)?;
         let start = query.after.as_deref().unwrap_or("");
         let mut items: Vec<ArtifactName> = Vec::with_capacity(PAGE_SIZE);
         let next_after = loop {
@@ -123,8 +118,7 @@ impl Store {
             if items.len() == PAGE_SIZE {
                 break Some(after.to_owned());
             }
-            let current = self
-                .artifact_at_or_before(&issue, &name, i64::MAX)?
+            let current = Self::artifact_at_or_before(&tx, &issue, &name, i64::MAX)?
                 .ok_or(Error::MissingArtifact)?;
             items.push(ArtifactName { name, current });
         };
@@ -138,20 +132,16 @@ impl Store {
         issue: impl Into<issues::OwnerIssueOperand<'a>>,
         query: Result<ShowVersions>,
     ) -> Result<VersionPage> {
-        self.work_project(key, project)?;
+        let (tx, issue) = self.artifact_read_scope(key, project, issue)?;
         let ShowVersions { name, before } = query?;
         check_name(&name)?;
         if before.is_some_and(|version| version < 1) {
             return Err(Error::Invalid("before must be a positive artifact version"));
         }
-        let issue = issue.into().resolve(&self.db, project)?;
-        issues::require_project_issue(&self.db, project.unwrap_or(agent_work::PROJECT), &issue)?;
-        let current = self
-            .artifact_at_or_before(&issue, &name, i64::MAX)?
+        let current = Self::artifact_at_or_before(&tx, &issue, &name, i64::MAX)?
             .ok_or(Error::MissingArtifact)?;
         let upper_bound = before.unwrap_or(current.version).min(current.version) - 1;
-        let mut history = self
-            .db
+        let mut history = tx
             .prepare_cached(REVISIONS)?
             .query_map(
                 params![issue, name, upper_bound, PAGE_SIZE + 1],
@@ -168,7 +158,7 @@ impl Store {
             let manifest = if metadata.kind.is_blob() {
                 None
             } else {
-                Some(folders::manifest(&self.db, &issue, &metadata.version_id)?)
+                Some(folders::manifest(&tx, &issue, &metadata.version_id)?)
             };
             Ok(ArtifactRevision { metadata, manifest })
         };

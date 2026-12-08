@@ -69,7 +69,24 @@ shunt --instance work integration grant revoke ci --base-version "$grant_version
 | `direct-move` | Move an issue between active states or workflows without taking a configured transition (`issue move`). |
 | `manage-context` | Read and write project-scoped launch context items (`context`). Excludes instance-wide shared items. |
 | `manage-journals` | Read, append, and rewrite project state journals (`journal`). |
+| `read-projects` | List granted projects and inspect their default workflow, pause, and archive settings. |
+| `read-issues` | List and inspect shared issues, labels, comments, and retained comment revisions. Relations omit endpoints or resolution paths outside the grant. |
+| `read-artifacts` | List attachments, inspect retained versions, and retrieve their exact stored contents. |
 | `review-proposals` | Approve or reject quarantined issues created by agents (`issue approve`, `issue reject`). |
+
+### Read shared work
+
+Use the usual project-qualified commands. These capabilities are independent and do not require an issue to be routed to the integration.
+
+```sh
+shunt --instance work project list
+shunt --project work/ops project show
+shunt issue show work/ops/42
+shunt issue comments work/ops/42
+shunt artifact get work/ops/42 proof --version 2 --out proof
+```
+
+The shared issue view does not include execution details, private activity, or artifact evidence. Use the routed actions endpoint for the existing action and evidence preflight. Artifact downloads read stored contents only and do not fetch external URLs. Every request, including each folder member download, checks the current credential and grant. Reads remain available for archived projects while the grant remains active. None of the read capabilities authorizes a change.
 
 ## 3. Follow routed work
 

@@ -576,6 +576,9 @@ CREATE TABLE external_project_grants (
     review_proposals INTEGER NOT NULL DEFAULT 0 CHECK(review_proposals IN (0,1) AND (scope<>'revoked' OR NOT review_proposals)),
     edit_context INTEGER NOT NULL DEFAULT 0 CHECK(edit_context IN (0,1) AND (scope<>'revoked' OR NOT edit_context)),
     edit_journal INTEGER NOT NULL DEFAULT 0 CHECK(edit_journal IN (0,1) AND (scope<>'revoked' OR NOT edit_journal)),
+    read_projects INTEGER NOT NULL DEFAULT 0 CHECK(read_projects IN (0,1) AND (scope<>'revoked' OR NOT read_projects)),
+    read_issues INTEGER NOT NULL DEFAULT 0 CHECK(read_issues IN (0,1) AND (scope<>'revoked' OR NOT read_issues)),
+    read_artifacts INTEGER NOT NULL DEFAULT 0 CHECK(read_artifacts IN (0,1) AND (scope<>'revoked' OR NOT read_artifacts)),
     PRIMARY KEY(integration_id,generation)
 ) STRICT;
 

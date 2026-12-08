@@ -28,7 +28,17 @@ impl Store {
         reference: &str,
     ) -> Result<Labels> {
         let tx = self.db.transaction()?;
-        execution_access::direct_principal(&tx, &self.keys, key)?;
+        if crate::api_key::Kind::of(key) == Some(crate::api_key::Kind::Integration) {
+            external_project_grants::read_project_grant(
+                &tx,
+                &self.keys,
+                key,
+                project,
+                crate::integration_grant::Capability::ReadIssues,
+            )?;
+        } else {
+            execution_access::direct_principal(&tx, &self.keys, key)?;
+        }
         let issue = issues::resolve_project_path_issue(&tx, project, reference)?.to_string();
         Ok(Labels {
             version: comments::issue_version(&tx, &issue)?,

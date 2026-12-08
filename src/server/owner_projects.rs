@@ -121,6 +121,12 @@ async fn detail(
     if project == crate::store::AUTO_PROJECT_ID {
         return Err(ApiError::Domain(Error::Unauthorized));
     }
+    if Kind::of(&key) == Some(Kind::Integration) {
+        let view = app
+            .db(move |db| db.show_project_issue_for_integration(&key, &project, &reference))
+            .await?;
+        return Ok(Json(view).into_response());
+    }
     let view = app
         .db(move |db| db.show_project_issue(&key, &project, &reference))
         .await?;
