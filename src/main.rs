@@ -542,6 +542,60 @@ fn path() -> OsString {
     std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into())
 }
 
+fn command_instance(
+    command: &Command,
+    explicit: Option<deployment::Id>,
+) -> Result<Option<deployment::Id>> {
+    if explicit.is_some() {
+        return Ok(explicit);
+    }
+    let name = match command {
+        Command::Project {
+            command: project_pause::Command::List { .. },
+        } => "project list",
+        Command::Workflow {
+            command:
+                Workflow::Definition {
+                    command: WorkflowDefinitionCommand::Show { .. },
+                },
+        } => "workflow definition show",
+        Command::Agent {
+            command: agent_cli::Command::List | agent_cli::Command::History { .. },
+        } => "agent list/history",
+        Command::Member {
+            command: member_enrollment::Command::List,
+        } => "member list",
+        Command::Integration {
+            command:
+                integration_grant::Command::Key {
+                    command: integration_key::Command::Show { .. },
+                }
+                | integration_grant::Command::Grant {
+                    command: integration_grant::Grant::Show { .. },
+                },
+        } => "integration key/grant show",
+        Command::Integration { .. }
+        | Command::Member {
+            command:
+                member_enrollment::Command::Grant { .. } | member_enrollment::Command::Revoke { .. },
+        }
+        | Command::Restore {
+            command: Restore::Activate { .. },
+        }
+        | Command::Agent {
+            command: agent_cli::Command::Cancel { .. },
+        }
+        | Command::Workflow {
+            command: Workflow::Definition { .. },
+        } => anyhow::bail!("select an instance with --instance or SHUNT_INSTANCE"),
+        _ => return Ok(None),
+    };
+    let project = issue_reference::selected_project(None).with_context(|| {
+        format!("{name} requires --instance, SHUNT_INSTANCE, or SHUNT_PROJECT=instance/project")
+    })?;
+    Ok(Some(issue_reference::qualified_project(&project)?.0))
+}
+
 fn main() -> Result<()> {
     if std::env::args_os()
         .nth(1)
@@ -605,21 +659,7 @@ fn main() -> Result<()> {
             ),
         "--project is supported only by context, journal, artifacts, usage export, issue list/label/create/show/watch/actions/transition/move/approve/reject/comment-edit/comment-history, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
     );
-    let instance = match (&cli.command, cli.instance) {
-        (
-            Command::Project {
-                command: project_pause::Command::List { .. },
-            },
-            None,
-        ) => {
-            let project = issue_reference::selected_project(None).context(
-                "project list requires --instance, SHUNT_INSTANCE, or SHUNT_PROJECT=instance/project",
-            )?;
-            Some(issue_reference::qualified_project(&project)?.0)
-        }
-        (_, instance) => instance,
-    };
-    client::select_instance(instance)?;
+    client::select_instance(command_instance(&cli.command, cli.instance)?)?;
     let configured_server = std::env::var_os(client::SERVER_ENV);
     let server = || {
         configured_server
