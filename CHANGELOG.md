@@ -1,5 +1,55 @@
 # Changelog
 
+## [0.3.0](https://github.com/dstoc/shunt/compare/v0.2.3...v0.3.0) (2026-12-07)
+
+
+### ⚠ BREAKING CHANGES
+
+* **issue:** add titles and descriptions ([#240](https://github.com/dstoc/shunt/issues/240))
+* **issue:** simplify issue creation ([#239](https://github.com/dstoc/shunt/issues/239))
+
+### Features
+
+* add shared membership and personal runner consent ([#259](https://github.com/dstoc/shunt/issues/259)) ([cfeaddc](https://github.com/dstoc/shunt/commit/cfeaddce30223ac8cd04d1c7d0171aeac957e65d))
+* **agent:** preserve launch harness and runner attribution ([#295](https://github.com/dstoc/shunt/issues/295)) ([ee65156](https://github.com/dstoc/shunt/commit/ee6515624fabf9f7018bd898df8c0a3adb17d703))
+* **api:** read issues by project and number ([#246](https://github.com/dstoc/shunt/issues/246)) ([9857986](https://github.com/dstoc/shunt/commit/98579866dcddee91017867443071c38d6939cbde))
+* **artifact:** unify issue artifact commands and number versions ([#244](https://github.com/dstoc/shunt/issues/244)) ([7aeb743](https://github.com/dstoc/shunt/commit/7aeb743cdd959ec00f103cbd693c5f31123fa3c7))
+* authorize scoped external direct moves ([#264](https://github.com/dstoc/shunt/issues/264)) ([b28f8da](https://github.com/dstoc/shunt/commit/b28f8dadec4f53178a7fafc82e6370672dda89b1))
+* grant integrations project context and journal access ([#275](https://github.com/dstoc/shunt/issues/275)) ([735c4fc](https://github.com/dstoc/shunt/commit/735c4fcfc704cd7d5f2ab51aeb1dc64aae176f3f))
+* grant scoped integration issue creation ([#268](https://github.com/dstoc/shunt/issues/268)) ([25ff725](https://github.com/dstoc/shunt/commit/25ff725988d01e6db4faae82d91f7264436b1b41))
+* grant scoped integration proposal review ([#271](https://github.com/dstoc/shunt/issues/271)) ([1633ebb](https://github.com/dstoc/shunt/commit/1633ebbeb98c53c679fa32b5cda2025ce9e3e22e))
+* host multiple Shunt instances in one local deployment ([#274](https://github.com/dstoc/shunt/issues/274)) ([90acee8](https://github.com/dstoc/shunt/commit/90acee868dfea4c83b4b822c3ddcc65369a4be9f))
+* **issue:** add titles and descriptions ([#240](https://github.com/dstoc/shunt/issues/240)) ([ba1d23e](https://github.com/dstoc/shunt/commit/ba1d23e142a94209a527a0cfe8345ce46c16dd8f))
+* **issue:** choose a workflow at creation ([#279](https://github.com/dstoc/shunt/issues/279)) ([0457ea9](https://github.com/dstoc/shunt/commit/0457ea99da6bbd16e900d225fbe2e3b1d71e6292))
+* **issue:** enable human-routed workflow actions ([#281](https://github.com/dstoc/shunt/issues/281)) ([b9a95fc](https://github.com/dstoc/shunt/commit/b9a95fc830fc6c1f2327645411b46f929baa3e43))
+* **issue:** let authors edit comments with history ([#286](https://github.com/dstoc/shunt/issues/286)) ([a0ebf0a](https://github.com/dstoc/shunt/commit/a0ebf0a4d45d9a56af6ed77b597e86e9d7713e89))
+* **issue:** manage labels for routing ([#285](https://github.com/dstoc/shunt/issues/285)) ([6fb9891](https://github.com/dstoc/shunt/commit/6fb9891ebc957418b34aaa28ee4593f8e9049a1a))
+* **issue:** park issues manually ([#237](https://github.com/dstoc/shunt/issues/237)) ([5a78c2c](https://github.com/dstoc/shunt/commit/5a78c2c9ef3a1645a576cd4c65ea75d51b3fadc1))
+* **issue:** reopen terminal issues in selected projects ([#288](https://github.com/dstoc/shunt/issues/288)) ([c430d57](https://github.com/dstoc/shunt/commit/c430d57b37434c54a172fc831ff5aa05c307e294))
+* **issue:** show effective status and routing ([#283](https://github.com/dstoc/shunt/issues/283)) ([e9323f9](https://github.com/dstoc/shunt/commit/e9323f99c98c8c389f1fe753bb3c3b5b3d4e9a3a))
+* **issue:** show routed integrations current PR evidence ([#289](https://github.com/dstoc/shunt/issues/289)) ([0db1ed5](https://github.com/dstoc/shunt/commit/0db1ed515e4982e4a990256a4db354032ab6351c))
+* **issue:** simplify issue creation ([#239](https://github.com/dstoc/shunt/issues/239)) ([5af9ff7](https://github.com/dstoc/shunt/commit/5af9ff731ed49c97b6c29fe4cc9d71d1207a2373))
+* **issue:** transition scoped integration issues from the CLI ([#292](https://github.com/dstoc/shunt/issues/292)) ([04486ca](https://github.com/dstoc/shunt/commit/04486caf85955fe8b7f167222cb0efad616c3c30))
+* **issue:** watch a single issue from an admitted run ([#284](https://github.com/dstoc/shunt/issues/284)) ([884cad9](https://github.com/dstoc/shunt/commit/884cad92a11a6b85a2fb4e937ae7e1cba859da1c))
+* **issue:** watch selected project issues as a member ([890dc3e](https://github.com/dstoc/shunt/commit/890dc3ebbbb1148339fd7d53bb7ed64e6139bb95))
+* list accessible Shunt instances ([#276](https://github.com/dstoc/shunt/issues/276)) ([b491035](https://github.com/dstoc/shunt/commit/b491035d67884ba274897eaeb3b15e967d1d3c75))
+* manage named member credentials ([#261](https://github.com/dstoc/shunt/issues/261)) ([019b145](https://github.com/dstoc/shunt/commit/019b145bb6df4eb648f884e8b8effc0cd719a65b))
+* record private runner activity ([#267](https://github.com/dstoc/shunt/issues/267)) ([dedd19b](https://github.com/dstoc/shunt/commit/dedd19bdc7516b676334f28d7211f0666199e2b3))
+* rotate and revoke runner credentials ([#260](https://github.com/dstoc/shunt/issues/260)) ([37c3634](https://github.com/dstoc/shunt/commit/37c36346be92e70a63faaa7f7b7c5b20aae3655b))
+* **runner:** configure harness profiles and executor wrappers ([c187293](https://github.com/dstoc/shunt/commit/c1872937a8f0ce62b7d5f6bfd34dacc174ca362c))
+* **runner:** honor reported launch backoff ([#294](https://github.com/dstoc/shunt/issues/294)) ([7926a51](https://github.com/dstoc/shunt/commit/7926a51e0de0900016781c304de90a00ba9210de))
+* **runner:** register a named runner ([#249](https://github.com/dstoc/shunt/issues/249)) ([73881b6](https://github.com/dstoc/shunt/commit/73881b6b195dbb980c7b0897d29a7586ec4b92ef))
+* **runner:** show active launch cooldown ([#296](https://github.com/dstoc/shunt/issues/296)) ([37a31b7](https://github.com/dstoc/shunt/commit/37a31b73eb978f70a66ab2c2c065603ff3c9b332))
+* **runner:** supervise multiple local agent profiles ([#257](https://github.com/dstoc/shunt/issues/257)) ([0ba14ea](https://github.com/dstoc/shunt/commit/0ba14ea92118178019edd1a7fc96321bdaba9690))
+* **runner:** support independent registered runners ([#258](https://github.com/dstoc/shunt/issues/258)) ([5bd31f2](https://github.com/dstoc/shunt/commit/5bd31f2851b7a8bd3d3f1ae956360ec601d022b6))
+* scope journal administration to projects ([#272](https://github.com/dstoc/shunt/issues/272)) ([b1f6aea](https://github.com/dstoc/shunt/commit/b1f6aeacf6eefaa9150d3b85b3afb77d11600250))
+* support named integration actors with scoped grants ([#262](https://github.com/dstoc/shunt/issues/262)) ([e756db9](https://github.com/dstoc/shunt/commit/e756db9a98b083a7a184d4ffe6e9bd4f8b4eb3c4))
+
+
+### Bug Fixes
+
+* **cli:** accept project issue references in run commands ([#241](https://github.com/dstoc/shunt/issues/241)) ([db1a62a](https://github.com/dstoc/shunt/commit/db1a62a1aa09bcc563475d2eb4310973a46a4dd9))
+
 ## [0.2.3](https://github.com/dstoc/shunt/compare/v0.2.2...v0.2.3) (2026-12-06)
 
 

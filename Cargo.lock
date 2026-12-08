@@ -1009,7 +1009,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "shunt"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1037,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "shunt-policy"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "regorus",
