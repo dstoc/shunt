@@ -1,4 +1,8 @@
+mod attachment;
 mod history;
+
+pub(crate) use attachment::AttachmentAuthority;
+pub(super) use attachment::Publisher;
 
 pub(crate) use history::verify_history;
 pub(super) use history::{ensure_new_upload_request, next_version};
@@ -11,49 +15,38 @@ use shunt::workflow_graph::ArtifactKind;
 fn publish_blob(
     tx: &Transaction<'_>,
     issue: &str,
-    publisher: Option<(&str, &str)>,
-    direct_actor: &str,
+    publisher: Publisher<'_>,
     body: Checked,
 ) -> Result<Receipt> {
     let meta = body.upload;
     let request = meta.request_id.to_string();
-    let (actor, run, claim) = publisher.map_or((direct_actor, None, None), |(run, claim)| {
-        (run, Some(run), Some(claim))
-    });
     let existing = tx
         .query_row(
-            "SELECT v.id,v.base_version,v.version,
-                a.kind IS 'artifact_published' AND a.issue_id IS v.issue
-                AND a.issue_version IS v.base_version+1
-                AND a.actor IS ?3 AND a.run_id IS ?4 AND a.claim_id IS ?5
-                AND v.name=?6 AND v.base_version=?7 AND v.sha256=?8
-                AND v.kind=?9 AND v.content_type IS ?10
-         FROM artifact_versions v LEFT JOIN activity a ON a.sequence=v.publication_sequence
-         WHERE v.issue=?1 AND v.request_id=?2",
+            "SELECT id,base_version,version,publication_sequence,
+                name=?3 AND base_version=?4 AND sha256=?5 AND kind=?6 AND content_type IS ?7
+             FROM artifact_versions WHERE issue=?1 AND request_id=?2",
             params![
                 issue,
                 request,
-                actor,
-                run,
-                claim,
                 meta.name,
                 meta.base_version,
                 body.digest,
                 meta.kind.as_str(),
-                meta.content_type,
+                meta.content_type
             ],
             |r| {
                 Ok((
                     r.get(0)?,
                     r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, bool>(3)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get::<_, bool>(4)?,
                 ))
             },
         )
         .optional()?;
-    if let Some((version_id, base, version, exact)) = existing {
-        if !exact {
+    if let Some((version_id, base, version, sequence, exact)) = existing {
+        if !exact || !publisher.matches_receipt(tx, issue, base, sequence)? {
             return Err(Error::Conflict(
                 "request ID already used for a different artifact upload",
             ));
@@ -64,7 +57,7 @@ fn publish_blob(
             issue_version: base + 1,
         });
     }
-    if publisher.is_none() {
+    if !matches!(publisher, Publisher::Run(..)) {
         project_archive::allow_issue_write(tx, issue)?;
     }
     let (current, entry): (i64, Option<i64>) = tx
@@ -87,15 +80,7 @@ fn publish_blob(
         "INSERT INTO artifact_blobs VALUES(?,?) ON CONFLICT(sha256) DO NOTHING",
         params![body.digest, &body.bytes[..]],
     )?;
-    tx.execute(
-        "UPDATE issues SET version=? WHERE id=?",
-        params![issue_version, issue],
-    )?;
-    match claim {
-        Some(claim) => agents::claim_event(tx, "artifact_published", claim)?,
-        None => event(tx, "artifact_published", actor, issue, None)?,
-    }
-    let sequence = tx.last_insert_rowid();
+    let sequence = publisher.record(tx, issue, issue_version)?;
     let version_id = Uuid::new_v4().to_string();
     tx.execute(
         "INSERT INTO artifact_versions(
@@ -140,9 +125,25 @@ impl Store {
         let tx = self.db.transaction()?;
         let issue = issue.into().resolve(&tx, selected)?;
         issues::require_project_issue(&tx, project, &issue)?;
-        let receipt = publish_blob(&tx, &issue, None, principal.id(), body)?;
+        let receipt = publish_blob(&tx, &issue, Publisher::Member(principal.id()), body)?;
         tx.commit()?;
         Ok(receipt)
+    }
+
+    pub(crate) fn publish_integration_artifact(
+        &mut self,
+        key: &str,
+        preflight: AttachmentAuthority,
+        body: Checked,
+    ) -> Result<Receipt> {
+        self.with_integration_attachment(key, preflight, |tx, authority| {
+            publish_blob(
+                tx,
+                &authority.issue(),
+                Publisher::Integration(authority),
+                body,
+            )
+        })
     }
 
     #[cfg(test)]
@@ -180,7 +181,7 @@ impl Store {
             let claim = agents::live_claim_for_issue(tx, run, &issue)?;
             restore::allow_work(tx)?;
             project_archive::allow_issue_write(tx, &issue)?;
-            publish_blob(tx, &issue, Some((run, &claim)), run, body)
+            publish_blob(tx, &issue, Publisher::Run(run, &claim), body)
         })
     }
 

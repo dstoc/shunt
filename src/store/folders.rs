@@ -1,6 +1,7 @@
 use super::*;
 use crate::artifacts::Receipt;
 use crate::artifacts::folder::{CheckedFolder, Entry, MAX_FILES, Publish, manifest_digest};
+use artifacts::{AttachmentAuthority, Publisher};
 
 impl Store {
     pub fn publish_folder<'a>(
@@ -13,100 +14,35 @@ impl Store {
     ) -> Result<Receipt> {
         let selected = project;
         let (project, principal) = self.work_project(key, selected)?;
-        let hash = folder.digest();
         let tx = self.db.transaction()?;
         let issue = issue.into().resolve(&tx, selected)?;
         issues::require_project_issue(&tx, project, &issue)?;
-        let request_id = publish.request_id.to_string();
-        let previous = tx
-            .query_row(
-                "SELECT f.id,f.name,f.base_version,f.manifest_sha256,f.version,
-                 EXISTS(SELECT 1 FROM activity a WHERE a.issue_id=f.issue
-                    AND a.kind='artifact_published' AND a.issue_version=f.base_version+1
-                    AND a.run_id IS NULL AND a.claim_id IS NULL AND a.actor=?3)
-                 FROM artifact_folders f WHERE f.issue=?1 AND f.request_id=?2",
-                params![issue, request_id, principal.id()],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, Vec<u8>>(3)?,
-                        row.get(4)?,
-                        row.get::<_, bool>(5)?,
-                    ))
-                },
-            )
-            .optional()?;
-        if let Some((version_id, name, base, previous_hash, version, actor_matches)) = previous {
-            if !actor_matches
-                || name != publish.name
-                || base != publish.base_version
-                || previous_hash != hash
-            {
-                return Err(Error::Conflict(
-                    "request ID already used for a different folder upload",
-                ));
-            }
-            return Ok(Receipt {
-                version_id,
-                version,
-                issue_version: base + 1,
-            });
-        }
-
-        project_archive::allow_issue_write(&tx, &issue)?;
-        let (base, entry): (i64, Option<i64>) = tx
-            .query_row(
-                "SELECT version,state_entry_version FROM issues WHERE id=?",
-                [&issue],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
-            .ok_or(Error::Missing)?;
-        if base != publish.base_version {
-            return Err(Error::Conflict("stale artifact base version"));
-        }
-        let issue_version = base
-            .checked_add(1)
-            .ok_or(Error::Conflict("issue version exhausted"))?;
-        artifacts::ensure_new_upload_request(&tx, &issue, &request_id)?;
-        let version = artifacts::next_version(&tx, &issue, &publish.name)?;
-        let version_id = Uuid::new_v4().to_string();
-        tx.execute(
-            "INSERT INTO artifact_folders(id,issue,name,request_id,base_version,state_entry_version,manifest_sha256,version)
-             VALUES(?,?,?,?,?,?,?,?)",
-            params![
-                version_id,
-                issue,
-                publish.name,
-                request_id,
-                base,
-                entry,
-                hash,
-                version,
-            ],
+        let receipt = publish_in(
+            &tx,
+            &issue,
+            Publisher::Member(principal.id()),
+            publish,
+            folder,
         )?;
-        for file in folder.files {
-            tx.execute(
-                "INSERT INTO artifact_blobs VALUES(?,?) ON CONFLICT(sha256) DO NOTHING",
-                params![file.digest, file.content],
-            )?;
-            tx.execute(
-                "INSERT INTO artifact_folder_members VALUES(?,?,?,?)",
-                params![version_id, file.entry.path, file.entry.bytes, file.digest],
-            )?;
-        }
-        tx.execute(
-            "UPDATE issues SET version=? WHERE id=?",
-            params![issue_version, issue],
-        )?;
-        event(&tx, "artifact_published", principal.id(), &issue, None)?;
         tx.commit()?;
-        Ok(Receipt {
-            version_id,
-            version,
-            issue_version,
+        Ok(receipt)
+    }
+
+    pub(crate) fn publish_integration_folder(
+        &mut self,
+        key: &str,
+        preflight: AttachmentAuthority,
+        publish: Publish,
+        folder: CheckedFolder,
+    ) -> Result<Receipt> {
+        self.with_integration_attachment(key, preflight, |tx, authority| {
+            publish_in(
+                tx,
+                &authority.issue(),
+                Publisher::Integration(authority),
+                publish,
+                folder,
+            )
         })
     }
 
@@ -166,6 +102,86 @@ impl Store {
         .optional()?
         .ok_or(Error::MissingArtifact)
     }
+}
+
+fn publish_in(
+    tx: &Transaction<'_>,
+    issue: &str,
+    publisher: Publisher<'_>,
+    publish: Publish,
+    folder: CheckedFolder,
+) -> Result<Receipt> {
+    let hash = folder.digest();
+    let request_id = publish.request_id.to_string();
+    let previous = tx
+        .query_row(
+            "SELECT id,base_version,version,publication_sequence,
+                    name=?3 AND base_version=?4 AND manifest_sha256=?5
+             FROM artifact_folders WHERE issue=?1 AND request_id=?2",
+            params![issue, request_id, publish.name, publish.base_version, hash],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get::<_, bool>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((version_id, base, version, sequence, exact)) = previous {
+        if !exact || !publisher.matches_receipt(tx, issue, base, sequence)? {
+            return Err(Error::Conflict(
+                "request ID already used for a different folder upload",
+            ));
+        }
+        return Ok(Receipt {
+            version_id,
+            version,
+            issue_version: base + 1,
+        });
+    }
+
+    project_archive::allow_issue_write(tx, issue)?;
+    let (base, entry): (i64, Option<i64>) = tx
+        .query_row(
+            "SELECT version,state_entry_version FROM issues WHERE id=?",
+            [issue],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or(Error::Missing)?;
+    if base != publish.base_version {
+        return Err(Error::Conflict("stale artifact base version"));
+    }
+    let issue_version = base
+        .checked_add(1)
+        .ok_or(Error::Conflict("issue version exhausted"))?;
+    artifacts::ensure_new_upload_request(tx, issue, &request_id)?;
+    let version = artifacts::next_version(tx, issue, &publish.name)?;
+    let version_id = Uuid::new_v4().to_string();
+    let sequence = publisher.record(tx, issue, issue_version)?;
+    tx.execute(
+        "INSERT INTO artifact_folders(id,issue,name,request_id,base_version,state_entry_version,manifest_sha256,version,publication_sequence)
+         VALUES(?,?,?,?,?,?,?,?,?)",
+        params![version_id, issue, publish.name, request_id, base, entry, hash, version, sequence],
+    )?;
+    for file in folder.files {
+        tx.execute(
+            "INSERT INTO artifact_blobs VALUES(?,?) ON CONFLICT(sha256) DO NOTHING",
+            params![file.digest, file.content],
+        )?;
+        tx.execute(
+            "INSERT INTO artifact_folder_members VALUES(?,?,?,?)",
+            params![version_id, file.entry.path, file.entry.bytes, file.digest],
+        )?;
+    }
+    Ok(Receipt {
+        version_id,
+        version,
+        issue_version,
+    })
 }
 
 pub(super) fn manifest(db: &Connection, issue: &str, version: &str) -> Result<Vec<Entry>> {

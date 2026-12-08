@@ -1,27 +1,35 @@
 use super::*;
 use crate::artifacts::Receipt;
 use crate::artifacts::folder::{CheckedFolder, Entry, Publish};
+use axum::{
+    extract::{FromRequest, Request},
+    response::ErrorResponse,
+};
 
 pub(super) async fn upload(
     State(app): State<App>,
     Path(path): Path<issues::OwnerIssuePath>,
     Query(publish): Query<Publish>,
     headers: HeaderMap,
-    bytes: axum::body::Bytes,
-) -> Result<Json<Receipt>, ApiError> {
+    body: Request,
+) -> Result<Json<Receipt>, ErrorResponse> {
     let key = bearer(&headers)?;
+    let preflight =
+        artifacts::preflight_attachment(&app, &key, path.project.as_deref(), &path.id).await?;
     publish.validate().map_err(ApiError::Domain)?;
+    let bytes = axum::body::Bytes::from_request(body, &()).await?;
     let folder = CheckedFolder::validate(&bytes)
         .map_err(|_| ApiError::Domain(Error::Invalid("invalid folder manifest or content")))?;
     Ok(Json(
-        app.change(move |db| {
-            db.publish_folder(
+        app.change(move |db| match preflight {
+            Some(scope) => db.publish_integration_folder(&key, scope, publish, folder),
+            None => db.publish_folder(
                 &key,
                 path.project.as_deref(),
                 path.id.as_str(),
                 publish,
                 folder,
-            )
+            ),
         })
         .await?,
     ))

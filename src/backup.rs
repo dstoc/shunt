@@ -115,7 +115,7 @@ pub(crate) fn validate(db: &Connection, reference: &Connection) -> Result<Report
     verify_persisted_runs(db)?;
     crate::store::issue_labels::verify(db)?;
     crate::store::issue_parking::verify(db)?;
-    record_activity::verify_file_publications(db)?;
+    record_activity::verify_artifact_publications(db)?;
     record_activity::verify_comments(db)?;
     record_activity::verify_pending_cancellations(db)?;
     record_activity::verify_context_and_journals(db)?;

@@ -595,6 +595,7 @@ CREATE TABLE external_project_grants (
     manage_routing_policy INTEGER NOT NULL DEFAULT 0 CHECK(manage_routing_policy IN (0,1) AND (scope<>'revoked' OR NOT manage_routing_policy)),
     edit_issue_relations INTEGER NOT NULL DEFAULT 0 CHECK(edit_issue_relations IN (0,1) AND (scope<>'revoked' OR NOT edit_issue_relations)),
     park_issue INTEGER NOT NULL DEFAULT 0 CHECK(park_issue IN (0,1) AND (scope<>'revoked' OR NOT park_issue)),
+    attach_artifacts INTEGER NOT NULL DEFAULT 0 CHECK(attach_artifacts IN (0,1) AND (scope<>'revoked' OR NOT attach_artifacts)),
     PRIMARY KEY(integration_id,generation)
 ) STRICT;
 
@@ -804,6 +805,8 @@ CREATE TABLE artifact_folders (
     state_entry_version INTEGER,
     manifest_sha256 BLOB NOT NULL CHECK(length(manifest_sha256)=32),
     version INTEGER NOT NULL CHECK(version>0),
+    publication_sequence INTEGER UNIQUE REFERENCES activity(sequence),
+    CHECK ((request_id IS NULL) = (publication_sequence IS NULL)),
     UNIQUE(issue,request_id),
     UNIQUE(issue,name,base_version),
     UNIQUE(issue,name,version)
