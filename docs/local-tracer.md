@@ -508,24 +508,6 @@ SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" SHUNT_PROJECT=work/default "$bin" 
 
 Resume clears that issue's strikes, advances its version once, and records `issue_retry_resumed`. The issue keeps its workflow entry and returns to ordinary routing and pickup checks. Resolve open prerequisites before resuming. Resume uses `POST /v1/projects/{project}/issues/{id}/resume` for selected projects. A stale version or a restore hold returns HTTP 409. A stale version on the project-qualified path tells you where to fetch that exact issue. After a lost response, read the current issue and its activity before attempting another resume.
 
-## Configure project agent pairs
-
-A fresh named instance enables `local-command` with effort `fixed` for the `default` project's Starter Implement state. Other project and state combinations require an explicit setting. A missing setting holds fresh pickup as unconfigured. An empty pair list disables pickup for that state. Without a TOML configuration file, the local command runner offers only the fixed pair.
-
-Use the direct-user key. Find the default workflow with `shunt --project "$project" project show`, then read its state UUIDs with `shunt --instance work workflow definition show "$workflow_id"`. Set `project` to an `instance/project` reference such as `work/ops`. If you omit `--project`, set `SHUNT_PROJECT`. This example starts with an unconfigured state.
-
-```bash
-shunt --project "$project" project agent-pairs "$state_id"
-shunt --project "$project" project set-agent-pairs "$state_id" --base-revision 0 \
-  --pair local-command fixed
-```
-
-Both commands return JSON. An unconfigured state has `revision: 0` and `pairs: null`. Pass the observed setting revision to `--base-revision`. Repeat `--pair MODEL EFFORT` to replace the setting with several pairs, or use `--clear` without any pairs to write `pairs: []`.
-
-The HTTP equivalents are `GET` and `PUT /v1/projects/{project}/states/{state}/agent-pairs`. The PUT body contains `base_revision` and a `pairs` array of model and effort objects.
-
-A stale revision returns HTTP 409. Read the setting again before retrying a changed write. A change affects fresh launches and claims. Existing claims can finish. If a pair is withdrawn before admission, the pending reservation still holds the slot until cancellation or expiry. An admitted execution retains its existing stop obligation. A restored instance holds these writes until owner activation.
-
 ## Declare capacity and launch an agent
 
 For multiple commands, start one daemon with `shunt runner --config runner.toml`. Each profile declares the harness and the model and effort pairs its command can run. The daemon uses one registered runner key and one connection. Example:
@@ -577,6 +559,9 @@ The trusted command receives the launch JSON on stdin and a run-scoped credentia
 ## Instance routing policy
 
 Use the direct user key to read or replace the current policy at `/v1/policy`. The tracer installs a Rego destination with `package shunt.routing`. Ready issues show `hold_reason: "missing_policy"` until a program is installed. Invalid or undefined destinations also leave issues held. Inspect the issue with `issue show`. An owner can still read and edit issues while routing is held.
+
+Return a nonempty ordered `pairs` list with each agent destination. Shunt uses the first routed pair available on the requesting runner. Match `input.project.id` and `input.state.id` to control a particular queue. To disable agent pickup for those issues, withhold the agent destination. A route edit affects fresh launches and claims, not committed claims or exact replays. A pending reservation still holds the slot until cancellation or expiry; an admitted execution also retains its verified-stop obligation.
+
 
 A successful replacement returns its revision and source. HTTP 409 means the base revision is stale. Read the current policy and reconsider the edit. Rejected source returns HTTP 422 and preserves the installed policy. After an interrupted response, read the installed revision and source before retrying. The [destination language reference](../policy/README.md#destination-routing) describes the evaluator.
 
@@ -813,6 +798,6 @@ A pause holds new agent work. Existing claims can finish, and authorized actor a
 
 Pause pickup first. Use `shunt --project INSTANCE/PROJECT project show` to read `archived` and `archive_revision`. Run `shunt --project INSTANCE/PROJECT project archive --base-revision N` with that archive revision. Archive refuses while the project has a pending reservation, live claim, running agent, or unresolved verified-stop hold. Let the existing run finish or cancel it explicitly with `shunt --instance work agent cancel RUN`. For an admitted run, wait for its supervising runner to verify stop. Omitting `--project` uses `SHUNT_PROJECT`.
 
-Archived projects remain readable, including their agent-pair settings. They accept no fresh work or project writes, including changes to agent-pair settings. Run `shunt --project INSTANCE/PROJECT project unarchive --base-revision N` with the current archive revision to restore writes. Pickup stays paused. To resume pickup, run `shunt --project INSTANCE/PROJECT project resume --base-revision N` with the pickup `revision` from `project show`.
+Archived projects remain readable. They accept no fresh work or project writes. Run `shunt --project INSTANCE/PROJECT project unarchive --base-revision N` with the current archive revision to restore writes. Pickup stays paused. To resume pickup, run `shunt --project INSTANCE/PROJECT project resume --base-revision N` with the pickup `revision` from `project show`.
 
 The HTTP update uses `PUT /v1/projects/{project_id}/archive` with `base_revision` and `archived`. An exact retry of a committed change returns the current project status without repeating the update.

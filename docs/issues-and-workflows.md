@@ -25,7 +25,7 @@ Where a write takes a base version, use the version you observed. If Shunt repor
 
 ## Understand an issue's status
 
-In `issue show`, `workflow_state` is the workflow state UUID. `effective_status` describes whether the issue is ready, blocked, parked, or otherwise outside normal pickup. `route` shows the current destination, or why routing is held or ineligible. `pickup_hold_reason` can report a separate operational hold, such as a paused project, unavailable repository, no routed pair allowed by the state (`agent_pair_not_allowed`), or no matching free runner slot (`agent_pair_unavailable`). A ready issue is not necessarily assigned to an agent.
+In `issue show`, `workflow_state` is the workflow state UUID. `effective_status` describes whether the issue is ready, blocked, parked, or otherwise outside normal pickup. `route` shows the current destination, or why routing is held or ineligible. `pickup_hold_reason` can report a separate operational hold, such as a paused project, unavailable repository, or no free runner slot matching a routed pair (`agent_pair_unavailable`). A ready issue is not necessarily assigned to an agent.
 
 Use `issue park ISSUE --base-version VERSION` to prevent pickup, and `issue resume ISSUE --base-version VERSION` to resume either a manually parked issue or one parked after repeated stalls. A parked issue leaves both the agent and external actor queues. Manual parking revokes any claim on that issue without adding a strike. It does not change the workflow state or cancel the rest of the run. Resume does not bypass blockers, routing, or project pause. See [project and runner controls](runner-activity.md#control-pickup-and-stop-work) to stop work already in progress.
 

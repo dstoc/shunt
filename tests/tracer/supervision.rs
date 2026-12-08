@@ -467,23 +467,6 @@ destination := {"kind":"agent","pairs":[{"model":"fixture-b","effort":"low"}]} i
 destination := {"kind":"agent","pairs":[{"model":"fixture-a","effort":"high"},{"model":"fixture-b","effort":"low"}]} if input.issue.task == "parallel issue 3"
 "#,
     );
-    let a = json!({"model":"fixture-a","effort":"high"});
-    let b = json!({"model":"fixture-b","effort":"low"});
-    let set_pairs = |revision, pairs| {
-        http()
-            .put(format!(
-                "{}/v1/projects/default/states/{}/agent-pairs",
-                instance.url,
-                WorkflowStateId::IMPLEMENT.as_str()
-            ))
-            .bearer_auth(&instance.owner)
-            .json(&json!({"base_revision":revision,"pairs":pairs}))
-            .send()
-            .unwrap()
-            .error_for_status()
-            .unwrap();
-    };
-    set_pairs(1, vec![a.clone(), b.clone()]);
     let issues: Vec<_> = (1..=3)
         .map(|n| named_new_issue(&instance, &format!("parallel issue {n}")))
         .collect();
@@ -637,7 +620,14 @@ destination := {"kind":"agent","pairs":[{"model":"fixture-a","effort":"high"},{"
     wrong_stop.error_for_status().unwrap();
     assert_eq!(instance.history(&second[0])["stop_pending"], true);
 
-    set_pairs(2, vec![b]);
+    // The policy withdrawal fences new claims without cancelling the live one.
+    instance.set_policy(
+        3,
+        r#"package shunt.routing
+destination := {"kind":"any_user"} if input.issue.task == "parallel issue 1"
+destination := {"kind":"agent","pairs":[{"model":"fixture-b","effort":"low"}]} if input.issue.task != "parallel issue 1"
+"#,
+    );
     fs::write(root.join("release-fixture-a"), "").unwrap();
     wait_until_named("withdrawn profile finished its old claim", || {
         settled(&instance, &first[0])

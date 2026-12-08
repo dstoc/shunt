@@ -155,20 +155,6 @@ fn activation_declaration(workflow: &str) -> Value {
     .unwrap()
 }
 
-fn configure_build(instance: &deployment::NamedInstance) {
-    http()
-        .put(format!(
-            "{}/v1/projects/default/states/{BUILD}/agent-pairs",
-            instance.url
-        ))
-        .bearer_auth(&instance.owner)
-        .json(&json!({"base_revision":0,"pairs":[shunt::protocol::FIXED_CHOICE]}))
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-}
-
 fn scoped_availability(
     instance: &deployment::NamedInstance,
     workflow: &str,
@@ -222,7 +208,6 @@ fn local_command_decomposes_then_owner_activates_and_actor_accepts() {
     let url = &instance.url;
     let origin = &instance.origin;
     let owner = &instance.owner;
-    configure_build(&instance);
     instance.set_policy(2,
         &format!(
             r#"package shunt.routing
@@ -393,7 +378,6 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
     let starter = instance.default_scope();
     let graph = instance.install_default_workflow(serde_json::from_str(DEFINITION).unwrap());
     let workflow = graph["id"].as_str().unwrap();
-    configure_build(&instance);
     let actor = named_actor(&instance, root.path());
     let url = &instance.url;
     let origin = &instance.origin;
@@ -744,7 +728,6 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     )
     .error_for_status()
     .unwrap();
-    configure_build(&instance);
     let launch = |instance: &deployment::NamedInstance| {
         let mut stream = scoped_availability(instance, workflow, WAIT);
         let offer = frame(&mut stream);

@@ -653,11 +653,9 @@ fn main() -> Result<()> {
                             | project_pause::Command::Archive { .. }
                             | project_pause::Command::Unarchive { .. }
                             | project_pause::Command::SetDefaultWorkflow { .. }
-                            | project_pause::Command::AgentPairs { .. }
-                            | project_pause::Command::SetAgentPairs { .. }
                     }
             ),
-        "--project is supported only by context, journal, artifacts, usage export, issue list/label/create/show/watch/actions/transition/move/approve/reject/comment-edit/comment-history, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
+        "--project is supported only by context, journal, artifacts, usage export, issue list/label/create/show/watch/actions/transition/move/approve/reject/comment-edit/comment-history, and project show/pause/resume/archive/unarchive/set-default-workflow"
     );
     client::select_instance(command_instance(&cli.command, cli.instance)?)?;
     let configured_server = std::env::var_os(client::SERVER_ENV);

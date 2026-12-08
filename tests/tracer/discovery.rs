@@ -727,16 +727,6 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
         );
     };
     check_actor(url, actor_key.as_str());
-    http()
-        .put(format!(
-            "{url}/v1/projects/default/states/{QUEUE_INITIAL}/agent-pairs"
-        ))
-        .bearer_auth(&instance.owner)
-        .json(&json!({"base_revision":0,"pairs":[shunt::protocol::FIXED_CHOICE]}))
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
     select_fixture_workflow_as(url, &instance.owner, "default", workflow);
     let own_agent = instance.issue(&["create", "--title", "default agent"]);
     activity::stop_activity_server(server);
@@ -1354,14 +1344,6 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     assert_eq!(label["name"], "auto");
     // A display name cannot shadow an existing canonical ID.
     assert_eq!(create_project("other", "ops").status(), 409);
-    http()
-        .put(format!("{project_path}/ops/states/{state}/agent-pairs"))
-        .bearer_auth(instance.owner.as_str())
-        .json(&json!({"base_revision":0,"pairs":[shunt::protocol::FIXED_CHOICE]}))
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
     let first = deployment::success(instance.cli().args([
         "--project",
         "work/ops",

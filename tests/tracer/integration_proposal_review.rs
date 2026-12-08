@@ -1,6 +1,6 @@
 use super::blockers::Agent;
 use super::declarations::{connect_work, register};
-use super::deployment::{NamedInstance, success};
+use super::deployment::NamedInstance;
 use super::integration_key::register_actor_with;
 use super::named_backup::Snapshot;
 use super::quarantine::{post, proposal_path};
@@ -72,18 +72,6 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
             {"id":next_state,"name":"Next","position":1,"category":"active"}
         ],"transitions":[]
     }));
-    success(instance.cli().args([
-        "--project",
-        "work/default",
-        "project",
-        "set-agent-pairs",
-        &initial_state,
-        "--base-revision",
-        "0",
-        "--pair",
-        "local-command",
-        "fixed",
-    ]));
     let (credential, supervisor) = register_actor_with(
         instance.instance_cli(),
         url,

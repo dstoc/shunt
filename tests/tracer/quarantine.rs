@@ -124,17 +124,6 @@ pub(super) fn register_scope(
     state: &str,
 ) -> (BufReader<reqwest::blocking::Response>, Value) {
     use shunt::runner_declaration::Declaration;
-    http()
-        .put(format!(
-            "{}/v1/projects/{project}/states/{state}/agent-pairs",
-            instance.url
-        ))
-        .bearer_auth(&instance.owner)
-        .json(&json!({"base_revision":0,"pairs":[shunt::protocol::FIXED_CHOICE]}))
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
     let declaration = serde_json::to_value(Declaration::local_command().with_enabled_agents(Some(
         vec![format!("work/{project}/{workflow}/{state}").parse().unwrap()],
     )))

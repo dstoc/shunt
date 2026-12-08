@@ -22,7 +22,6 @@ use crate::{
     store::{
         IssueRunHistory, IssueUsage, OwnerIssueDetail,
         agent_controls::ActiveAgentRun,
-        agent_settings::Setting,
         agent_work::Candidate,
         agents::{ActionReceipt, AgentHistory},
         context::{ContextItemRecord, ContextRevisionReceipt, owner::ContextPage},
@@ -211,11 +210,6 @@ fn project_help(command: Command) -> Command {
         "show" | "set-default-workflow" | "pause" | "resume" | "archive" | "unarchive" => {
             typed_help::<ProjectView>(command, "JSON Output", None)
         }
-        "agent-pairs" | "set-agent-pairs" => typed_help::<Setting>(
-            command,
-            "JSON Output\nA null pairs value means the state has no saved setting.\nAn empty array means pickup is disabled.",
-            None,
-        ),
         _ => command,
     }
 }

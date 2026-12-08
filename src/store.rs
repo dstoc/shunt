@@ -3,7 +3,6 @@ pub(crate) mod activity;
 pub(crate) mod actor_activity;
 pub(crate) mod agent_controls;
 pub(crate) mod agent_routes;
-pub(crate) mod agent_settings;
 pub(crate) mod agent_work;
 #[allow(dead_code)]
 pub(crate) mod agents;
@@ -89,8 +88,6 @@ pub enum Error {
     ArtifactGates(Vec<shunt::artifact_gate::GateCheck>),
     #[error("another project now has the next pickup offer")]
     OfferProjectChanged,
-    #[error("offered model and effort pair is no longer allowed")]
-    OfferPairWithdrawn,
     #[error("frozen runner capability is currently unavailable")]
     CapabilityUnavailable,
     #[error("invalid stored activity")]
@@ -108,7 +105,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 const RUNNER_ID: &str = "11111111-1111-4111-8111-111111111111";
-pub(crate) const SCHEMA_VERSION: u32 = 80;
+pub(crate) const SCHEMA_VERSION: u32 = 81;
 
 #[cfg(test)]
 enum RunAccess {
@@ -175,7 +172,7 @@ impl agent_routes::Hold {
 pub(crate) enum IssueRoute {
     Ineligible,
     Held { reason: agent_routes::Hold },
-    Agent { pairs: Vec<agent_settings::Pair> },
+    Agent { pairs: Vec<agent_routes::RoutePair> },
     ExternalActor { actor: String },
     User { user_id: String },
     AnyUser,
@@ -193,10 +190,7 @@ impl From<agent_routes::RouteView> for IssueRoute {
                 Destination::Agent { pairs } => Self::Agent {
                     pairs: pairs
                         .into_iter()
-                        .map(|pair| agent_settings::Pair {
-                            model: pair.model,
-                            effort: pair.effort,
-                        })
+                        .map(agent_routes::RoutePair::from)
                         .collect(),
                 },
                 Destination::ExternalActor { actor } => Self::ExternalActor { actor },
@@ -334,8 +328,6 @@ fn bootstrap_schema(tx: &mut Transaction<'_>) -> anyhow::Result<()> {
     )?;
     tx.execute_batch(include_str!("store/claim_handoffs.sql"))?;
     tx.execute_batch(include_str!("store/agent_routes.sql"))?;
-    tx.execute_batch(include_str!("store/agent_settings.sql"))?;
-    agent_settings::seed_starter(tx)?;
     tx.execute_batch(include_str!("store/route_activity.sql"))?;
     tx.execute("INSERT INTO routing_policy VALUES (1,1,NULL)", [])?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

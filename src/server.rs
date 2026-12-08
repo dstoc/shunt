@@ -196,12 +196,6 @@ fn routes(app: App) -> Router {
             get(journals::history),
         )
         .route("/v1/journals/{revision}/{state}", get(guidance::owner))
-        .route(
-            "/v1/projects/{project}/states/{state}/agent-pairs",
-            get(agent_pairs)
-                .put(set_agent_pairs)
-                .layer(DefaultBodyLimit::max(17 * 1024)),
-        )
         .route("/v1/restore", get(restore_status).post(activate_restore))
         .route("/v1/policy", get(read_policy).put(replace_policy))
         .route(
@@ -674,9 +668,7 @@ impl IntoResponse for ApiError {
                     | Error::ArtifactGates(_)
                     | Error::OfferProjectChanged => StatusCode::CONFLICT,
                     Error::Unauthorized => StatusCode::FORBIDDEN,
-                    Error::CapabilityUnavailable | Error::OfferPairWithdrawn => {
-                        StatusCode::SERVICE_UNAVAILABLE
-                    }
+                    Error::CapabilityUnavailable => StatusCode::SERVICE_UNAVAILABLE,
                     Error::Database(_)
                     | Error::Json(_)
                     | Error::InvalidActivity
@@ -933,38 +925,6 @@ async fn show_run(
                 path.id.as_str(),
                 path.run,
             )?)?)
-        })
-        .await?,
-    ))
-}
-
-async fn agent_pairs(
-    State(app): State<App>,
-    Path((project, state)): Path<(String, Uuid)>,
-    headers: HeaderMap,
-) -> Result<Json<crate::store::agent_settings::Setting>, ApiError> {
-    let key = bearer(&headers)?;
-    Ok(Json(
-        app.db(move |db| db.agent_setting(&key, &project, state))
-            .await?,
-    ))
-}
-
-async fn set_agent_pairs(
-    State(app): State<App>,
-    Path((project, state)): Path<(String, Uuid)>,
-    headers: HeaderMap,
-    Json(body): Json<crate::store::agent_settings::SetPairs>,
-) -> Result<Json<crate::store::agent_settings::Setting>, ApiError> {
-    let key = bearer(&headers)?;
-    let wake = app.wake.clone();
-    Ok(Json(
-        app.db(move |db| {
-            let (setting, changed) = db.set_agent_pairs(&key, &project, state, body)?;
-            if changed {
-                wake.send_replace(());
-            }
-            Ok(setting)
         })
         .await?,
     ))
@@ -1478,7 +1438,7 @@ async fn register_agent(
             if matches!(
                 result,
                 Err(Error::OfferProjectChanged
-                    | Error::OfferPairWithdrawn
+                    | Error::Conflict("work is no longer available")
                     | Error::Conflict(INVALID_REPOSITORY_DECLARATION))
             ) {
                 // The runner may have buffered the previous offer while its
@@ -2057,7 +2017,7 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
         assert!(store.availability(generation).unwrap().is_none());
         let (_shutdown, stopped) = watch::channel(());
         let (delivery, ready) = watch::channel(Delivery::Ready);
-        let (wake, mut notified) = watch::channel(());
+        let (wake, _) = watch::channel(());
         let app = App {
             store: Arc::new(Mutex::new(store)),
             repository_lookups: Arc::new(Semaphore::new(1)),
@@ -2076,41 +2036,7 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
             let mut store = app.store.lock().unwrap();
             assert!(store.next_destination("default").unwrap().is_some());
             assert!(store.next_destination("ops").unwrap().is_none());
-            assert!(store.availability(generation).unwrap().is_none());
         }
-        let update = |key: &str, revision| {
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                header::AUTHORIZATION,
-                format!("Bearer {key}").parse().unwrap(),
-            );
-            set_agent_pairs(
-                State(app.clone()),
-                Path(("ops".into(), Uuid::parse_str(state).unwrap())),
-                headers,
-                Json(crate::store::agent_settings::SetPairs {
-                    base_revision: revision,
-                    pairs: vec![crate::store::agent_settings::Pair {
-                        model: FIXED_CHOICE.model.into(),
-                        effort: FIXED_CHOICE.effort.into(),
-                    }],
-                }),
-            )
-        };
-        assert!(matches!(
-            update(RUNNER, 0).await,
-            Err(ApiError::Domain(Error::Unauthorized))
-        ));
-        assert!(!notified.has_changed().unwrap());
-        assert!(update(OWNER, 0).await.is_ok());
-        assert!(notified.has_changed().unwrap());
-        notified.borrow_and_update();
-        assert!(matches!(
-            update(OWNER, 0).await,
-            Err(ApiError::Domain(Error::Conflict(_)))
-        ));
-        assert!(update(OWNER, 1).await.is_ok());
-        assert!(!notified.has_changed().unwrap());
         assert_eq!(
             app.store
                 .lock()
@@ -2186,13 +2112,15 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
             format!("Bearer {OWNER}").parse().unwrap(),
         );
         assert!(
-            set_agent_pairs(
+            replace_policy(
                 State(app.clone()),
-                Path((stale.project_id.clone(), Uuid::parse_str(state).unwrap())),
                 owner,
-                Json(crate::store::agent_settings::SetPairs {
-                    base_revision: 1,
-                    pairs: vec![]
+                Json(ReplacePolicy {
+                    base_revision: 2,
+                    source: format!(r#"package shunt.routing
+destination := {{"kind":"any_user"}} if input.project.id == "{stale_project}"
+destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fixed"}}]}} if input.project.id == "{other}"
+"#, stale_project = stale.project_id),
                 }),
             )
             .await
@@ -2231,7 +2159,7 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
                 })
             )
             .await,
-            Err(ApiError::Domain(Error::OfferPairWithdrawn))
+            Err(ApiError::Domain(Error::OfferProjectChanged))
         ));
         assert!(delivery.has_changed().unwrap());
         delivery.borrow_and_update();

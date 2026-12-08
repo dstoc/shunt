@@ -140,14 +140,6 @@ impl NamedAcceptance {
         http().put(format!("{project}/default-workflow")).bearer_auth(&owner)
             .json(&json!({"base_revision":pickup["default_workflow_revision"],"workflow_id":published["id"]}))
             .send().unwrap().error_for_status().unwrap();
-        http()
-            .put(format!("{project}/states/{WORK}/agent-pairs"))
-            .bearer_auth(&owner)
-            .json(&json!({"base_revision":0,"pairs":[shunt::protocol::FIXED_CHOICE]}))
-            .send()
-            .unwrap()
-            .error_for_status()
-            .unwrap();
         http().put(format!("{instance}/v1/policy")).bearer_auth(&owner)
             .json(&json!({"base_revision":1,"source":format!(
                 r#"package shunt.routing

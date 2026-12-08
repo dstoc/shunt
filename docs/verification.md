@@ -74,7 +74,7 @@ These are component and rehearsal results, not an acceptance run across a shared
 | Identity and execution access | `runner_pickup::runner_pause_holds_fresh_work_but_preserves_exact_retries_and_completion` covers an owned runner's pause. `member_access::membership_keeps_personal_pickup_private_and_preserves_held_stops` covers membership and consent. `runner_registry::rotation_retires_runner_authority_without_losing_stop_proof_on_restore` covers retired credentials and exact stop. |
 | Controlled repository work | [Self-development acceptance](self-development-acceptance.md) exercises a real local-command harness, pinned checkout and guidance, evidence, and stale-write rejection. It does not test live inference. |
 | Parallel and delegated work | [Parallel and delegated work acceptance](parallel-delegated-acceptance.md) covers shared issues, distinct users and agent pairs, execution consent, private activity, and isolation across instances in one deployment. |
-| State agent configuration | [State agent configuration acceptance](state-agent-configuration-acceptance.md) covers concurrent claims, pair withdrawal, and admission and capacity limits. |
+| Model and effort routing | [Model and effort routing acceptance](model-and-effort-routing-acceptance.md) covers concurrent claims, pair withdrawal, and admission and capacity limits. |
 | Integration and recovery | [Integration and recovery acceptance](integration-recovery-acceptance.md) covers the CI actor protocol with a fixture PR reference, runner restart with registration or claim replies still in flight, and expiry. It does not call a PR provider. |
 | Self-development | The [opt-in rehearsal](self-development-acceptance.md) proves independent verification and durable acceptance of a local Shunt documentation change. It does not publish or deploy the new binary. |
 | Multi-project workflows | See the [multi-project workflow rehearsals](#multi-project-workflow-rehearsals) below. |
@@ -86,7 +86,7 @@ Run the following tracer tests with a fresh fixture per test. Use `cargo test --
 
 | Observable behavior | Tracer tests |
 | --- | --- |
-| Two projects use one workflow; the current definition edit applies in both. Project-local numbering, reads, agent settings, and repository context remain separate. | `two_project_pickup::shared_workflow_edit_changes_claim_actions_in_both_projects` |
+| Two projects use one workflow; the current definition edit applies in both. Project-local numbering, reads, and repository context remain separate. | `two_project_pickup::shared_workflow_edit_changes_claim_actions_in_both_projects` |
 | A project default or a sibling issue's current state prevents removal. After references are cleared, the historical definition or state remains readable. | `workflow_edit::owner_retires_unused_definition_and_reads_it_under_held_restore`, `workflow_edit::state_removal_checks_current_issues_in_a_sibling_project`, `workflow_edit::state_removal_keeps_rejected_proposal_and_context_history_through_held_restore` |
 | Owner-authorized cross-project relations use the intended issue on both sides and survive a dependent project archive. | `reentry::owner_links_projects_and_archived_dependents_follow_live_prerequisites` |
 | Pause stops pickup, not the active agent. Archive refuses until its matching stop, including after settlement or a mismatched acknowledgement. Unarchive restores writes but not pickup. | `project_pause::project_archive_requires_verified_stop_and_unarchive_keeps_pickup_paused` |

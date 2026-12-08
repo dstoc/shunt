@@ -30,15 +30,6 @@ fn peer_work(instance: &NamedInstance, title: &str) {
             "workflow_revision":shunt::workflow::WORKFLOW_REVISION,
         }),
     ));
-    let pairs = format!("{projects}/peer/states/{}/agent-pairs", scope.state);
-    received(
-        http()
-            .put(pairs)
-            .bearer_auth(&instance.owner)
-            .json(&json!({"base_revision":0,"pairs":[shunt::protocol::FIXED_CHOICE]}))
-            .send()
-            .unwrap(),
-    );
     received(post(
         &format!("{projects}/peer/issues"),
         &instance.owner,
