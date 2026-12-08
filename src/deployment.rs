@@ -1297,22 +1297,12 @@ mod tests {
                 duplicate_of: None,
             },
         )?;
-        store.install_destination(
-            &owner,
-            ReplacePolicy {
-                base_revision: 1,
-                source: r#"package shunt.routing
-destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]}"#
-                    .into(),
-            },
-        )?;
-        let work = store
-            .next_destination("default")?
-            .context("missing test route")?;
-        store.publish_destination("default", work.evaluate().unwrap())?;
         let mut declaration = serde_json::to_value(Declaration::local_command())?;
         declaration["total_slots"] = json!(33);
         declaration["groups"][0]["slots"] = json!(33);
+        declaration["groups"][0]["pairs"] = json!((0..33).map(|index| {
+            json!({"model":format!("fixture-{index}"),"effort":"fixed","harness":"local-command"})
+        }).collect::<Vec<_>>());
         let mut connection = RunnerConnection::default();
         let generation = connection
             .open(serde_json::from_value(declaration)?, &[])
@@ -1323,7 +1313,32 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
         )?;
         store.project_deployment_runner(runner, Some(connection));
         let mut known = Vec::new();
-        for _ in 0..33 {
+        // Build 33 genuinely live runs. Each newly selected pair is uncovered
+        // by the preceding runs, so no artificial delay or bypass is necessary.
+        for index in 0..33 {
+            let model = format!("fixture-{index}");
+            let route = json!({"kind":"agent","pairs":[{"model":model,"effort":"fixed"}]});
+            store.set_agent_pairs(
+                &owner,
+                "default",
+                shunt::workflow::WorkflowStateId::IMPLEMENT.as_str().parse()?,
+                crate::store::agent_settings::SetPairs {
+                    base_revision: index + 1,
+                    pairs: vec![crate::store::agent_settings::Pair {
+                        model,
+                        effort: "fixed".into(),
+                    }],
+                },
+            )?;
+            store.install_destination(
+                &owner,
+                ReplacePolicy {
+                    base_revision: index + 1,
+                    source: format!("package shunt.routing\ndestination := {route}"),
+                },
+            )?;
+            let work = store.next_destination("default")?.context("missing test route")?;
+            store.publish_destination("default", work.evaluate().unwrap())?;
             let available = store
                 .availability_for(runner, generation)?
                 .context("missing test offer")?;

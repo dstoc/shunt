@@ -105,7 +105,10 @@ pub(crate) struct Evaluated {
 
 impl Evaluated {
     pub(crate) fn is_agent(&self) -> bool {
-        matches!(self.outcome, Outcome::Destination(Destination::Agent { .. }))
+        matches!(
+            self.outcome,
+            Outcome::Destination(Destination::Agent { .. })
+        )
     }
 
     pub(crate) fn issue(&self) -> Uuid {

@@ -761,7 +761,7 @@ impl Store {
                         issue,
                         &allowed_refs,
                         &self.connections,
-                        (self.clock)(),
+                        self.scheduling_time(),
                     )?
                 {
                     return Ok(Some("agent_pair_unavailable"));
@@ -785,6 +785,13 @@ impl Store {
         Ok(self
             .ranked_availability_for(runner, generation)?
             .map(|offer| offer.available))
+    }
+
+    fn scheduling_time(&self) -> scheduling::Now {
+        scheduling::Now {
+            work: (self.clock)(),
+            backoff: self.runner_backoff_now(),
+        }
     }
 
     pub(crate) fn ranked_availability_for(
@@ -821,7 +828,7 @@ impl Store {
             connection,
             &self.connections,
             &charges,
-            (self.clock)(),
+            self.scheduling_time(),
         )
     }
 
@@ -842,7 +849,7 @@ impl Store {
             .ok_or(Error::CapabilityUnavailable)?;
 
         let connections = self.connections.clone();
-        let now = (self.clock)();
+        let now = self.scheduling_time();
         self.reserve_agent(
             key,
             body.request,
@@ -3461,17 +3468,17 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
             request: Uuid::new_v4(),
             available: first.availability_for(alt.id, g2)?.unwrap(),
         };
-        // Separate SQLite connections enter the same IMMEDIATE reservation transaction.
-        let mut second = fixture.open();
-        second.connections = first.connections.clone();
+        // Both requests already observed the offer. Race them through the same
+        // Store lock used by the server; the committed reservation is rechecked.
+        let store = std::sync::Mutex::new(first);
         let barrier = std::sync::Barrier::new(2);
         let (a, b) = std::thread::scope(|scope| {
             let a = scope.spawn(|| {
                 barrier.wait();
-                first.register_available("test-runner", r1)
+                store.lock().unwrap().register_available("test-runner", r1)
             });
             barrier.wait();
-            let b = second.register_available(&key, r2);
+            let b = store.lock().unwrap().register_available(&key, r2);
             (a.join().unwrap(), b)
         });
         let mut successes = 0;
@@ -3483,6 +3490,7 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
             }
         }
         assert_eq!(successes, 1);
+        let first = store.into_inner().unwrap();
         let rows: i64 = first.db.query_row(
             "SELECT count(*) FROM runs WHERE agent_launch_request IS NOT NULL",
             [],
@@ -3491,7 +3499,6 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
         assert_eq!(rows, 1);
         Ok(())
     }
-
 
     #[test]
     fn an_agent_route_keeps_its_age_across_edits_but_not_an_ineligible_interval()
@@ -3551,28 +3558,45 @@ destination := {"kind":"agent","pairs":[{"model":"sol","effort":"medium"}]} if i
             },
         )?;
         let create = |store: &mut Store, title: &str| -> anyhow::Result<Uuid> {
-            let issue = store.create("test-user", None, CreateIssue {
-                workflow_id: None,
-                request_id: Uuid::new_v4(),
-                title: title.into(),
-                description: None,
-                blocked_by: Default::default(),
-                blocks: Default::default(),
-                duplicate_of: None,
-            })?.issue_id;
+            let issue = store
+                .create(
+                    "test-user",
+                    None,
+                    CreateIssue {
+                        workflow_id: None,
+                        request_id: Uuid::new_v4(),
+                        title: title.into(),
+                        description: None,
+                        blocked_by: Default::default(),
+                        blocks: Default::default(),
+                        duplicate_of: None,
+                    },
+                )?
+                .issue_id;
             publish_all(store, PROJECT)?;
             Ok(issue)
         };
         let either = create(&mut store, "either")?;
         let generation = store.declare(
-            "test-runner", None,
-            multi_pair_declaration(1, 2, &[("primary", 1, &[("astra", "high")]), ("fallback", 1, &[("sol", "medium")])])?,
+            "test-runner",
+            None,
+            multi_pair_declaration(
+                1,
+                2,
+                &[
+                    ("primary", 1, &[("astra", "high")]),
+                    ("fallback", 1, &[("sol", "medium")]),
+                ],
+            )?,
         )?;
         let register = |store: &mut Store, gen_id| -> anyhow::Result<Assignment> {
-            Ok(store.register_available("test-runner", Register {
-                request: Uuid::new_v4(),
-                available: store.availability(gen_id)?.expect("eligible work"),
-            })?)
+            Ok(store.register_available(
+                "test-runner",
+                Register {
+                    request: Uuid::new_v4(),
+                    available: store.availability(gen_id)?.expect("eligible work"),
+                },
+            )?)
         };
         let first = register(&mut store, generation)?;
         assert_eq!(first.model, "astra");
@@ -3581,21 +3605,34 @@ destination := {"kind":"agent","pairs":[{"model":"sol","effort":"medium"}]} if i
         fixture.at(45);
         let newer = create(&mut store, "sol only")?;
         // An Astra reservation does not delay a Sol-only issue in the same state.
-        let immediate = store.ranked_availability_for(parse_id(RUNNER_ID)?, generation)?.unwrap();
+        let immediate = store
+            .ranked_availability_for(parse_id(RUNNER_ID)?, generation)?
+            .unwrap();
         assert_eq!(immediate.rank.issue_id(), newer.to_string());
         fixture.at(200);
-        store.ownership(first.run_id, "test-runner", OwnershipReport {
-            execution_id: exec,
-            observation: Ownership::Live,
-        })?;
+        store.ownership(
+            first.run_id,
+            "test-runner",
+            OwnershipReport {
+                execution_id: exec,
+                observation: Ownership::Live,
+            },
+        )?;
         // After the grace window, compare ranks, not just whether work can be offered.
         fixture.at(301);
-        let chosen = store.ranked_availability_for(parse_id(RUNNER_ID)?, generation)?.unwrap();
+        let chosen = store
+            .ranked_availability_for(parse_id(RUNNER_ID)?, generation)?
+            .unwrap();
         assert_eq!(chosen.rank.issue_id(), newer.to_string());
         // Once the newer issue is parked, the same free profile can serve the older
         // work, although its first policy preference is already fully occupied.
-        store.db.execute("UPDATE issues SET manually_parked=1 WHERE id=?", [newer.to_string()])?;
-        let next = store.ranked_availability_for(parse_id(RUNNER_ID)?, generation)?.unwrap();
+        store.db.execute(
+            "UPDATE issues SET manually_parked=1 WHERE id=?",
+            [newer.to_string()],
+        )?;
+        let next = store
+            .ranked_availability_for(parse_id(RUNNER_ID)?, generation)?
+            .unwrap();
         assert_eq!(next.rank.issue_id(), either.to_string());
         let fallback = register(&mut store, generation)?;
         assert_eq!(fallback.model, "sol");
@@ -3603,45 +3640,66 @@ destination := {"kind":"agent","pairs":[{"model":"sol","effort":"medium"}]} if i
     }
 
     #[test]
-    fn an_unconsented_live_run_does_not_cover_or_pace_another_members_issue()
-    -> anyhow::Result<()> {
+    fn an_unconsented_live_run_does_not_cover_or_pace_another_members_issue() -> anyhow::Result<()>
+    {
         let fixture = recovery_tests::Fixture::new();
         let mut store = fixture.open();
         let member = format!("sk-shu-{}", "ab".repeat(32));
         let member_fp = hex::encode(execution_access::fingerprint(&member).unwrap());
         store.grant_member("test-user", "second".into(), &member_fp)?;
         let key = format!("sk-shn-{}", "cd".repeat(32));
-        let named = store.register_runner(&member, crate::runner_registration::Register {
-            name: "personal".into(),
-            bearer: key.clone(),
-        })?;
+        let named = store.register_runner(
+            &member,
+            crate::runner_registration::Register {
+                name: "personal".into(),
+                bearer: key.clone(),
+            },
+        )?;
         let generation = store.declare(&key, None, Declaration::local_command())?;
         let first = recovery_tests::issue(&mut store);
         let consent = store.issue_consent(&member, Some(PROJECT), first)?;
-        store.set_issue_consent(&member, Some(PROJECT), first, crate::issue_consent::SetConsent {
-            base_version: consent.version,
-            allowed: true,
-        })?;
+        store.set_issue_consent(
+            &member,
+            Some(PROJECT),
+            first,
+            crate::issue_consent::SetConsent {
+                base_version: consent.version,
+                allowed: true,
+            },
+        )?;
         fixed_policy(&mut store)?;
-        let live = store.register_available(&key, Register {
-            request: Uuid::new_v4(),
-            available: store.availability_for(named.id, generation)?.unwrap(),
-        })?;
+        let live = store.register_available(
+            &key,
+            Register {
+                request: Uuid::new_v4(),
+                available: store.availability_for(named.id, generation)?.unwrap(),
+            },
+        )?;
         store.admit_registered(live.run_id, &live.run_key, Uuid::new_v4())?;
         let next = recovery_tests::issue(&mut store);
         let consent = store.issue_consent("test-user", Some(PROJECT), next)?;
         if !consent.allowed {
-            store.set_issue_consent("test-user", Some(PROJECT), next, crate::issue_consent::SetConsent {
-                base_version: consent.version,
-                allowed: true,
-            })?;
+            store.set_issue_consent(
+                "test-user",
+                Some(PROJECT),
+                next,
+                crate::issue_consent::SetConsent {
+                    base_version: consent.version,
+                    allowed: true,
+                },
+            )?;
         }
         publish_all(&mut store, PROJECT)?;
-        assert_eq!(store.show("test-user", next)?["pickup_hold_reason"], "agent_pair_unavailable");
+        assert_eq!(
+            store.show("test-user", next)?["pickup_hold_reason"],
+            "agent_pair_unavailable"
+        );
         // The first run is still inside its first-claim grace, but only for the
         // first issue. The owner gets an immediate offer for the second one.
         let owner_gen = store.declare("test-runner", None, Declaration::local_command())?;
-        let selected = store.ranked_availability_for(parse_id(RUNNER_ID)?, owner_gen)?.unwrap();
+        let selected = store
+            .ranked_availability_for(parse_id(RUNNER_ID)?, owner_gen)?
+            .unwrap();
         assert_eq!(selected.rank.issue_id(), next.to_string());
         Ok(())
     }

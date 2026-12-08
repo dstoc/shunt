@@ -306,8 +306,13 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
     beta_pickup(2, false);
     // The older issue is in beta, not the lexicographically first instance.
     // Discard frames that may already have been in flight when pickup resumed.
-    let oldest = (0..3).map(|_| frame(&mut stream)).any(|offer| offer["instance_id"] == "beta");
-    assert!(oldest, "the oldest eligible instance did not regain priority");
+    let oldest = (0..3)
+        .map(|_| frame(&mut stream))
+        .any(|offer| offer["instance_id"] == "beta");
+    assert!(
+        oldest,
+        "the oldest eligible instance did not regain priority"
+    );
     let alpha_request = Uuid::new_v4();
     let beta_request = Uuid::new_v4();
     let ready = std::sync::Barrier::new(2);

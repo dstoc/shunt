@@ -4,6 +4,12 @@ use super::*;
 const FIRST_CLAIM_SECONDS: i64 = 300;
 const QUIET_SECONDS: i64 = 300;
 
+#[derive(Clone, Copy)]
+pub(super) struct Now {
+    pub(super) work: i64,
+    pub(super) backoff: i64,
+}
+
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Rank {
     covered: bool,
@@ -45,7 +51,7 @@ fn live_cover(
     db: &Connection,
     scope: &Scope<'_>,
     connections: &BTreeMap<Uuid, RunnerConnection>,
-    now: i64,
+    now: Now,
 ) -> Result<Vec<Cover>> {
     let mut query = db.prepare_cached(
         "SELECT a.id,a.runner,a.execution_id IS NULL,
@@ -55,7 +61,7 @@ fn live_cover(
            AND (a.agent_project,a.agent_workflow,a.agent_state)=(?1,?2,?3)
            AND coalesce(a.reconcile_deadline,a.owner_deadline,a.assignment_deadline)>?4",
     )?;
-    let mut rows = query.query(params![scope.project, scope.workflow, scope.state, now])?;
+    let mut rows = query.query(params![scope.project, scope.workflow, scope.state, now.work])?;
     let mut covers = Vec::new();
     while let Some(row) = rows.next()? {
         let run: String = row.get(0)?;
@@ -71,7 +77,9 @@ fn live_cover(
             .is_some_and(|d| permits_agent(d, scope.project, scope.workflow, scope.state))
             || runner_pickup::paused(db, runner)?
             || !pair_allowed(db, &run, scope.project, scope.state, Some(connection))?
-            || (pending && !dispatch::pending_can_start(db, connection, runner, &run)?)
+            || (pending
+                && (runner_backoff::active(db, runner, now.backoff)?
+                    || !dispatch::pending_can_start(db, connection, runner, &run)?))
         {
             continue;
         }
@@ -91,8 +99,8 @@ fn live_cover(
             effort,
             user,
             paced: match last_claim {
-                Some(claim) => now < claim.saturating_add(QUIET_SECONDS),
-                None => now < registered.saturating_add(FIRST_CLAIM_SECONDS),
+                Some(claim) => now.work < claim.saturating_add(QUIET_SECONDS),
+                None => now.work < registered.saturating_add(FIRST_CLAIM_SECONDS),
             },
         });
     }
@@ -105,7 +113,7 @@ pub(super) fn covers_issue(
     issue: Uuid,
     pairs: &[ModelEffort<'_>],
     connections: &BTreeMap<Uuid, RunnerConnection>,
-    now: i64,
+    now: Now,
 ) -> Result<bool> {
     let scope = Scope {
         project: scope.0,
@@ -172,7 +180,7 @@ struct Picker<'a> {
     db: &'a Connection,
     generation: Uuid,
     connections: &'a BTreeMap<Uuid, RunnerConnection>,
-    now: i64,
+    now: Now,
     user: Option<String>,
 }
 
@@ -243,7 +251,7 @@ pub(super) fn best(
     conn: &RunnerConnection,
     connections: &BTreeMap<Uuid, RunnerConnection>,
     charges: &[shunt::runner_declaration::Charge<'_>],
-    now: i64,
+    now: Now,
 ) -> Result<Option<RankedOffer>> {
     let declaration = conn.declaration().ok_or(Error::CapabilityUnavailable)?;
     let picker = Picker {

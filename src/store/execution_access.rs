@@ -567,8 +567,8 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                    OR (u.id<>'user' AND (u.grant_sequence>=a.sequence OR u.revoke_sequence<=a.sequence)))
          ) AND NOT EXISTS(
             SELECT 1 FROM issue_runner_opt_ins o LEFT JOIN issues i ON i.id=o.issue_id
-            WHERE i.id IS NULL OR (i.project_id,i.workflow_id,i.workflow_state,i.number)
-                                IS NOT (o.project_id,o.workflow_id,o.state_id,o.issue_number)
+            WHERE i.id IS NULL OR (i.project_id,i.workflow_id,i.workflow_state,i.number,i.pickup_since)
+                                IS NOT (o.project_id,o.workflow_id,o.state_id,o.issue_number,o.pickup_since)
          )",
         [],
         |r| r.get::<_, bool>(0),
@@ -834,4 +834,32 @@ fn ever_shared(db: &Connection) -> Result<bool> {
         [],
         |row| row.get(0),
     )?)
+}
+
+#[test]
+fn verify_rejects_inconsistent_personal_pickup_age() -> anyhow::Result<()> {
+    let fixture = super::recovery_tests::Fixture::new();
+    let mut store = fixture.open();
+    let user = "test-user";
+    let issue = super::recovery_tests::issue(&mut store);
+    let key = format!("sk-shu-{}", "cd".repeat(32));
+    let proof = hex::encode(fingerprint(&key).unwrap());
+    store.grant_member(user, "member".into(), &proof)?;
+    let consent = store.issue_consent(&key, Some(agent_work::PROJECT), issue)?;
+    store.set_issue_consent(
+        &key,
+        Some(agent_work::PROJECT),
+        issue,
+        crate::issue_consent::SetConsent {
+            base_version: consent.version,
+            allowed: true,
+        },
+    )?;
+    verify(&store.db)?;
+    store.db.execute(
+        "UPDATE issue_runner_opt_ins SET pickup_since=pickup_since+1 WHERE issue_id=?",
+        [issue.to_string()],
+    )?;
+    assert!(verify(&store.db).is_err());
+    Ok(())
 }

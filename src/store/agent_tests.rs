@@ -3431,6 +3431,19 @@ destination := {"kind":"agent","pairs":[{"model":"a","effort":"high"},{"model":"
                 candidate,
             },
         )?;
+        if claims.is_empty() {
+            // Give the first live agent its quiet period before occupying slot two.
+            fixture.at(150);
+            store.ownership(
+                run.run_id,
+                RUNNER,
+                OwnershipReport {
+                    execution_id: execution,
+                    observation: Ownership::Live,
+                },
+            )?;
+            fixture.at(300);
+        }
         claims.push((run, execution, request));
     }
     assert!(store.availability(generation)?.is_none());
