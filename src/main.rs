@@ -338,7 +338,10 @@ enum Issue {
         #[command(flatten)]
         edit: issue_edit::EditIssue,
     },
-    /// Move an issue to another active state or workflow.
+    /// Move an issue to another workflow state.
+    ///
+    /// Move between backlog, active, and terminal states without taking a workflow action.
+    /// Quarantined or rejected issues cannot be moved.
     Move {
         /// Issue UUID, instance/project/number, or number in the selected project.
         id: IssueReference,

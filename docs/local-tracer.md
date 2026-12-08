@@ -376,7 +376,7 @@ Workflow states use UUIDs. The fixture above uses the checked-in default workflo
 
 ## Move an issue directly
 
-Direct members and explicitly authorized external actors can move an issue between distinct active states. A move may also change the issue's workflow. Read the issue's current version and choose the destination state UUID from the workflow definition.
+Direct members and explicitly authorized external actors can move an issue to a different backlog, active, or terminal state. A move may also change the issue's workflow. Read the issue's current version and choose the destination state UUID from the workflow definition.
 
 ```bash
 shunt issue move work/ops/42 --state "$destination" --base-version "$version"
@@ -385,9 +385,9 @@ shunt issue move work/ops/42 --state "$destination" --base-version "$version" --
 
 Use a project-qualified reference, or select the project with `--project` or `SHUNT_PROJECT`. An external actor must name an authorized project. For a UUID or bare number, select `instance/project`.
 
-Use `POST /v1/projects/{project}/issues/{id}/move` with `state`, `base_version`, and optional `workflow_id`. Omitting the workflow ID keeps the current workflow. Shunt validates both endpoints against the current definitions. The move records the graph revisions and authorization at the time of the change. It starts a new state entry without applying a configured action or artifact gate. An earlier evidence pin remains historical. Any live claim on the issue ends without a strike. Other claims, blockers, strikes, and the runner's stop obligation are unchanged. Routing is evaluated again for the new entry.
+Use `POST /v1/projects/{project}/issues/{id}/move` with `state`, `base_version`, and optional `workflow_id`. Omitting the workflow ID keeps the current workflow. Shunt validates both endpoints against the current definitions. The move records the graph revisions and authorization at the time of the change. It starts a new state entry without applying a configured action or artifact gate. An earlier evidence pin remains historical. Any live claim on the issue ends without a strike. Other claims, strikes, parking, and the runner's stop obligation are unchanged. Moving a prerequisite into a terminal state clears it as a blocker. Moving it out of a terminal state restores the blocker. The move does not edit any blocker links. Routing is evaluated again for the new entry.
 
-On a stale move, refresh the observed issue version and check the destination definition before retrying. A restore hold, an archived project, or an issue without an approved active entry prevents the move. Rejected qualified moves do not commit recovery changes. If the live claim has already passed its deadline, a successful move records its expiry before the move instead of revoking it.
+On a stale move, refresh the observed issue version and check the destination definition before retrying. A restore hold, an archived project, or an issue without an approved workflow entry prevents the move. Rejected qualified moves do not commit recovery changes. If the live claim has already passed its deadline, a successful move records its expiry before the move instead of revoking it.
 
 ## Create a shared workflow
 

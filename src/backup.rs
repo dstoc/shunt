@@ -310,7 +310,23 @@ fn verify_direct_moves(db: &Connection) -> Result<()> {
                    OR a.action IS NOT NULL OR a.route_actor IS NOT NULL
                    OR a.external_credential_id IS NOT NULL
                    OR a.run_id IS NOT NULL OR a.claim_id IS NOT NULL
-                   OR source.kind IS NOT 'active' OR target.kind IS NOT 'active'
+                   OR (source.kind IN ('backlog','active','terminal')
+                       AND target.kind IN ('backlog','active','terminal')) IS NOT TRUE
+                   OR EXISTS (
+                       SELECT 1 FROM activity_related related
+                       WHERE related.sequence=a.sequence
+                         AND (related.issue_id=a.issue_id OR CASE
+                           WHEN source.kind='terminal' AND target.kind<>'terminal'
+                             THEN related.kind IS NOT 'blocker_reopened' OR
+                                  (related.run_id IS NOT NULL AND NOT EXISTS(
+                                     SELECT 1 FROM runs reserved
+                                     WHERE (reserved.id,reserved.issue_id,reserved.settlement_sequence)
+                                          =(related.run_id,related.issue_id,a.sequence)
+                                       AND reserved.recovery='blocked_before_start'
+                                       AND reserved.execution_id IS NULL))
+                           WHEN source.kind<>'terminal' AND target.kind='terminal'
+                             THEN related.kind IS NOT 'blocker_completed' OR related.run_id IS NOT NULL
+                           ELSE TRUE END))
                    OR psrc.sequence IS NULL OR pdst.sequence IS NULL
                    OR psrc.sequence>=a.sequence OR psrc.next<=a.sequence
                    OR pdst.sequence>=a.sequence OR pdst.next<=a.sequence
@@ -324,6 +340,13 @@ fn verify_direct_moves(db: &Connection) -> Result<()> {
                          AND entry.kind IN ('issue_created','proposal_approved',
                                             'issue_transitioned','issue_directly_moved')
                        ORDER BY entry.issue_version DESC LIMIT 1)
+                   OR (NOT EXISTS (
+                       SELECT 1 FROM activity entry
+                       WHERE entry.issue_id=i.id AND entry.sequence>a.sequence
+                         AND entry.kind IN ('issue_created','proposal_approved',
+                                            'issue_transitioned','issue_directly_moved'))
+                       AND (a.issue_version,a.workflow_state,pdst.workflow_id) IS NOT
+                           (i.state_entry_version,i.workflow_state,i.workflow_id))
                    OR a.from_entry_version IS NULL OR a.from_entry_version<1
                    OR a.issue_version IS NULL OR a.issue_version<=a.from_entry_version
                    OR a.issue_version>i.version
