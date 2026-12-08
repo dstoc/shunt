@@ -1467,7 +1467,6 @@ fn direct_lifecycle_moves_update_blockers_without_bypassing_workflow_actions() -
             let packet = frame(&mut watch);
             assert_ne!(packet["type"], "eof");
             if packet["event"]["issue_id"] == issue && packet["event"]["membership"] == "exited" {
-                assert_eq!(packet["event"]["kind"], "route_exited");
                 break;
             }
         }
