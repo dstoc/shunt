@@ -118,7 +118,7 @@ enum Command {
     /// Receive one launch input on stdin and execute it.
     #[command(hide = true)]
     Execute(executor::CommandConfig),
-    /// Follow workflow activity or manage workflow definitions.
+    /// List and manage workflows.
     Workflow {
         #[command(subcommand)]
         command: Workflow,
@@ -146,17 +146,12 @@ enum Restore {
 
 #[derive(Subcommand)]
 enum Workflow {
-    /// Read or edit a workflow definition.
-    Definition {
-        #[command(subcommand)]
-        command: WorkflowDefinitionCommand,
+    /// List current workflows.
+    List {
+        /// Continue after this workflow UUID.
+        #[arg(long)]
+        after: Option<Uuid>,
     },
-    /// Follow one issue as newline-delimited JSON.
-    Watch(workflow_watch::Watch),
-}
-
-#[derive(Subcommand)]
-enum WorkflowDefinitionCommand {
     /// Show the current or a saved workflow definition.
     Show {
         /// Workflow UUID.
@@ -181,19 +176,27 @@ enum WorkflowDefinitionCommand {
     Retire {
         /// Workflow UUID.
         id: Uuid,
-        /// Current revision from workflow definition show.
+        /// Current revision from workflow show.
         #[arg(long)]
         base_revision: u32,
     },
 }
 
-impl WorkflowDefinitionCommand {
+impl Workflow {
     fn run(self, endpoint: &str) -> Result<()> {
         use shunt::workflow_graph::{MAX_WORKFLOW_EDIT_BYTES, WorkflowDefinition};
         use std::io::{Read, Write};
         let api = client::Api::new(endpoint)?;
         let key = crate::api_key::read()?;
         let request = match self {
+            Self::List { after } => {
+                let request = api.get("/v1/workflows", &key);
+                let request = match after {
+                    Some(after) => request.query(&[("after", after)]),
+                    None => request,
+                };
+                return print_json(&client::request_bounded(request, 64 * 1024)?);
+            }
             Self::Show { id, revision } => {
                 let request = api.get(&format!("/v1/workflows/{id}"), &key);
                 match revision {
@@ -217,7 +220,7 @@ impl WorkflowDefinitionCommand {
                 let (method, path) = match self {
                     Self::Create { .. } => (reqwest::Method::POST, "/v1/workflows".into()),
                     Self::Edit { id, .. } => (reqwest::Method::PUT, format!("/v1/workflows/{id}")),
-                    Self::Show { .. } | Self::Retire { .. } => unreachable!(),
+                    Self::List { .. } | Self::Show { .. } | Self::Retire { .. } => unreachable!(),
                 };
                 let limit = MAX_WORKFLOW_EDIT_BYTES * 4;
                 let mut bytes = Vec::new();
@@ -250,7 +253,6 @@ impl WorkflowDefinitionCommand {
 #[derive(Subcommand)]
 enum Issue {
     /// Follow changes to an issue.
-    #[command(hide = true)]
     Watch(workflow_watch::IssueWatch),
     /// Inspect or change your runners' consent for an issue.
     Consent(issue_consent::Cli),
@@ -556,11 +558,11 @@ fn command_instance(
             command: project_pause::Command::List { .. },
         } => "project list",
         Command::Workflow {
-            command:
-                Workflow::Definition {
-                    command: WorkflowDefinitionCommand::Show { .. },
-                },
-        } => "workflow definition show",
+            command: Workflow::List { .. },
+        } => "workflow list",
+        Command::Workflow {
+            command: Workflow::Show { .. },
+        } => "workflow show",
         Command::Agent {
             command: agent_cli::Command::List | agent_cli::Command::History { .. },
         } => "agent list/history",
@@ -587,9 +589,9 @@ fn command_instance(
         | Command::Agent {
             command: agent_cli::Command::Cancel { .. },
         }
-        | Command::Workflow {
-            command: Workflow::Definition { .. },
-        } => anyhow::bail!("select an instance with --instance or SHUNT_INSTANCE"),
+        | Command::Workflow { .. } => {
+            anyhow::bail!("select an instance with --instance or SHUNT_INSTANCE")
+        }
         _ => return Ok(None),
     };
     let project = issue_reference::selected_project(None).with_context(|| {
@@ -661,7 +663,9 @@ fn main() -> Result<()> {
             ),
         "--project is supported only by context, journal, artifacts, usage export, issue list/label/create/show/watch/actions/transition/move/approve/reject/comment-edit/comment-history, and project show/pause/resume/archive/unarchive/set-default-workflow"
     );
-    client::select_instance(command_instance(&cli.command, cli.instance)?)?;
+    let instance = command_instance(&cli.command, cli.instance)?;
+    let instance_selected = instance.is_some();
+    client::select_instance(instance)?;
     let configured_server = std::env::var_os(client::SERVER_ENV);
     let server = || {
         configured_server
@@ -714,16 +718,7 @@ fn main() -> Result<()> {
         Command::Project { command } => command.run(server()?, cli.project.as_deref()),
         Command::Runner(config) => config.run(server),
         Command::Execute(config) => executor::execute(server()?, config),
-        Command::Workflow {
-            command: Workflow::Definition { command },
-        } => command.run(server()?),
-        Command::Workflow {
-            command: Workflow::Watch(watch),
-        } => {
-            let api = client::Api::new(server()?)?;
-            let key = crate::api_key::read()?;
-            watch.run(&api, &key)
-        }
+        Command::Workflow { command } => command.run(server()?),
         Command::Issue {
             command:
                 Issue::Handoff {
@@ -894,21 +889,36 @@ fn main() -> Result<()> {
                     return print_json(&client::request_action(scope.apply(request))?);
                 }
                 Issue::Watch(watch) => {
-                    if agent_issue_selected() {
-                        let (run, execution, key) = require_agent_work_credentials()?;
-                        return watch.run_for_agent(
+                    let key = api_key::read()?;
+                    return match api_key::Kind::of(&key) {
+                        Some(api_key::Kind::Run) => {
+                            let (run, execution, key) = require_agent_work_credentials()?;
+                            watch.run_for_agent(
+                                &api,
+                                (run, execution),
+                                &key,
+                                cli.project.as_deref(),
+                            )
+                        }
+                        Some(api_key::Kind::Owner) => watch.run_for_user(
                             &api,
-                            (run, execution),
                             &key,
                             cli.project.as_deref(),
-                        );
-                    }
-                    let key = api_key::read()?;
-                    anyhow::ensure!(
-                        api_key::Kind::of(&key) == Some(api_key::Kind::Owner),
-                        "issue watch is not available for these credentials"
-                    );
-                    return watch.run_for_user(&api, &key, cli.project.as_deref());
+                            instance_selected,
+                        ),
+                        Some(api_key::Kind::Integration) => {
+                            anyhow::ensure!(
+                                cli.project.is_none(),
+                                "integration issue watch does not support --project"
+                            );
+                            anyhow::ensure!(
+                                instance_selected,
+                                "select an instance with --instance or SHUNT_INSTANCE"
+                            );
+                            watch.run_for_integration(&api, &key)
+                        }
+                        _ => anyhow::bail!("issue watch is not available for these credentials"),
+                    };
                 }
                 Issue::List(options) if agent_issue_selected() => {
                     anyhow::ensure!(

@@ -99,12 +99,7 @@ fn one_config_launches_distinct_profiles_and_cancels_only_the_wrapped_run() {
         "--workflow-revision",
         &rev,
     ]);
-    let mut graph =
-        success(
-            instance
-                .instance_cli()
-                .args(["workflow", "definition", "show", workflow]),
-        );
+    let mut graph = success(instance.instance_cli().args(["workflow", "show", workflow]));
     graph["name"] = json!("Fixture workflow");
     graph["states"]
         .as_array_mut()

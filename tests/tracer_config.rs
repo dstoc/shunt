@@ -1450,12 +1450,12 @@ fn nested_help_describes_operands_without_key_instructions() {
         ),
         (
             "shu",
-            &["workflow", "definition", "create"],
+            &["workflow", "create"],
             &["JSON workflow definition file"],
         ),
         (
             "she",
-            &["workflow", "watch"],
+            &["issue", "watch"],
             &["NDJSON Output", "type WatchFrame"],
         ),
         (
@@ -1792,7 +1792,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     for (key, visible, hidden) in [
         (None, "workflow", ""),
         (Some("sk-shu-synthetic-owner"), "project", "run"),
-        (Some("sk-she-synthetic-integration"), "workflow", "agent"),
+        (Some("sk-she-synthetic-integration"), "issue", "workflow"),
         (Some("sk-shn-synthetic-runner"), "runner", "agent"),
         (Some("sk-shr-synthetic-run"), "issue", "workflow"),
         (Some("synthetic-unknown"), "runner", ""),
@@ -1834,6 +1834,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         assert!(!entry("workflow"));
         assert!(!entry("activate"));
         assert!(entry("transition"));
+        assert!(entry("watch"));
     }
     for (key, issue, diagnostic) in [
         (integration, "1", "select a project as instance/project"),
@@ -1880,29 +1881,32 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         let show = help(bounded_output(render(run, args)).await);
         assert!(!show.contains("--run"));
     }
-    for (key, visible, hidden) in [
-        (
-            owner,
-            &["definition", "watch"][..],
-            &["inspect", "take"][..],
-        ),
-        (integration, &["watch"], &["definition", "inspect", "take"]),
-    ] {
-        let workflow = help(bounded_output(render(key, &["help", "workflow"])).await);
-        let entry = |name| {
-            workflow
-                .lines()
-                .any(|line| line.split_whitespace().next() == Some(name))
-        };
-        assert!(visible.iter().copied().all(entry));
-        assert!(!hidden.iter().copied().any(entry));
-    }
-    let owner_watch = help(bounded_output(render(owner, &["workflow", "watch", "--help"])).await);
-    assert!(owner_watch.contains("ISSUE emits IssueActivity"));
+    let workflow = help(bounded_output(render(owner, &["help", "workflow"])).await);
+    let entry = |name| {
+        workflow
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some(name))
+    };
+    assert!(
+        ["list", "show", "create", "edit", "retire"]
+            .into_iter()
+            .all(entry)
+    );
+    assert!(
+        !["definition", "watch", "inspect", "take"]
+            .into_iter()
+            .any(entry)
+    );
+    let list = help(bounded_output(render(owner, &["workflow", "list", "--help"])).await);
+    assert!(list.contains("type WorkflowPage =") && list.contains("type WorkflowSummary ="));
+    let owner_watch = help(bounded_output(render(owner, &["issue", "watch", "--help"])).await);
+    assert!(owner_watch.contains("Only issue frames are emitted"));
     assert!(!owner_watch.contains("--queue"));
+    let run_watch = help(bounded_output(render(run, &["issue", "watch", "--help"])).await);
+    assert!(!run_watch.contains("--queue"));
     for args in [
-        &["workflow", "watch", "--help"][..],
-        &["workflow", "watch", "--queue", "--help"][..],
+        &["issue", "watch", "--help"][..],
+        &["issue", "watch", "--queue", "--help"][..],
     ] {
         let watch = help(bounded_output(render(integration, args)).await);
         for text in [
@@ -1935,7 +1939,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         );
         assert!(!watch.contains("grant_id") && !watch.contains("route_decision"));
     }
-    let short = help(bounded_output(render(integration, &["workflow", "watch", "-h"])).await);
+    let short = help(bounded_output(render(integration, &["issue", "watch", "-h"])).await);
     assert!(!short.contains("NDJSON Output"));
     let work_verbs = ["queue", "claim", "actions", "transition"];
     for key in [
@@ -3691,9 +3695,68 @@ async fn direct_issue_watch_opens_only_one_scoped_request() {
         );
         assert!(received.try_recv().is_err());
     }
+    let mut from_instance = cli();
+    from_instance
+        .env("SHUNT_API_KEY", KEY)
+        .env("SHUNT_SERVER", &origin)
+        .env("SHUNT_PROJECT", "elsewhere/ops")
+        .args(["--instance", "lab", "issue", "watch", ISSUE]);
+    assert_eq!(
+        parse_report(bounded_output(from_instance).await),
+        json!({"type":"opened","high_water":9})
+    );
+    let (method, uri) = received.try_recv().unwrap();
+    assert_eq!(method, Method::GET);
+    assert_eq!(
+        uri.path(),
+        format!("/instances/lab/v1/issues/{ISSUE}/activity")
+    );
+    assert!(received.try_recv().is_err());
+
+    let mut no_scope = cli();
+    no_scope
+        .env("SHUNT_API_KEY", KEY)
+        .env("SHUNT_SERVER", &origin)
+        .args(["issue", "watch", ISSUE]);
+    let missing = bounded_output(no_scope).await;
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("select a project as instance/project")
+    );
+    assert!(received.try_recv().is_err());
+
     let conflict = bounded_output(run(&["--project", "wrong"], "lab/ops/42")).await;
     assert!(!conflict.status.success());
     assert!(received.try_recv().is_err());
+    for operand in [ISSUE, "--queue"] {
+        let mut cmd = cli();
+        cmd.env("SHUNT_API_KEY", "sk-she-fixture")
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_PROJECT", "lab/ops")
+            .args(["issue", "watch", operand]);
+        let output = bounded_output(cmd).await;
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("select an instance with --instance"),
+            "{output:?}"
+        );
+        assert!(received.try_recv().is_err());
+    }
+    for prefix in ["shu", "shr"] {
+        let mut cmd = cli();
+        cmd.env("SHUNT_API_KEY", format!("sk-{prefix}-fixture"))
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_AGENT_RUN", ISSUE)
+            .env("SHUNT_AGENT_EXECUTION", ISSUE)
+            .args(["--instance", "lab", "issue", "watch", "--queue"]);
+        let output = bounded_output(cmd).await;
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("watch an individual issue"),
+            "{output:?}"
+        );
+        assert!(received.try_recv().is_err());
+    }
     server.abort();
 }
 
@@ -4436,10 +4499,12 @@ async fn project_list_selects_the_instance_in_one_request_or_fails_locally() {
     }
     const ID: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
     for (args, path) in [
+        (&["workflow", "list"][..], "/v1/workflows".to_owned()),
         (
-            &["workflow", "definition", "show", ID][..],
-            format!("/v1/workflows/{ID}"),
+            &["workflow", "list", "--after", ID],
+            format!("/v1/workflows?after={ID}"),
         ),
+        (&["workflow", "show", ID], format!("/v1/workflows/{ID}")),
         (&["agent", "list"], "/v1/agents".to_owned()),
         (&["agent", "history", ID], format!("/v1/agents/{ID}")),
         (&["member", "list"], "/v1/members".to_owned()),
@@ -4486,7 +4551,7 @@ async fn project_list_selects_the_instance_in_one_request_or_fails_locally() {
             "--key-out",
             "unused.key",
         ],
-        &["workflow", "definition", "create", "unused.json"],
+        &["workflow", "create", "unused.json"],
         &["restore", "activate", ID, "--original-fenced"],
     ] {
         let mut cmd = command();

@@ -94,15 +94,17 @@ Read `artifact_gates` from `issue actions`. For a gated transition, pass one `--
 
 ## Manage workflow definitions
 
+Run `shunt --instance work workflow list` to find the UUID, name, and revision of any current workflow. Use a non-null `next_after` with `--after` to read the next page.
+
 Workflow definitions are shared within an instance. Export the definition used by a project with a direct member key authorized to manage it:
 
 ```sh
 shunt --project work/default project show
-shunt --instance work workflow definition show "$workflow_id" > workflow.json
-shunt --instance work workflow definition edit "$workflow_id" workflow.json
+shunt --instance work workflow show "$workflow_id" > workflow.json
+shunt --instance work workflow edit "$workflow_id" workflow.json
 ```
 
-Set `workflow_id` from `default_workflow_id`. Edit the file before submitting it, preserving its ID, observed revision, and the IDs of retained states. A state ID cannot change category. Edits publish a new revision without moving issues out of their current state. Use `definition show ID --revision N` to read an earlier revision. To create a separate workflow, use `workflow definition create FILE` with a new workflow UUID, unique name, its own state and transition IDs, and no `revision` field.
+Set `workflow_id` to a UUID from `workflow list`. Edit the file before submitting it, preserving its ID, observed revision, and the IDs of retained states. A state ID cannot change category. Edits publish a new revision without moving issues out of their current state. Use `workflow show ID --revision N` to read an earlier revision. To create a separate workflow, use `workflow create FILE` with a new workflow UUID, unique name, its own state and transition IDs, and no `revision` field.
 
 To change the workflow used for future issues, read `default_workflow_revision` from `project show`, then use `project set-default-workflow WORKFLOW_ID --base-revision REVISION` in the selected project. It does not move existing issues.
 

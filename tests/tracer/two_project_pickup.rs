@@ -109,7 +109,7 @@ fn one_local_slot_runs_two_explicit_projects_and_restores_exact_stop_hold() {
             "payload":{"kind":"repository","source":default_repo,"reference":"main","checkout_dir":"primary"}
         }})).send().unwrap().error_for_status().unwrap();
     let workflow_path = format!("{url}/v1/workflows/{workflow}");
-    let mut graph = named_owner(&instance, &["workflow", "definition", "show", workflow]);
+    let mut graph = named_owner(&instance, &["workflow", "show", workflow]);
     graph["transitions"]
         .as_array_mut()
         .unwrap()
@@ -781,7 +781,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
             "scope":{"scope":"project","project_id":"ops"},"position":0,"name":"repo",
             "payload":{"kind":"repository","source":repository,"reference":"HEAD","checkout_dir":"ops"}
         }})).send().unwrap().error_for_status().unwrap();
-    let mut graph = named_owner(&instance, &["workflow", "definition", "show", workflow]);
+    let mut graph = named_owner(&instance, &["workflow", "show", workflow]);
     graph["transitions"][0]["requirements"] = json!([{"kind":"file","name":"proof"}]);
     let edited: Value = http()
         .put(format!("{url}/v1/workflows/{workflow}"))
@@ -1507,7 +1507,7 @@ fn owner_moves_a_claimed_issue_by_qualified_reference_and_shell_project() {
     let integration = activation::named_actor(&instance, root.path());
     let project = named_owner(&instance, &["project", "show"]);
     let workflow = project["default_workflow_id"].as_str().unwrap();
-    let mut definition = named_owner(&instance, &["workflow", "definition", "show", workflow]);
+    let mut definition = named_owner(&instance, &["workflow", "show", workflow]);
     let active = WorkflowStateId::IMPLEMENT.as_str();
     let destination = Uuid::new_v4().to_string();
     definition["states"]

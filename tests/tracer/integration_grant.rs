@@ -150,13 +150,13 @@ fn owner_manages_named_integration_grant_with_observed_version() {
             .args(["project", "show"]),
     );
     let workflow_id = settings["default_workflow_id"].as_str().unwrap();
-    let workflow_revision = super::deployment::success(instance.instance_cli().args([
-        "workflow",
-        "definition",
-        "show",
-        workflow_id,
-    ]))["revision"]
-        .to_string();
+    let workflow_revision =
+        super::deployment::success(
+            instance
+                .instance_cli()
+                .args(["workflow", "show", workflow_id]),
+        )["revision"]
+            .to_string();
     let create = |id, name| {
         let reference = format!("work/{id}");
         super::deployment::success(instance.cli().args([

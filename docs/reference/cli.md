@@ -27,9 +27,12 @@ In an agent run, the temporary run key already identifies the run's instance and
 
 - **Project-scoped commands** (`issue`, `artifact`, `context`, `journal`, `project show/pause/resume/archive/unarchive/set-default-workflow`, `usage export`): pass `--project INSTANCE/PROJECT`, set `SHUNT_PROJECT=INSTANCE/PROJECT`, or supply a qualified `INSTANCE/PROJECT/NUMBER` issue reference.
 - **Run journal reads**: with a run key, use `shunt journal show` without a project, state, or version selector.
-- **Read-oriented instance commands** (`project list`, `workflow definition show`, `agent list`, `agent history`, `member list`, `integration key show`, `integration grant show`): resolve the instance in order from `--instance`, then `SHUNT_INSTANCE`, then the instance prefix of `SHUNT_PROJECT`. If none is set, the command fails locally without making a request.
-- **Mutating / administrative instance commands** (member grants/revocations, `agent cancel`, `workflow definition create/edit/retire`, `integration key/grant` writes, `restore status/activate`): require an explicit `--instance` flag or `SHUNT_INSTANCE`. They do not infer the instance from `SHUNT_PROJECT`.
+- **Issue watch**: use the project-scoped form for an issue number. For an issue in the default project, a direct user can select an instance and pass the issue UUID. In another project, pass the UUID with `--project INSTANCE/PROJECT` or use `INSTANCE/PROJECT/NUMBER`. Do not pass a separate instance selector with either form. An integration selects an instance and passes a UUID or `--queue` for the default project.
+- **Read-oriented instance commands** (`project list`, `workflow list`, `workflow show`, `agent list`, `agent history`, `member list`, `integration key show`, `integration grant show`): resolve the instance in order from `--instance`, then `SHUNT_INSTANCE`, then the instance prefix of `SHUNT_PROJECT`. If none is set, the command fails locally without making a request.
+- **Mutating / administrative instance commands** (member grants/revocations, `agent cancel`, `workflow create/edit/retire`, `integration key/grant` writes, `restore status/activate`): require an explicit `--instance` flag or `SHUNT_INSTANCE`. They do not infer the instance from `SHUNT_PROJECT`.
 - **Deployment-level commands** (`instance list`, `member keys`, `runner list/show/register/pause/resume/rotate-key/revoke-key/activity`): talk to the deployment origin directly without an instance selector.
+
+`shunt workflow list` lists current definitions by UUID, with each workflow's name and revision. This includes workflows not used as project defaults. Pass a non-null `next_after` to `--after` to continue. Use `workflow show` to read a full definition.
 
 ## Environment variables
 

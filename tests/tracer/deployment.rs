@@ -923,6 +923,25 @@ fn explicit_instance_selection_distinguishes_two_owners_and_named_integrations()
             "transitions": [],
         }),
     ));
+    let list_workflows =
+        |instance, key| get(&format!("{url}/instances/{instance}/v1/workflows"), key);
+    let work = json_response(list_workflows("work", &alice));
+    assert!(
+        work["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|head| head["id"] == workflow.to_string())
+    );
+    let lab = json_response(list_workflows("lab", &bob));
+    assert_eq!(lab["items"].as_array().unwrap().len(), 1);
+    assert_ne!(lab["items"][0]["id"], workflow.to_string());
+    assert_eq!(
+        list_workflows("lab", &alice).status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(list_workflows("work", &bob).status(), StatusCode::FORBIDDEN);
+
     let create_with_workflow = |instance: &str, key: &str| {
         post(
             &format!("{url}/instances/{instance}/v1/projects/default/issues"),

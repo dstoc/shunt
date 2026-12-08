@@ -101,7 +101,7 @@ destination := {"kind": "external_actor", "actor": "ci"} if {
 }
 ```
 
-> Replace `implement_state` and `check_state` with the actual state UUIDs from `shunt --instance work workflow definition show WORKFLOW_ID`.
+> Replace `implement_state` and `check_state` with the actual state UUIDs from `shunt --instance work workflow show WORKFLOW_ID`.
 
 ## How routed pairs interact with runners
 

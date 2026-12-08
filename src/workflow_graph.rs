@@ -21,6 +21,19 @@ pub const MAX_WORKFLOW_EDIT_BYTES: usize =
     MAX_DEFINITION_BYTES + 4 * (2 + MAX_STATES + 3 * MAX_TRANSITIONS) + 9;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+pub struct WorkflowSummary {
+    pub id: Uuid,
+    pub name: String,
+    pub revision: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+pub struct WorkflowPage {
+    pub items: Vec<WorkflowSummary>,
+    pub next_after: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowDefinition {
     pub id: Uuid,

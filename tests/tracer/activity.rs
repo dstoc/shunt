@@ -261,7 +261,7 @@ fn watch_command(url: &str, id: &str, key: &str) -> Command {
     command
         .env("SHUNT_API_KEY", key)
         .env("SHUNT_SERVER", url)
-        .args(["workflow", "watch", id])
+        .args(["issue", "watch", id])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command
@@ -271,7 +271,7 @@ fn named_watch_command(named: &deployment::NamedInstance, actor: &str, id: &str)
     let mut command = named.instance_cli();
     command
         .env("SHUNT_API_KEY", actor)
-        .args(["workflow", "watch", id])
+        .args(["issue", "watch", id])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command
@@ -307,7 +307,7 @@ pub(super) fn watch_frames(mut command: Command) -> (Process, mpsc::Receiver<Val
 }
 
 #[test]
-fn workflow_watch_streams_cli_frames_and_resumes_after_server_restart() {
+fn issue_watch_streams_cli_frames_and_resumes_after_server_restart() {
     let root = TempDir::new().unwrap();
     let (mut server, named) = deployment::NamedInstance::start(root.path(), "work");
     let url = &named.url;
@@ -320,21 +320,22 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
     );
     let issue = super::blockers::named_new_issue(&named, "watch fixture");
     let other = super::blockers::named_new_issue(&named, "unrelated fixture");
-    let next = |frames: &mpsc::Receiver<Value>| {
-        frames
-            .recv_timeout(WAIT)
-            .expect("workflow watch JSON frame")
-    };
-    let assert_refused = |mut command: Command, status, key: &str| {
+    let next =
+        |frames: &mpsc::Receiver<Value>| frames.recv_timeout(WAIT).expect("issue watch JSON frame");
+    let assert_refused = |mut command: Command, diagnostic: &str, key: &str| {
         let mut denied = Process(command.spawn().unwrap());
         assert!(!denied.wait_for_exit().success());
         let stdout = std::io::read_to_string(denied.0.stdout.take().unwrap()).unwrap();
         let stderr = std::io::read_to_string(denied.0.stderr.take().unwrap()).unwrap();
         assert!(stdout.is_empty(), "{stdout}");
-        assert!(stderr.contains(&format!("HTTP {status}")), "{stderr}");
+        assert!(stderr.contains(diagnostic), "{stderr}");
         assert!(!stderr.contains(key));
     };
-    assert_refused(watch_command(&named.origin, &issue, RUNNER), 404, RUNNER);
+    assert_refused(
+        watch_command(&named.origin, &issue, RUNNER),
+        "not available for these credentials",
+        RUNNER,
+    );
 
     activation::named_observation(&named, &actor, &issue);
     activation::named_observation(&named, &actor, &other);
@@ -471,7 +472,7 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
     );
     let mut rejected = named_watch_command(&named, &actor, &issue);
     rejected.args(["--after", &ahead, "--snapshot"]);
-    assert_refused(rejected, 409, &actor);
+    assert_refused(rejected, "HTTP 409", &actor);
 
     let (_client, frames) = named_watch(&named, &actor, &issue, &["--snapshot"]);
     let snapshot = next(&frames);
@@ -1187,7 +1188,7 @@ destination := {{"kind":"any_actor"}} if input.state.id == "{QUEUE_INITIAL}"
         std::io::read_to_string(cli.0.stderr.take().unwrap()).unwrap()
     };
     let limit = reject(&["--snapshot"]);
-    assert!(limit.contains("HTTP 409") && limit.contains("workflow watch --queue --after 0"));
+    assert!(limit.contains("HTTP 409") && limit.contains("issue watch --queue --after 0"));
     assert!(!limit.contains("actor activity snapshot exceeds 128 issues"));
     assert!(!limit.contains(actor.as_str()));
     assert_eq!(

@@ -279,6 +279,40 @@ fn owns_transitions(
 }
 
 impl Store {
+    pub(crate) fn owner_workflows(
+        &self,
+        key: &str,
+        after: Option<Uuid>,
+    ) -> Result<shunt::workflow_graph::WorkflowPage> {
+        use shunt::workflow_graph::{WorkflowPage, WorkflowSummary};
+        const PAGE_LIMIT: usize = 32;
+        execution_access::direct_principal(&self.db, &self.keys, key)?;
+        let mut stmt = self.db.prepare(
+            "SELECT h.id,d.name,h.revision FROM active_workflow_heads h
+             JOIN workflow_definitions d ON d.revision=h.revision
+             WHERE h.id>?1 ORDER BY h.id LIMIT ?2",
+        )?;
+        let mut rows = stmt.query(params![
+            after.map(|id| id.to_string()).unwrap_or_default(),
+            PAGE_LIMIT + 1
+        ])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            items.push(WorkflowSummary {
+                id: parse_id(&row.get::<_, String>(0)?)?,
+                name: row.get(1)?,
+                revision: row.get(2)?,
+            });
+        }
+        let next_after = if items.len() > PAGE_LIMIT {
+            items.pop();
+            items.last().map(|item| item.id)
+        } else {
+            None
+        };
+        Ok(WorkflowPage { items, next_after })
+    }
+
     pub(crate) fn owner_workflow(
         &self,
         key: &str,

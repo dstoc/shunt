@@ -18,7 +18,7 @@ mod qualified_activity;
 mod qualified_transition;
 mod usage_export;
 
-use shunt::workflow_graph::{MAX_WORKFLOW_EDIT_BYTES, WorkflowDefinition};
+use shunt::workflow_graph::{MAX_WORKFLOW_EDIT_BYTES, WorkflowDefinition, WorkflowPage};
 use std::future::IntoFuture;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -215,7 +215,9 @@ fn routes(app: App) -> Router {
         )
         .route(
             "/v1/workflows",
-            post(create_workflow).layer(DefaultBodyLimit::max(MAX_WORKFLOW_EDIT_BYTES)),
+            get(list_workflows)
+                .post(create_workflow)
+                .layer(DefaultBodyLimit::max(MAX_WORKFLOW_EDIT_BYTES)),
         )
         .route(
             "/v1/workflows/{id}",
@@ -1031,6 +1033,24 @@ async fn activate_restore(
 async fn read_policy(State(app): State<App>, h: HeaderMap) -> Result<Json<Policy>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(app.db(move |db| db.destination_policy(&key)).await?))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkflowListQuery {
+    after: Option<Uuid>,
+}
+
+async fn list_workflows(
+    State(app): State<App>,
+    Query(query): Query<WorkflowListQuery>,
+    h: HeaderMap,
+) -> Result<Json<WorkflowPage>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(
+        app.db(move |db| db.owner_workflows(&key, query.after))
+            .await?,
+    ))
 }
 
 #[derive(serde::Deserialize)]

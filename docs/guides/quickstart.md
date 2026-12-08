@@ -89,9 +89,10 @@ export SHUNT_PROJECT=work/default
 
 curl -fsS "$SHUNT_SERVER/readyz"
 shunt instance list
+shunt workflow list
 ```
 
-`shunt instance list` should print `["work"]`. See the [CLI reference](../reference/cli.md#instance-and-project-scoping) for how `--instance`, `--project`, `SHUNT_INSTANCE`, and `SHUNT_PROJECT` resolve scope.
+`shunt instance list` should print `["work"]`, and `shunt workflow list` should include the Starter workflow. See the [CLI reference](../reference/cli.md#instance-and-project-scoping) for how `--instance`, `--project`, `SHUNT_INSTANCE`, and `SHUNT_PROJECT` resolve scope.
 
 ## 3. Install a starter routing policy
 

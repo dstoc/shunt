@@ -763,7 +763,7 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
     let mut watcher = instance.instance_cli();
     watcher
         .env("SHUNT_API_KEY", &actor)
-        .args(["workflow", "watch", "--queue", "--snapshot"]);
+        .args(["issue", "watch", "--queue", "--snapshot"]);
     let (watch, frames) = watch_frames(watcher);
     let snapshot = queue_frame(&frames);
     let issues = snapshot["issues"].as_array().unwrap();

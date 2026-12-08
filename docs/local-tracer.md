@@ -394,7 +394,7 @@ On a stale move, refresh the observed issue version and check the destination de
 Use the direct user key. Prepare a JSON definition with a new workflow UUID, a unique name, and stable state and transition UUIDs. Leave out `revision`. Shunt assigns it on creation.
 
 ```bash
-SHUNT_SERVER="$url" "$bin" --instance work workflow definition create workflow.json
+SHUNT_SERVER="$url" "$bin" --instance work workflow create workflow.json
 ```
 
 The HTTP equivalent is `POST /v1/workflows` with the definition as its JSON body. The CLI and API use the same size limits as workflow edits. Retry with the same UUID and graph to recover the original definition and revision. A UUID already used for a different graph returns a conflict. A restore hold prevents fresh creation until activation.
@@ -403,19 +403,21 @@ The server records one publication per workflow revision, including bootstrap. C
 
 ## Edit a workflow definition
 
+Run `shunt --instance work workflow list` to discover the current definitions, including workflows not selected as a project default. Each item lists its UUID, name, and current revision. When `next_after` is non-null, pass it to `--after` to read the next page.
+
 Use the direct user key. Read the current definition, edit the JSON, and submit the file with its original `id` and `revision`.
 
 ```bash
-SHUNT_SERVER="$url" "$bin" --instance work workflow definition show "$workflow_id" > workflow.json
-SHUNT_SERVER="$url" "$bin" --instance work workflow definition edit "$workflow_id" workflow.json
-SHUNT_SERVER="$url" "$bin" --instance work workflow definition show "$workflow_id" --revision "$old_revision"
+SHUNT_SERVER="$url" "$bin" --instance work workflow show "$workflow_id" > workflow.json
+SHUNT_SERVER="$url" "$bin" --instance work workflow edit "$workflow_id" workflow.json
+SHUNT_SERVER="$url" "$bin" --instance work workflow show "$workflow_id" --revision "$old_revision"
 ```
 
 The edit publishes a new revision. Preserve the initial state and the IDs of retained states. A state UUID keeps its category, including when the original workflow re-adds it. Use a fresh UUID for a different category. An edit can remove one noninitial state after clearing its live references and removing its incident transitions. A conflict identifies a remaining reference. Earlier revisions stay readable. If the observed revision is stale, read the current definition before editing again. Issues keep their current entry, and the server refreshes routes for the edited workflow. Inspect the issue or claim again before taking an action.
 
 The CLI writes compact JSON. The edit endpoint allows up to 68,881 bytes for a complete definition. The CLI accepts formatted files up to 275,524 bytes and compacts them before sending.
 
-To retire an unused definition, use the owner key and run `shunt --instance work workflow definition retire "$workflow_id" --base-revision "$revision"` with the observed current revision. The HTTP equivalent is `DELETE /v1/workflows/{id}?base_revision=N`. A stale revision or a live reference returns HTTP 409. References in archived projects still count. When several projects share a workflow, change every project default and move every current issue off the workflow before retiring it. Explicit historical revision reads and exact workflow-create replay remain available, including during a restore hold. Fresh issue creation and project defaults require a current workflow.
+To retire an unused definition, use the owner key and run `shunt --instance work workflow retire "$workflow_id" --base-revision "$revision"` with the observed current revision. The HTTP equivalent is `DELETE /v1/workflows/{id}?base_revision=N`. A stale revision or a live reference returns HTTP 409. References in archived projects still count. When several projects share a workflow, change every project default and move every current issue off the workflow before retiring it. Explicit historical revision reads and exact workflow-create replay remain available, including during a restore hold. Fresh issue creation and project defaults require a current workflow.
 
 The HTTP equivalents are `GET /v1/workflows/{id}` with optional `revision` and `PUT /v1/workflows/{id}` with the edited definition as its JSON body. An owner can read definitions during a restore hold. Workflow edits resume after restore activation.
 

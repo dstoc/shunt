@@ -3,7 +3,7 @@ use std::{any::TypeId, collections::HashSet};
 use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, Command};
 use shunt::protocol::{AgentHandoff, ClaimWorkflow, Created, ExternalWorkflow, WorkflowView};
-use shunt::workflow_graph::WorkflowDefinition;
+use shunt::workflow_graph::{WorkflowDefinition, WorkflowPage};
 use ts_rs::{Config, TS, TypeVisitor};
 use uuid::Uuid;
 
@@ -109,25 +109,7 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
                 })
         })
         .mut_subcommand("artifact", artifact_help)
-        .mut_subcommand("workflow", |workflow| {
-            workflow
-                .mut_subcommand("definition", |definition| {
-                    definition.mut_subcommands(workflow_help)
-                })
-                .mut_subcommand("watch", |watch| {
-                    typed_help::<WatchFrame<'static>>(
-                        watch,
-                        concat!(
-                            "NDJSON Output\n",
-                            "Each stdout line is one frame.\n",
-                            "ISSUE emits IssueActivity events. With --snapshot, issue is null when it does not match.\n",
-                            "--queue emits ActorEvent events for the selected instance’s default project. With --snapshot, issues is a list.\n",
-                            "Save the checkpoint's through value for --after."
-                        ),
-                        None,
-                    )
-                })
-        })
+        .mut_subcommand("workflow", |workflow| workflow.mut_subcommands(workflow_help))
         .mut_subcommand("integration", |integration| {
             integration.mut_subcommand("key", |key| {
                 key.mut_subcommands(|sub| typed_help::<crate::integration_key::KeyView>(
@@ -187,9 +169,16 @@ const WORKFLOW_INPUT: &str = "Unknown fields are rejected.\n\
 
 fn workflow_help(command: Command) -> Command {
     let revision = match command.get_name() {
+        "list" => {
+            return typed_help::<WorkflowPage>(
+                command,
+                "JSON Output\nPass next_after to --after.",
+                None,
+            );
+        }
         "show" => return typed_help::<WorkflowDefinition>(command, "JSON Output", None),
         "create" => "Omit revision when creating a workflow.",
-        "edit" => "Use the revision from workflow definition show.",
+        "edit" => "Use the revision from workflow show.",
         _ => return command,
     };
     with_json_help(
@@ -493,12 +482,24 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             "JSON Output\nThe state entry fields are null if the issue has no entry.",
             None,
         ),
-        ("watch", Owner) => command.after_long_help(format!(
+        ("watch", Owner) => command.mut_arg("queue", |arg| arg.hide(true)).after_long_help(format!(
             "JSON Output\nOne object per line. Only issue frames are emitted; queue variants do not apply. A snapshot has a null issue when its state does not match. Save checkpoint.through for --after.\n\n{}",
             json_types::<WatchFrame<'static>>(None),
         )),
+        ("watch", Integration) => command
+            .mut_arg("issue", |arg| arg.help("Issue UUID to follow."))
+            .after_long_help(format!(
+                concat!(
+                    "NDJSON Output\n",
+                    "Each stdout line is one frame.\n",
+                    "ISSUE emits IssueActivity events. With --snapshot, issue is null when it does not match.\n",
+                    "--queue emits ActorEvent events for the selected instance’s default project. With --snapshot, issues is a list.\n",
+                    "Save the checkpoint's through value for --after.\n\n{}"
+                ),
+                json_types::<WatchFrame<'static>>(None),
+            )),
         ("watch", Run) => command.mut_args(|arg| {
-            let filtered = matches!(arg.get_id().as_str(), "state" | "kind" | "since" | "until" | "history_through");
+            let filtered = matches!(arg.get_id().as_str(), "queue" | "state" | "kind" | "since" | "until" | "history_through");
             arg.hide(filtered)
         }),
         ("usage", Owner) => typed_help::<IssueUsage>(
@@ -522,7 +523,8 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                 "execute" => false,
                 "agent" => kind == Owner,
                 "issue" => matches!(kind, Owner | Run | Integration),
-                "workflow" | "context" => matches!(kind, Owner | Integration),
+                "workflow" => kind == Owner,
+                "context" => matches!(kind, Owner | Integration),
                 "journal" => matches!(kind, Owner | Integration | Run),
                 "artifact" => matches!(kind, Owner | Run),
                 "runner" => matches!(kind, Owner | Runner),
@@ -633,25 +635,6 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                 sub
             }
         })
-        .mut_subcommand("workflow", |sub| {
-            sub.mut_subcommands(|verb| {
-                let visible = match verb.get_name() {
-                    "definition" => kind == Owner,
-                    "watch" => matches!(kind, Owner | Integration),
-                    _ => kind == Integration,
-                };
-                let verb = verb.hide(!visible);
-                if verb.get_name()=="watch" && kind==Owner {
-                    verb.mut_arg("queue", |arg| arg.hide(true))
-                        .after_long_help(format!(
-                            "NDJSON Output\nEach stdout line is one frame.\nISSUE emits IssueActivity events. With --snapshot, issue is null when it does not match.\nSave the checkpoint's through value for --after.\n\n{}",
-                            json_types::<WatchFrame<'static>>(None),
-                        ))
-                } else {
-                    verb
-                }
-            })
-        })
         .mut_subcommand("issue", |sub| {
             sub.mut_subcommands(|verb| {
                 let visible = match verb.get_name() {
@@ -661,7 +644,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                         matches!(kind, Owner | Run)
                     }
                     "handoff" | "queue" | "claim" => kind == Run,
-                    "watch" => matches!(kind, Owner | Run),
+                    "watch" => matches!(kind, Owner | Run | Integration),
                     "actions" => matches!(kind, Owner | Run | Integration),
                     "transition" => matches!(kind, Owner | Run | Integration),
                     "move" | "approve" | "reject" => matches!(kind, Owner | Integration),
