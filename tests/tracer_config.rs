@@ -2384,13 +2384,17 @@ fn owner_history_help_distinguishes_issue_and_run_shapes() {
 }
 
 #[test]
-fn active_agent_list_help_describes_json_only_for_owner() {
-    let help = |key: &str, args: &[&str]| {
-        let output = cli().env("SHUNT_API_KEY", key).args(args).output().unwrap();
+fn agent_list_help_separates_owned_and_shared_json() {
+    let help = |key: Option<&str>, args: &[&str]| {
+        let mut command = cli();
+        if let Some(key) = key {
+            command.env("SHUNT_API_KEY", key);
+        }
+        let output = command.args(args).output().unwrap();
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout).unwrap()
     };
-    let owner = "sk-shu-synthetic-owner";
+    let owner = Some("sk-shu-synthetic-owner");
     let long = help(owner, &["agent", "list", "--help"]);
     for fragment in [
         "JSON Output",
@@ -2402,10 +2406,38 @@ fn active_agent_list_help_describes_json_only_for_owner() {
         assert!(long.contains(fragment), "{fragment:?} missing from {long}");
     }
     assert!(!help(owner, &["agent", "list", "-h"]).contains("JSON Output"));
+
+    let integration = Some("sk-she-synthetic-integration");
+    let shared = help(integration, &["agent", "list", "--help"]);
+    for fragment in [
+        "JSON Output",
+        "type SharedRunPage =",
+        "type SharedRun =",
+        "next_cursor:",
+        "registered_at:",
+    ] {
+        assert!(
+            shared.contains(fragment),
+            "{fragment:?} missing from {shared}"
+        );
+    }
+    for private in [
+        "type ActiveAgentRun",
+        "runner:",
+        "runner_name:",
+        "launch_context:",
+        "logs:",
+        "receipt:",
+        "usage:",
+        "stop_pending",
+    ] {
+        assert!(!shared.contains(private), "{private:?} leaked in {shared}");
+    }
+    assert!(!help(integration, &["agent", "list", "-h"]).contains("JSON Output"));
     for key in [
-        "sk-shr-synthetic-run",
-        "sk-shn-synthetic-runner",
-        "sk-she-synthetic-integration",
+        None,
+        Some("sk-shr-synthetic-run"),
+        Some("sk-shn-synthetic-runner"),
     ] {
         assert!(!help(key, &["agent", "list", "--help"]).contains("JSON Output"));
     }
