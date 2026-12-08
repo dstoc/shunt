@@ -633,8 +633,17 @@ impl Store {
     }
 
     pub(crate) fn destination_policy(&self, key: &str) -> Result<Policy> {
-        execution_access::require_owner(&self.db, &self.keys, key)?;
-        Ok(self.db.query_row(
+        self.observe_routing_policy(key).map(|(policy, _)| policy)
+    }
+
+    pub(crate) fn observe_routing_policy(
+        &self,
+        key: &str,
+    ) -> Result<(Policy, instance_configuration::Authorization)> {
+        use instance_configuration::{Authorization, Permission};
+        let tx = self.db.unchecked_transaction()?;
+        let actor = Authorization::check(&tx, &self.keys, key, Permission::ManageRouting)?;
+        let policy = tx.query_row(
             "SELECT revision,coalesce(source,'') FROM routing_policy WHERE singleton=1",
             [],
             |row| {
@@ -643,12 +652,31 @@ impl Store {
                     source: row.get(1)?,
                 })
             },
-        )?)
+        )?;
+        Ok((policy, actor))
     }
 
+    #[cfg(test)]
     pub(crate) fn install_destination(&mut self, key: &str, body: ReplacePolicy) -> Result<Policy> {
-        let tx = self.db.transaction()?;
-        execution_access::require_owner(&tx, &self.keys, key)?;
+        let (_, observed) = self.observe_routing_policy(key)?;
+        self.install_validated_destination(key, body, observed)
+    }
+
+    pub(crate) fn install_validated_destination(
+        &mut self,
+        key: &str,
+        body: ReplacePolicy,
+        observed: instance_configuration::Authorization,
+    ) -> Result<Policy> {
+        use instance_configuration::{Authorization, Permission};
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let actor = Authorization::check(&tx, &self.keys, key, Permission::ManageRouting)?;
+        // A changed grant or credential cannot reuse validation performed under the old authority.
+        if actor != observed {
+            return Err(Error::Unauthorized);
+        }
         let changed = tx.execute(
             "UPDATE routing_policy SET revision=revision+1,source=nullif(?,'')
              WHERE singleton=1 AND revision=?",
@@ -657,8 +685,17 @@ impl Store {
         if changed != 1 {
             return Err(Error::Conflict("stale policy revision"));
         }
+        let revision = body.base_revision + 1; // The successful UPDATE checked overflow and exact match.
+        if actor.delegated() {
+            let event =
+                activity::record_instance_event(&tx, "routing_policy_replaced", actor.actor())?;
+            actor.record(&tx, event, Some(revision))?;
+        }
         tx.commit()?;
-        self.destination_policy(key)
+        Ok(Policy {
+            revision,
+            source: body.source,
+        })
     }
 
     pub(super) fn project_supports_pickup(&self, project: &str) -> bool {

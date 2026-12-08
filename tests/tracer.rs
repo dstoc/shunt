@@ -34,6 +34,8 @@ mod installed_acceptance;
 mod integration_comments;
 #[path = "tracer/integration_grant.rs"]
 mod integration_grant;
+#[path = "tracer/integration_instance_config.rs"]
+mod integration_instance_config;
 #[path = "tracer/integration_issue_create.rs"]
 mod integration_issue_create;
 #[path = "tracer/integration_issue_metadata.rs"]

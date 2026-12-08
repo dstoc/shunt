@@ -42,6 +42,7 @@ use shunt::protocol::{
 };
 use uuid::Uuid;
 
+mod routing_cli;
 mod usage_export;
 
 #[derive(Parser)]
@@ -122,6 +123,11 @@ enum Command {
     Workflow {
         #[command(subcommand)]
         command: Workflow,
+    },
+    /// Show and replace the instance routing policy.
+    Routing {
+        #[command(subcommand)]
+        command: routing_cli::Command,
     },
     /// Create, inspect, and manage issues.
     Issue {
@@ -592,7 +598,8 @@ fn command_instance(
         | Command::Agent {
             command: agent_cli::Command::Cancel { .. },
         }
-        | Command::Workflow { .. } => {
+        | Command::Workflow { .. }
+        | Command::Routing { .. } => {
             anyhow::bail!("select an instance with --instance or SHUNT_INSTANCE")
         }
         _ => return Ok(None),
@@ -722,6 +729,7 @@ fn main() -> Result<()> {
         Command::Runner(config) => config.run(server),
         Command::Execute(config) => executor::execute(server()?, config),
         Command::Workflow { command } => command.run(server()?),
+        Command::Routing { command } => command.run(server()?),
         Command::Issue {
             command:
                 Issue::Handoff {

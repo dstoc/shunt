@@ -99,16 +99,13 @@ shunt workflow list
 A fresh instance has no routing policy, so ready issues stay held until you install one. This Rego policy routes ready issues to an agent using the `local-command/fixed` model and effort pair—the default pair advertised by the local runner below:
 
 ```bash
-policy() {
-  curl -fsS --header @<(printf 'Authorization: Bearer %s\n' "$SHUNT_API_KEY") \
-    "$@" "$SHUNT_SERVER/instances/work/v1/policy"
-}
+cat > "$work/routing.rego" <<'REGO'
+package shunt.routing
+destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]}
+REGO
 
-base=$(policy | jq -er .revision)
-jq -n --argjson base "$base" \
-  --arg source $'package shunt.routing\ndestination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]}' \
-  '{base_revision: $base, source: $source}' |
-  policy --request PUT --header 'Content-Type: application/json' --data-binary @- >/dev/null
+base=$(shunt --instance work routing show | jq -er .revision)
+shunt --instance work routing set "$work/routing.rego" --base-revision "$base"
 ```
 
 See [Routing policies](routing.md) to route by state, label, or project across agents, integrations, and people.

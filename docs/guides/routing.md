@@ -1,28 +1,22 @@
 # Routing policies
 
-Each Shunt instance has one optional Rego routing policy that decides who can act on a ready issue. A fresh instance starts with no policy, so ready issues stay held until the instance owner installs one.
+Each Shunt instance has one optional Rego routing policy that decides who can act on a ready issue. A fresh instance starts with no policy, so ready issues stay held until an authorized operator installs one.
 
 Routing decides **who** is eligible to take the next step. It never grants claim or action authority on its own—Shunt still checks membership, integration grants, workflow actor restrictions, execution consent, and runner capacity inside the transaction that commits work.
 
 ## Inspect and update the policy
 
-The instance owner reads and replaces the routing policy through the instance HTTP API using their direct-user key in `SHUNT_API_KEY`:
+The instance owner or an integration with `manage-routing-policy` can read and replace the policy. Grant this capability only to a trusted policy author: the policy evaluates eligible work across the instance and can change routing for any project. Project grants do not limit the scope of the policy, and policy authorship does not grant project access.
 
-```bash
-policy() {
-  curl -fsS --header @<(printf 'Authorization: Bearer %s\n' "$SHUNT_API_KEY") \
-    "$@" "$SHUNT_SERVER/instances/work/v1/policy"
-}
+Use an explicit instance when inspecting or replacing the policy:
 
-# Inspect the current revision and source
-policy | jq .
-
-# Replace the policy using the observed revision
-base=$(policy | jq -er .revision)
-jq -n --argjson base "$base" --rawfile source routing.rego \
-  '{base_revision: $base, source: $source}' |
-  policy --request PUT --header 'Content-Type: application/json' --data-binary @-
+```sh
+shunt --instance work routing show
+base=$(shunt --instance work routing show | jq -er .revision)
+shunt --instance work routing set routing.rego --base-revision "$base"
 ```
+
+An empty file removes the policy. The HTTP API accepts the same operations as `GET` and `PUT` on `/instances/work/v1/policy`. Send `{"base_revision":N,"source":"..."}` to replace it.
 
 Shunt parses nonempty Rego source before advancing the policy revision and re-evaluates ready issues against the new policy. Existing live claims are not revoked when a policy changes, though new actions and fresh pickup follow the updated route.
 

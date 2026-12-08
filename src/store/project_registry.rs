@@ -110,7 +110,7 @@ impl Store {
             {
                 return Err(Error::Unauthorized);
             }
-            (grant.scope == GrantScope::Selected).then_some(grant.grant_id)
+            (grant.scope != GrantScope::All).then_some(grant.grant_id)
         } else {
             execution_access::direct_principal(&tx, &self.keys, key)?;
             None

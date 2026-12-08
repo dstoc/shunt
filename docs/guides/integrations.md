@@ -34,7 +34,7 @@ shunt --instance work integration key revoke ci --base-version "$key_version"
 
 ## 2. Grant project access and capabilities
 
-A newly registered integration has no project access until the instance owner sets a grant. Read the opaque `version` token with `integration grant show` before changing or revoking it:
+A newly registered integration has no grant. The instance owner controls project selection and capabilities. Read the opaque `version` token with `integration grant show` before changing or revoking it:
 
 ```sh
 grant_version=$(shunt --instance work integration grant show ci | jq -er .version)
@@ -53,7 +53,7 @@ shunt --instance work integration grant set ci --all \
   --base-version "$grant_version"
 ```
 
-To remove all project access without revoking the key:
+To remove the grant and all its capabilities without revoking the key:
 
 ```sh
 shunt --instance work integration grant revoke ci --base-version "$grant_version"
@@ -75,6 +75,24 @@ shunt --instance work integration grant revoke ci --base-version "$grant_version
 | `read-issues` | List and inspect shared issues, labels, comments, and retained comment revisions. Relations omit endpoints or resolution paths outside the grant. |
 | `read-artifacts` | List attachments, inspect retained versions, and retrieve their exact stored contents. |
 | `review-proposals` | Approve or reject quarantined issues created by agents (`issue approve`, `issue reject`). |
+
+### Delegate instance configuration
+
+Use a separate integration identity for configuration when possible. These capabilities apply to one instance, independent of which projects its grant names.
+
+| Capability | What it allows in the instance |
+| --- | --- |
+| `read-workflows` | List and show shared definitions, including workflows that no project uses. |
+| `manage-workflows` | Read, create, edit, and retire shared definitions. Normal validation, revision, and live-reference checks apply. |
+| `manage-routing-policy` | Inspect and replace the routing policy with `routing show` and `routing set`. Normal validation and revision checks apply. The capability does not allow editing workflows. |
+
+```sh
+grant_version=$(shunt --instance work integration grant show configurator | jq -er .version)
+shunt --instance work integration grant set configurator --no-projects \
+  --capability manage-workflows --base-version "$grant_version"
+```
+
+`--no-projects` sets an active grant without project membership. It does not mean `--all` or revoke the grant. The equivalent API scope is `{"scope":"no_projects","capabilities":["manage-workflows"]}`. Configuration grants do not let an integration inspect project work or receive routed issues, even if the policy names that integration as a destination. An owner can deliberately combine instance capabilities with project access in the same grant.
 
 ### Read shared work
 

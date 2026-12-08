@@ -110,6 +110,10 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
         })
         .mut_subcommand("artifact", artifact_help)
         .mut_subcommand("workflow", |workflow| workflow.mut_subcommands(workflow_help))
+        .mut_subcommand("routing", |routing| {
+            routing.mut_subcommands(|sub| typed_help::<shunt::protocol::Policy>(
+                sub, "JSON Output\nAn empty source means no policy is installed.", None))
+        })
         .mut_subcommand("integration", |integration| {
             integration.mut_subcommand("key", |key| {
                 key.mut_subcommands(|sub| typed_help::<crate::integration_key::KeyView>(
@@ -536,7 +540,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                 "execute" => false,
                 "agent" => kind == Owner,
                 "issue" => matches!(kind, Owner | Run | Integration),
-                "workflow" => kind == Owner,
+                "workflow" | "routing" => matches!(kind, Owner | Integration),
                 "project" => matches!(kind, Owner | Integration),
                 "context" => matches!(kind, Owner | Integration),
                 "journal" => matches!(kind, Owner | Integration | Run),
