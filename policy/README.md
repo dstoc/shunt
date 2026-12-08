@@ -2,7 +2,7 @@
 
 ## Destination routing
 
-The live server uses `data.shunt.routing.destination` to route ready issues. Use `package shunt.routing` and define one complete `destination` rule. This minimal program is used by the [local tracer](../docs/local-tracer.md#run-one-issue).
+The live server uses `data.shunt.routing.destination` to route ready issues. Use `package shunt.routing` and define one complete `destination` rule. For user-facing routing documentation and examples, see [Routing policies](../docs/guides/routing.md). This minimal program is used by the [local tracer](../docs/local-tracer.md#run-one-issue).
 
 ```rego
 package shunt.routing
@@ -29,4 +29,4 @@ The owner supplies trusted source. Destination routing uses pinned Regorus in th
 
 ## Build and verify
 
-Run `scripts/all-checks.sh` from the repository root with the pinned native toolchain. See [offline verification](../docs/verification.md#offline-verification).
+Run `scripts/all-checks.sh` from the repository root with the pinned native toolchain. See [offline verification](../docs/contributing/verification.md#offline-verification).

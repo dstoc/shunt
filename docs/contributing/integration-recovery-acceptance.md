@@ -1,6 +1,6 @@
 # Integration and recovery acceptance
 
-The [proposal](proposal.md#later-delivery-gates) calls for a CI actor that can catch up after disconnecting, alongside a runner that can recover from lost responses or a process restart. These checks use the Shunt binary, temporary databases, synthetic credentials, and loopback HTTP. They do not contact a pull request provider or exercise its commit-verification API.
+The [proposal](../proposal.md#later-delivery-gates) calls for a CI actor that can catch up after disconnecting, alongside a runner that can recover from lost responses or a process restart. These checks use the Shunt binary, temporary databases, synthetic credentials, and loopback HTTP. They do not contact a pull request provider or exercise its commit-verification API.
 
 | Boundary | Check |
 | --- | --- |

@@ -35,7 +35,7 @@ CARGO_NET_OFFLINE=true RUST_TEST_THREADS=1 scripts/all-checks.sh
 
 ## First end-to-end milestone
 
-For a manual run, use the [local tracer](local-tracer.md#run-one-issue), a fresh database initialized by the candidate, synthetic credentials, and a disposable Git repository. Record the checkout commit and check the marker, claim, and process result with `agent history`. Restart the server on the same database and read the same run again. Use the matching binary to verify and restore a backup. Shunt does not migrate pre-1.0 databases. Record the schema from the backup verification output.
+For a manual run, use the [local tracer](../local-tracer.md#run-one-issue), a fresh database initialized by the candidate, synthetic credentials, and a disposable Git repository. Record the checkout commit and check the marker, claim, and process result with `agent history`. Restart the server on the same database and read the same run again. Use the matching binary to verify and restore a backup. Shunt does not migrate pre-1.0 databases. Record the schema from the backup verification output.
 
 The [installed command check](first-release-acceptance.md#run-the-installed-command-check) adds a canonical startup graph, a claimed agent action, external acceptance at an observed route and workflow revision, exact evidence, and held restore. The regular tracer suite tests these failure boundaries against local processes and SQLite:
 
@@ -52,7 +52,7 @@ Record the tested commit, invocation or selector, fixture inputs, and observed r
 
 ## First-release component evidence
 
-The [proposal](proposal.md#first-release-acceptance) defines the gates. The following tests cover their main boundaries; they do not form one combined run on the candidate. Run a named tracer with `cargo test --locked --test tracer TEST_NAME -- --exact`. Use the [runbook](first-release-acceptance.md) for the ignored tests and the installed executable.
+The [proposal](../proposal.md#first-release-acceptance) defines the gates. The following tests cover their main boundaries; they do not form one combined run on the candidate. Run a named tracer with `cargo test --locked --test tracer TEST_NAME -- --exact`. Use the [runbook](first-release-acceptance.md) for the ignored tests and the installed executable.
 
 | Gate | Executable evidence |
 | --- | --- |
@@ -97,4 +97,4 @@ Run the following tracer tests with a fresh fixture per test. Use `cargo test --
 
 The multi-instance gate needs one shared deployment, not two independent servers. Exercise global runner capacity, isolation of instance activity and authority, and restart and restore with durable reservations. Restore the registry and instance data in isolation with dispatch held. Compare access, cursors, reservations, and referenced blob hashes. Reject an invalid bundle before activation. Reconcile outstanding stops, fence the source, and resume both restored workflows independently.
 
-[Bulk transfer and cutover tooling](proposal.md#bulk-transfer-and-cutover-tooling) is deferred. It is not part of the current release rehearsal.
+[Bulk transfer and cutover tooling](../proposal.md#bulk-transfer-and-cutover-tooling) is deferred. It is not part of the current release rehearsal.

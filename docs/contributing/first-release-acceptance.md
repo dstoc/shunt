@@ -4,7 +4,7 @@ Use one owner, one configured project, synthetic credentials, loopback networkin
 
 ## First-release controls
 
-The owner can [move an issue directly](local-tracer.md#move-an-issue-directly) between distinct active states in its workflow. The move records a state entry and revokes the live claim atomically. Without a direct-move grant, external actors use configured actions on issues routed to them. The owner can also [pause project pickup](local-tracer.md#pause-project-pickup), [revoke a claim or cancel an agent](local-tracer.md#cancel-an-agent-or-revoke-a-claim), and inspect verified process stop. Scoped direct moves by external actors, per-runner pause, and execution-access withdrawal are [later delivery gates](proposal.md#later-delivery-gates).
+The owner can [move an issue directly](../local-tracer.md#move-an-issue-directly) between distinct active states in its workflow. The move records a state entry and revokes the live claim atomically. Without a direct-move grant, external actors use configured actions on issues routed to them. The owner can also [pause project pickup](../local-tracer.md#pause-project-pickup), [revoke a claim or cancel an agent](../local-tracer.md#cancel-an-agent-or-revoke-a-claim), and inspect verified process stop. Scoped direct moves by external actors, per-runner pause, and execution-access withdrawal are [later delivery gates](../proposal.md#later-delivery-gates).
 
 ## Run the installed command check
 
@@ -25,7 +25,7 @@ sha256sum "$prefix/bin/shunt"
 
 ### Run the fixture
 
-Run the [installed fixture](../tests/tracer/installed_acceptance.rs) from that same checkout. Supply the installed binary by its absolute path. The fixture creates its own repository and database. It uses a deterministic local command, the real installed Shunt server, CLI, and executor, and a fixture that supervises launch and supplies stop reports.
+Run the [installed fixture](../../tests/tracer/installed_acceptance.rs) from that same checkout. Supply the installed binary by its absolute path. The fixture creates its own repository and database. It uses a deterministic local command, the real installed Shunt server, CLI, and executor, and a fixture that supervises launch and supplies stop reports.
 
 ```bash
 env -u SHUNT_ACCEPTANCE_EXPECTED_FIXTURE TMPDIR="$work" \
@@ -52,7 +52,7 @@ Require exactly one passing test and an unchanged candidate checkout. Together t
 
 ## Smoke-test a published release asset
 
-If an archive has already been published, test it separately. Use a clean local checkout of the **release tag**, which can differ from the earlier candidate commit. The [release workflow](../.github/workflows/release-please.yml) builds a locked release binary for x86-64 Linux with glibc and packages one file, `shunt`. Compare the archive to the digest recorded for that asset in the published release metadata. Do not derive the expected digest from the downloaded file. Fail the check if the digest is missing or differs.
+If an archive has already been published, test it separately. Use a clean local checkout of the **release tag**, which can differ from the earlier candidate commit. The [release workflow](../../.github/workflows/release-please.yml) builds a locked release binary for x86-64 Linux with glibc and packages one file, `shunt`. Compare the archive to the digest recorded for that asset in the published release metadata. Do not derive the expected digest from the downloaded file. Fail the check if the digest is missing or differs.
 
 In Bash set `tag` to the release tag, `archive` to the absolute path of `shunt-TAG-x86_64-unknown-linux-gnu.tar.gz`, and `expected_sha256` to its recorded SHA-256 hex digest (without the `sha256:` prefix). From the tag's matching source checkout:
 
@@ -103,4 +103,4 @@ The trusted client performed the edit requested by real Codex App Server. Built-
 
 ## Record the outcome
 
-Record pass, fail, skipped, or pending against the exact commit, schema, binary digest, and invocation. Keep the transcripts and any reported fixture revision, issue and run IDs, evidence digest, process outcome, usage, verified stop, and backup or restore result. Record a failing assertion rather than marking the entire gate passed. Redact bearer values and keep disposable data out of release artifacts. The [proposal](proposal.md#first-release-acceptance) defines the acceptance gates; their component tests are mapped in [Verification](verification.md).
+Record pass, fail, skipped, or pending against the exact commit, schema, binary digest, and invocation. Keep the transcripts and any reported fixture revision, issue and run IDs, evidence digest, process outcome, usage, verified stop, and backup or restore result. Record a failing assertion rather than marking the entire gate passed. Redact bearer values and keep disposable data out of release artifacts. The [proposal](../proposal.md#first-release-acceptance) defines the acceptance gates; their component tests are mapped in [Verification](verification.md).

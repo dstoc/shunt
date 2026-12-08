@@ -80,4 +80,4 @@ Choose separate UUIDs for the append and rewrite. The first append creates versi
 
 For writes from an admitted run, use `POST` (append) or `PUT` (rewrite) on `/v1/agents/{run}/journal` at the deployment origin. Send the run key as the bearer and the execution UUID as `execution_id` in the JSON body. An append also sends `request_id` and `entry`; a rewrite sends `request_id`, `base_version`, and `body`.
 
-Archived projects reject new context and journal writes. During a [restore hold](offline-backup.md), members can read retained data, but new writes wait for activation. Restore withdraws integration credentials and grants.
+Archived projects reject new context and journal writes. During a [restore hold](backup-and-restore.md), members can read retained data, but new writes wait for activation. Restore withdraws integration credentials and grants.

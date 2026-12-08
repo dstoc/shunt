@@ -1,6 +1,6 @@
 # Model and effort routing acceptance
 
-The [proposal](proposal.md#model-and-effort-selection) lets the router set an issue's acceptable pairs. Runner profiles supply the pairs and slots they can serve. A policy edit affects new launches and claims, not work an admitted agent already holds. These checks use disposable data and local fixtures, not model providers.
+The [proposal](../proposal.md#model-and-effort-selection) lets the router set an issue's acceptable pairs. Runner profiles supply the pairs and slots they can serve. A policy edit affects new launches and claims, not work an admitted agent already holds. These checks use disposable data and local fixtures, not model providers.
 
 | Boundary | Check |
 | --- | --- |

@@ -50,3 +50,21 @@ shunt runner activity --after "$cursor"
 Save `next_cursor` after processing the page, even when it contains no events. If `more` is false, use the same cursor when you check again later. This command does not stream. An older cursor can replay events.
 
 Cursors are private to your account and deployment. They survive a server restart, not a restore. A restore preserves the recorded events; omit `--after` to start from the beginning with a fresh cursor. Runner activity is separate from [issue activity](issue-activity.md).
+
+## Export run usage
+
+When a harness command writes a JSON usage report to `SHUNT_USAGE_FILE`, Shunt persists that payload when the run settles.
+
+To inspect the usage recorded for a single run on an issue:
+
+```sh
+shunt issue usage work/ops/42 --run "$run_id"
+```
+
+To export settled run usage across a project for a Unix timestamp window (`--since` inclusive, `--until` exclusive):
+
+```sh
+shunt --project work/ops usage export --since 1735689600 --until 1738368000
+```
+
+Pass the returned `next_cursor` to `--cursor` with the same project and time window to read subsequent pages.
