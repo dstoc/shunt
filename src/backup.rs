@@ -310,7 +310,23 @@ fn verify_direct_moves(db: &Connection) -> Result<()> {
                    OR a.action IS NOT NULL OR a.route_actor IS NOT NULL
                    OR a.external_credential_id IS NOT NULL
                    OR a.run_id IS NOT NULL OR a.claim_id IS NOT NULL
-                   OR source.kind IS NOT 'active' OR target.kind IS NOT 'active'
+                   OR (source.kind IN ('backlog','active','terminal')
+                       AND target.kind IN ('backlog','active','terminal')) IS NOT TRUE
+                   OR EXISTS (
+                       SELECT 1 FROM activity_related related
+                       WHERE related.sequence=a.sequence
+                         AND (related.issue_id=a.issue_id OR CASE
+                           WHEN source.kind='terminal' AND target.kind<>'terminal'
+                             THEN related.kind IS NOT 'blocker_reopened' OR
+                                  (related.run_id IS NOT NULL AND NOT EXISTS(
+                                     SELECT 1 FROM runs reserved
+                                     WHERE (reserved.id,reserved.issue_id,reserved.settlement_sequence)
+                                          =(related.run_id,related.issue_id,a.sequence)
+                                       AND reserved.recovery='blocked_before_start'
+                                       AND reserved.execution_id IS NULL))
+                           WHEN source.kind<>'terminal' AND target.kind='terminal'
+                             THEN related.kind IS NOT 'blocker_completed' OR related.run_id IS NOT NULL
+                           ELSE TRUE END))
                    OR psrc.sequence IS NULL OR pdst.sequence IS NULL
                    OR psrc.sequence>=a.sequence OR psrc.next<=a.sequence
                    OR pdst.sequence>=a.sequence OR pdst.next<=a.sequence
