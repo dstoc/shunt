@@ -605,7 +605,21 @@ fn main() -> Result<()> {
             ),
         "--project is supported only by context, journal, artifacts, usage export, issue list/label/create/show/watch/actions/transition/move/approve/reject/comment-edit/comment-history, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
     );
-    client::select_instance(cli.instance)?;
+    let instance = match (&cli.command, cli.instance) {
+        (
+            Command::Project {
+                command: project_pause::Command::List { .. },
+            },
+            None,
+        ) => {
+            let project = issue_reference::selected_project(None).context(
+                "project list requires --instance, SHUNT_INSTANCE, or SHUNT_PROJECT=instance/project",
+            )?;
+            Some(issue_reference::qualified_project(&project)?.0)
+        }
+        (_, instance) => instance,
+    };
+    client::select_instance(instance)?;
     let configured_server = std::env::var_os(client::SERVER_ENV);
     let server = || {
         configured_server

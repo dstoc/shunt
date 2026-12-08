@@ -77,6 +77,10 @@ available port. This deployment only accepts loopback HTTP connections. Use
 `instance/project` in `SHUNT_PROJECT` and `instance/project/number` to refer to
 an issue without relying on that setting. Names shown as labels are not IDs.
 
+`shunt project list` lists projects in one instance. It selects the instance
+from `--instance`, then `SHUNT_INSTANCE`, then the instance part of
+`SHUNT_PROJECT`. If none is set, select an instance before listing projects.
+
 ## Run one issue
 
 A fresh instance has no routing policy, so ready issues won't dispatch until

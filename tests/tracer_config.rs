@@ -4221,6 +4221,78 @@ async fn qualified_issue_show_uses_one_instance_scoped_request() {
 }
 
 #[tokio::test]
+async fn project_list_selects_the_instance_in_one_request_or_fails_locally() {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |method: Method, uri: Uri| {
+            let sent = sent.clone();
+            async move {
+                sent.send((method, uri)).unwrap();
+                Json(json!({"items": [], "next_cursor": null}))
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let command = || {
+        let mut command = cli();
+        command
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_API_KEY", "sk-shu-fixture");
+        command
+    };
+    for (project, env_instance, flag, expected) in [
+        ("work/ops", None, None, "work"),
+        ("work/ops", Some("lab"), None, "lab"),
+        ("work/ops", Some("lab"), Some("test"), "test"),
+        ("not-qualified", Some("lab"), None, "lab"),
+    ] {
+        let mut cmd = command();
+        cmd.env("SHUNT_PROJECT", project);
+        if let Some(instance) = env_instance {
+            cmd.env("SHUNT_INSTANCE", instance);
+        }
+        if let Some(instance) = flag {
+            cmd.args(["--instance", instance]);
+        }
+        cmd.args(["project", "list", "--after", "ops"]);
+        assert_eq!(
+            parse_report(bounded_output(cmd).await),
+            json!({"items": [], "next_cursor": null})
+        );
+        let (method, uri) = received.try_recv().unwrap();
+        assert_eq!(method, Method::GET);
+        assert_eq!(
+            uri.to_string(),
+            format!("/instances/{expected}/v1/projects?after=ops")
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "project list made an extra request"
+        );
+    }
+
+    for project in [None, Some("ops"), Some("work/ops/extra"), Some("work/auto")] {
+        let mut cmd = command();
+        if let Some(project) = project {
+            cmd.env("SHUNT_PROJECT", project);
+        }
+        cmd.args(["project", "list"]);
+        let output = bounded_output(cmd).await;
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("project list requires --instance"),
+            "{output:?}"
+        );
+        assert!(received.try_recv().is_err(), "invalid scope sent a request");
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn deployment_project_commands_route_locally_without_lookup() {
     const ID: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
