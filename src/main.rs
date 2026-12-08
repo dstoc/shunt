@@ -60,6 +60,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Serve a private MCP connection.
+    Mcp {
+        /// Path to the MCP configuration file.
+        #[arg(long)]
+        config: std::path::PathBuf,
+    },
     /// Start the Shunt HTTP server.
     Serve(server::Options),
     /// Manage agent runs.
@@ -694,6 +700,20 @@ fn main() -> Result<()> {
         "--project is supported only by context, journal, artifacts, usage, shared agent list/history, issue list/label/create/show/watch/actions/transition/move/approve/reject/comment-edit/comment-history, and project show/pause/resume/archive/unarchive/set-default-workflow"
     );
     let instance = command_instance(&cli.command, cli.instance)?;
+    if let Command::Mcp { config } = &cli.command {
+        let instance = instance.context("select an instance with --instance or SHUNT_INSTANCE")?;
+        let key = api_key::read()?;
+        anyhow::ensure!(api_key::Kind::of(&key) == Some(api_key::Kind::Integration), "MCP requires an integration key");
+        let endpoint = match std::env::var(client::SERVER_ENV) {
+            Ok(origin) => origin,
+            Err(std::env::VarError::NotPresent) => client::DEFAULT_ORIGIN.to_owned(),
+            Err(_) => anyhow::bail!("invalid Shunt origin"),
+        };
+        let origin = client::canonical_origin(&endpoint)?;
+        let contents = std::fs::read_to_string(config).context("could not read MCP configuration")?;
+        let config: shunt_mcp::Config = toml::from_str(&contents).map_err(|_| anyhow::anyhow!("invalid MCP configuration"))?;
+        return tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(shunt_mcp::serve(config, &origin, instance.as_str(), key));
+    }
     let instance_selected = instance.is_some();
     client::select_instance(instance)?;
     let configured_server = std::env::var_os(client::SERVER_ENV);
@@ -712,6 +732,7 @@ fn main() -> Result<()> {
         "default"
     };
     match cli.command {
+        Command::Mcp { .. } => unreachable!("handled above"),
         Command::Config(options) => options.run(server()?, server_source),
         Command::Context { command } => {
             command.run(server()?, cli.project.as_deref(), instance_selected)
