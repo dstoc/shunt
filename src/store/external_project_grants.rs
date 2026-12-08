@@ -650,12 +650,7 @@ mod tests {
     const NEW_KEY: &str = "sk-she-replacement";
 
     fn open(path: &Path, key: Option<&str>) -> anyhow::Result<Store> {
-        Store::open(
-            path,
-            Keys::new(&"ab".repeat(32), USER, RUNNER, key)?,
-            String::new(),
-            None,
-        )
+        Store::open(path, Keys::new(&"ab".repeat(32), USER, RUNNER, key)?, None)
     }
 
     fn project(store: &mut Store, id: &str, name: &str) {

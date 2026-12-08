@@ -372,7 +372,6 @@ mod tests {
         let mut store = Store::open(
             Path::new(":memory:"),
             Keys::new(&"ab".repeat(32), "user", "runner", Some(actor))?,
-            String::new(),
             None,
         )?;
         store.fixture_grant_default_actor("user")?;

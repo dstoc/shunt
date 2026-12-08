@@ -80,8 +80,10 @@ async fn drive(case: &str, ready: &Path, issue: &str) -> Result<u8> {
     if case == "interrupted" {
         let _ = send.send(());
     }
-    let guidance = launch["guidance"].as_str().context("fixture guidance")?;
-    let prompt = format!("{guidance}\n\nNo-op protocol rehearsal.");
+    let instructions = input["context"]["instructions"]
+        .as_str()
+        .context("fixture instructions")?;
+    let prompt = format!("{instructions}\n\nNo-op protocol rehearsal.");
     let outcome =
         codex_stdio::exchange(peer, "fixture-model", "medium", &prompt, interrupt).await?;
     let (message, code) = match outcome {

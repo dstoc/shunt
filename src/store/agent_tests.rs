@@ -503,7 +503,6 @@ fn sibling_persisted_evidence_guards_backup_and_startup() -> anyhow::Result<()> 
     let startup = Store::open(
         &path,
         Keys::new(&"ab".repeat(32), "test-user", RUNNER, None)?,
-        String::new(),
         None,
     );
     let Err(error) = startup else {
@@ -1702,7 +1701,6 @@ fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects(
                 project_id: project.clone(),
                 state_id: state,
                 activity_sequence: cutoff,
-                base_instructions: String::new(),
                 bounds: LaunchBounds::default(),
             },
         )?
@@ -2964,7 +2962,6 @@ destination := {"kind":"external_actor","actor":"tracer"}
     let open = Store::open(
         &image,
         Keys::new(&"ab".repeat(32), owner, RUNNER, None)?,
-        String::new(),
         None,
     );
     assert!(
@@ -3199,7 +3196,6 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
         let startup = Store::open(
             &image,
             Keys::new(&"ab".repeat(32), owner, RUNNER, None)?,
-            String::new(),
             None,
         );
         assert!(matches!(startup, Err(failure) if failure.to_string().contains(error)));

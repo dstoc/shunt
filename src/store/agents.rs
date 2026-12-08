@@ -7,13 +7,13 @@ use shunt::context::{
 };
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct AgentLaunch {
     pub repositories: Vec<FrozenRepository>,
     pub harness: String,
     pub runner_name: String,
     pub model: String,
     pub effort: String,
-    pub guidance: String,
     pub workflow_revision: u32,
     pub admitted_at: Option<i64>,
 }
@@ -235,7 +235,7 @@ pub(crate) fn verify_repository_context(
             pre_start_high_water == Some(cutoff),
             "inconsistent frozen repository activity cutoff"
         );
-        let context = resolve_inputs(db, run, launch, cutoff)?;
+        let context = resolve_inputs(db, run, cutoff)?;
         anyhow::ensure!(
             matches_repositories(local_repositories(&context)?, &launch.repositories),
             "inconsistent frozen repository context"
@@ -312,38 +312,23 @@ pub(super) fn agent_scope(db: &Connection, run: &str) -> Result<(String, Uuid)> 
     Ok((project, parse_id(&state)?))
 }
 
-fn resolve_inputs(
-    db: &Connection,
-    run: &str,
-    launch: &AgentLaunch,
-    cutoff: i64,
-) -> Result<ResolvedLaunchContext> {
+fn resolve_inputs(db: &Connection, run: &str, cutoff: i64) -> Result<ResolvedLaunchContext> {
     let (project_id, state_id) = agent_scope(db, run)?;
-    match resolve_context_at(db, project_id, state_id, cutoff, launch.guidance.clone())? {
-        LaunchContextOutcome::Held(_) => Err(Error::Conflict(
-            "required launch context exceeds its supported bounds",
-        )),
-        LaunchContextOutcome::Resolved(resolved) => Ok(resolved),
-    }
-}
-
-fn resolve_context_at(
-    db: &Connection,
-    project_id: String,
-    state_id: Uuid,
-    cutoff: i64,
-    base_instructions: String,
-) -> Result<LaunchContextOutcome> {
-    context::resolve_launch_context(
+    let resolved = context::resolve_launch_context(
         db,
         &context::LaunchContextQuery {
             project_id,
             state_id,
             activity_sequence: cutoff,
-            base_instructions,
             bounds: LaunchBounds::default(),
         },
-    )
+    )?;
+    match resolved {
+        LaunchContextOutcome::Held(_) => Err(Error::Conflict(
+            "required launch context exceeds its supported bounds",
+        )),
+        LaunchContextOutcome::Resolved(resolved) => Ok(resolved),
+    }
 }
 
 pub(crate) struct ClaimPickup<'a> {
@@ -530,7 +515,6 @@ impl Store {
             runner_name,
             model: pair.model.into(),
             effort: pair.effort.into(),
-            guidance: self.guidance.clone(),
             workflow_revision,
             admitted_at: None,
         })?;
@@ -601,8 +585,7 @@ impl Store {
         let id = run.to_string();
         runner_registry::active_user(&self.db, runner_registry::run_runner(&self.db, &id)?)?;
         runner_registry::require_live_generation(&self.db, &id)?;
-        let (cutoff, stored) =
-            pending_admission(&self.db, &id, self.keys.fingerprint(), execution)?;
+        let (cutoff, _) = pending_admission(&self.db, &id, self.keys.fingerprint(), execution)?;
         if let Some(cutoff) = cutoff {
             return Ok(Admission::Replay(cutoff));
         }
@@ -611,8 +594,7 @@ impl Store {
         runner_pickup::allow_pickup(&self.db, runner)?;
         runner_backoff::allow_launch(&self.db, runner, self.runner_backoff_now())?;
         check_fresh(&self.db, &id)?;
-        let launch = serde_json::from_str(&stored)?;
-        let context = resolve_inputs(&self.db, &id, &launch, activity::high_water(&self.db)?)?;
+        let context = resolve_inputs(&self.db, &id, activity::high_water(&self.db)?)?;
         Ok(Admission::Pending(Box::new(AdmissionPlan {
             run,
             execution,
@@ -664,7 +646,7 @@ impl Store {
         }
         check(&tx)?;
         let cutoff = activity::high_water(&tx)?;
-        let resolved = resolve_inputs(&tx, &id, &launch, cutoff)?;
+        let resolved = resolve_inputs(&tx, &id, cutoff)?;
         if local_repositories(&resolved)? != plan.repositories {
             return Err(Error::Conflict(
                 "repository context changed during admission",
@@ -1315,9 +1297,8 @@ impl Store {
         key: &str,
         execution: Uuid,
     ) -> Result<AgentInputs> {
-        self.with_agent_launch(run, key, execution, |tx, mut launch, cutoff| {
-            let context = resolve_inputs(tx, &run.to_string(), &launch, cutoff)?;
-            launch.guidance.clone_from(&context.instructions);
+        self.with_agent_launch(run, key, execution, |tx, launch, cutoff| {
+            let context = resolve_inputs(tx, &run.to_string(), cutoff)?;
             Ok(AgentInputs {
                 launch,
                 activity_cutoff: cutoff,
@@ -1486,7 +1467,7 @@ impl Store {
         ) = run_record;
         let launch: AgentLaunch = serde_json::from_str(&launch)?;
         let launch_context = cutoff
-            .map(|cutoff| resolve_inputs(&self.db, &id, &launch, cutoff))
+            .map(|cutoff| resolve_inputs(&self.db, &id, cutoff))
             .transpose()?;
         let mut query = self.db.prepare(
             "SELECT c.id,c.issue_id,c.state_entry,c.outcome,h.base_version,h.blockers

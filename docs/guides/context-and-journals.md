@@ -37,7 +37,7 @@ Use revision `0` to create an item. For an edit or deletion, use the current rev
 
 Use the stable project ID and workflow state UUID. To write instance-wide items as an authorized member, select the project named `default`. Other projects see shared items but cannot change them. An integration with `manage-context` can read and write only project-scoped items within its grant. Its reads exclude shared revisions.
 
-Shunt resolves matching scopes in table order. Within each scope, items sort by position, then item UUID. Prompts concatenate. For other kinds, a later item with the same name replaces the entire earlier value. Deleting an override can expose the lower-priority item again.
+Shunt resolves matching scopes in table order. Within each scope, items sort by position, then item UUID. Matching prompt bodies form one string in `context.instructions`, separated by blank lines. With no matching prompts the string is empty. For other kinds, a later item with the same name replaces the entire earlier value. Deleting an override can expose the lower-priority item again.
 
 ### Choose a payload
 

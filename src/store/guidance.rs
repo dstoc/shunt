@@ -29,7 +29,6 @@ fn launch_scope(db: &Connection, launch: &Launch) -> Result<String> {
 #[cfg(test)]
 pub(super) fn resolve(
     db: &Connection,
-    base: &str,
     workflow_id: &str,
     state: &WorkflowStateId,
 ) -> Result<Option<(String, Vec<PromptVersion>)>> {
@@ -40,7 +39,7 @@ pub(super) fn resolve(
          WHERE first.revision=1 AND v.body IS NOT NULL AND v.state IS ? AND v.workflow_id IS ?
          ORDER BY first.sequence",
     )?;
-    let mut text = base.to_owned();
+    let mut text = String::new();
     let mut versions = Vec::new();
     for scope in [None, Some(state.as_str())] {
         let mut rows = query.query(params![scope, scope.map(|_| workflow_id)])?;
