@@ -250,6 +250,7 @@ pub(super) fn verify_artifact_publications(db: &Connection) -> Result<()> {
                      OR a.issue_version IS NOT v.base_version+1 OR a.issue_version>i.version
                      OR a.action IS NOT NULL OR a.from_state IS NOT NULL
                      OR a.from_entry_version IS NOT NULL OR a.workflow_revision IS NOT NULL
+                     OR EXISTS (SELECT 1 FROM activity_related related WHERE related.sequence=a.sequence)
                      OR CASE
                      WHEN a.external_credential_id IS NOT NULL THEN (
                          a.run_id IS NULL AND a.claim_id IS NULL AND a.route_project_id IS i.project_id

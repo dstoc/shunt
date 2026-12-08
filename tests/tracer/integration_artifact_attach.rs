@@ -49,6 +49,14 @@ fn ok(response: Response) -> Value {
 }
 
 fn grant(instance: &NamedInstance, actor: &str, project: &str, capabilities: &[&str]) {
+    replace_grant(
+        instance,
+        actor,
+        json!({"scope":"selected","project_ids":[project],"capabilities":capabilities}),
+    );
+}
+
+fn replace_grant(instance: &NamedInstance, actor: &str, choice: Value) -> Value {
     let path = format!("/v1/integrations/{actor}/grant");
     let version = ok(send(instance, &instance.owner, Method::GET, &path, None));
     ok(send(
@@ -58,9 +66,9 @@ fn grant(instance: &NamedInstance, actor: &str, project: &str, capabilities: &[&
         &path,
         Some(json!({
             "expected":version["version"],
-            "grant":{"scope":"selected","project_ids":[project],"capabilities":capabilities},
+            "grant":choice,
         })),
-    ));
+    ))
 }
 
 fn actor(instance: &NamedInstance, name: &str, path: &Path) -> (Value, String) {
@@ -353,6 +361,13 @@ fn routed_attachments_replay_only_authorized_intent_and_pin_exact_folder_evidenc
         &rejected,
     )?;
     snapshot.reject_with(
+        "INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
+         SELECT ?1,id,'artifact_published',workflow_state,version FROM issues WHERE id=?2",
+        rusqlite::params![folder_seq, peer],
+        "inconsistent artifact publication activity",
+        &rejected,
+    )?;
+    snapshot.reject_with(
         "UPDATE external_project_grants SET attach_artifacts=0
           WHERE grant_id=(SELECT route_grant_id FROM activity WHERE sequence=?)",
         [folder_seq],
@@ -450,24 +465,58 @@ fn attachment_preflight_runs_before_body_and_commit_rechecks_route_and_grant() -
     );
 
     let payload = serde_json::to_vec(&json!({"files":[file("receipt.txt",FILE)]}))?;
-    for (path, body) in [(&blob, FILE), (&folder, payload.as_slice())] {
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        CapabilityRemoved,
+        GrantReplaced,
+        RouteReplaced,
+        RoutedAway,
+    }
+    for (path, body, change) in [
+        (&blob, FILE, Change::CapabilityRemoved),
+        (&folder, payload.as_slice(), Change::GrantReplaced),
+        (&blob, FILE, Change::RouteReplaced),
+        (&folder, payload.as_slice(), Change::RoutedAway),
+    ] {
         let (mut staged, status) = staged_request(&instance, &ci, path, body.len())?;
-        assert!(status.starts_with("HTTP/1.1 100"), "{status}");
+        assert!(status.starts_with("HTTP/1.1 100"), "{change:?}: {status}");
         let mut sep = String::new();
         staged.read_line(&mut sep)?;
         assert_eq!(sep, "\r\n");
-        if path == &blob {
-            grant(&instance, "ci", "default", &[]);
-        } else {
-            instance.set_policy(2, QA);
-            observation(&instance, "default", &qa);
+        match change {
+            Change::CapabilityRemoved => grant(&instance, "ci", "default", &[]),
+            Change::GrantReplaced => {
+                let replaced = replace_grant(
+                    &instance,
+                    "ci",
+                    json!({"scope":"all","capabilities":["attach-artifacts"]}),
+                );
+                assert_eq!(replaced["scope"], "all");
+                assert_eq!(replaced["capabilities"], json!(["attach-artifacts"]));
+                observation(&instance, "default", &ci);
+            }
+            Change::RouteReplaced => {
+                let old = observation(&instance, "default", &ci);
+                instance.set_policy(2, &format!("{CI}\n# Reevaluate the same actor."));
+                let new = observation(&instance, "default", &ci);
+                assert_ne!(old["route_decision"], new["route_decision"]);
+                assert_eq!(old["version"], new["version"]);
+            }
+            Change::RoutedAway => {
+                instance.set_policy(3, QA);
+                observation(&instance, "default", &qa);
+            }
         }
         staged.get_mut().write_all(body)?;
         staged.get_mut().flush()?;
         let mut response = String::new();
         staged.read_to_string(&mut response)?;
-        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
-        if path == &blob {
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "{change:?}: {response}"
+        );
+        assert_eq!(snapshot()?, (1, 0, 0, 0, 0));
+        if matches!(change, Change::CapabilityRemoved) {
             grant(&instance, "ci", "default", &["attach-artifacts"]);
             observation(&instance, "default", &ci);
         }
