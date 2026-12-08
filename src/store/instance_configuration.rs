@@ -97,10 +97,11 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
            SELECT 1 FROM policy_history WHERE policy_revision<=previous_revision
          ) AND NOT EXISTS (
            SELECT 1 FROM external_instance_config_audit m
-           JOIN activity a USING(sequence)
-           JOIN external_project_grants g USING(grant_id)
-           JOIN integration_key k ON k.id=g.integration_id
-           WHERE a.actor IS NOT ('external:'||k.actor)
+           LEFT JOIN activity a USING(sequence)
+           LEFT JOIN external_project_grants g USING(grant_id)
+           LEFT JOIN integration_key k ON k.id=g.integration_id
+           WHERE a.sequence IS NULL OR g.grant_id IS NULL OR k.id IS NULL
+              OR a.actor IS NOT ('external:'||k.actor)
               OR g.sequence>=a.sequence OR g.scope='revoked'
               OR m.credential_id IS NOT (
                  SELECT h.credential_id FROM integration_key_history h
@@ -230,6 +231,29 @@ mod tests {
         )?;
         assert_eq!(latest.revision, saved.revision + 2);
         verify(&store.db)?;
+
+        // Startup must reject an orphan witness even when foreign-key
+        // enforcement was disabled when the database was written.
+        store.db.pragma_update(None, "foreign_keys", false)?;
+        {
+            let tx = store.db.transaction()?;
+            assert_eq!(
+                tx.execute(
+                    "UPDATE external_instance_config_audit SET grant_id=? WHERE policy_revision=?",
+                    params![Uuid::new_v4().to_string(), saved.revision],
+                )?,
+                1
+            );
+            assert!(
+                verify(&tx)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid integration instance configuration audit")
+            );
+        }
+        store.db.pragma_update(None, "foreign_keys", true)?;
+        verify(&store.db)?;
+
         {
             let tx = store.db.transaction()?;
             tx.execute(
