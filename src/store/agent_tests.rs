@@ -3962,3 +3962,101 @@ fn reported_runner_backoff_holds_fresh_state_agent_launches_until_server_expiry(
     );
     Ok(())
 }
+
+#[test]
+fn delegated_park_revokes_only_the_same_issue_claim_and_keeps_history() -> anyhow::Result<()> {
+    use crate::integration_grant::{Capabilities, Capability, DesiredGrant};
+    use crate::integration_key::{Change, Mutation, Operation};
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let target = issue(&mut store);
+    let sibling = issue(&mut store);
+    let (run, run_key, execution) = launch(&mut store);
+    let claim = |store: &mut Store, target, version| {
+        store.claim_issue(
+            run,
+            &run_key,
+            execution,
+            agents::ClaimRequest {
+                version,
+                ..request(target)
+            },
+            |_, _| Ok(None),
+        )
+    };
+    let first = claim(&mut store, target, 1)?;
+    let sibling_claim = claim(&mut store, sibling, 1)?;
+    let Mutation::Provisioned(actor) = store.change_integration_key(
+        "test-user",
+        "park-operator",
+        Change {
+            expected: None,
+            operation: Operation::Register,
+        },
+    )?
+    else {
+        anyhow::bail!("expected a provisioned credential")
+    };
+    let version = store
+        .external_project_grant("test-user", "park-operator")?
+        .version;
+    store.set_external_project_grant(
+        "test-user",
+        "park-operator",
+        version,
+        DesiredGrant::Selected {
+            project_ids: vec!["default".into()],
+            capabilities: Capabilities::from([Capability::ParkIssue]),
+        },
+    )?;
+    store.park_issue(&actor.bearer, Some("default"), target, Ok(1))?;
+    assert_eq!(
+        store.db.query_row(
+            "SELECT outcome FROM claims WHERE id=?",
+            [first.to_string()],
+            |r| r.get::<_, String>(0)
+        )?,
+        "revoked"
+    );
+    assert_eq!(
+        store.db.query_row(
+            "SELECT outcome FROM claims WHERE id=?",
+            [sibling_claim.to_string()],
+            |r| r.get::<_, Option<String>>(0)
+        )?,
+        None,
+    );
+    assert_eq!(
+        store.db.query_row(
+            "SELECT strikes FROM issues WHERE id=?",
+            [target.to_string()],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0,
+    );
+    assert!(claim(&mut store, target, 2).is_err());
+    store.resume_issue(&actor.bearer, Some("default"), target, 2)?;
+    let new = claim(&mut store, target, 3)?;
+    assert_ne!(first, new);
+    super::issue_parking::verify(&store.db)?;
+    super::project_graph::verify(&store.db)?;
+    {
+        let tx = store.db.transaction()?;
+        tx.execute(
+            "UPDATE external_issue_graph_audit SET revoked_claim=? WHERE revoked_claim IS NOT NULL",
+            [sibling_claim.to_string()],
+        )?;
+        assert!(
+            super::project_graph::verify(&tx)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid integration issue graph audit")
+        );
+    }
+    drop(store);
+    let reference = schema_reference()?;
+    let bundle = fixture.path().with_file_name("delegated-park-backup");
+    crate::backup::backup(&fixture.path(), &bundle, &reference)?;
+    crate::backup::verify(&bundle, &reference)?;
+    Ok(())
+}

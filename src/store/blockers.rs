@@ -46,9 +46,11 @@ pub(super) fn verify_project_endpoints(db: &Connection) -> anyhow::Result<()> {
          AND NOT EXISTS (
              SELECT 1 FROM history h
              WHERE h.kind<>h.related_kind OR h.run_id IS NOT NULL
-                OR NOT EXISTS(SELECT 1 FROM instance_users u WHERE u.id=h.actor
-                  AND (u.id='user' OR (u.grant_sequence<h.sequence
-                        AND (u.revoke_sequence IS NULL OR u.revoke_sequence>h.sequence))))
+                OR (NOT EXISTS(SELECT 1 FROM instance_users u WHERE u.id=h.actor
+                    AND (u.id='user' OR (u.grant_sequence<h.sequence
+                         AND (u.revoke_sequence IS NULL OR u.revoke_sequence>h.sequence))))
+                    AND NOT EXISTS(SELECT 1 FROM external_issue_graph_audit g
+                        WHERE g.sequence=h.sequence AND g.blocker_issue=h.prerequisite))
                 OR h.claim_id IS NOT NULL OR h.related_run IS NOT NULL
                 OR EXISTS(SELECT 1 FROM activity_related other WHERE other.sequence=h.sequence
                           AND other.issue_id<>h.prerequisite)
@@ -318,7 +320,7 @@ fn edit_blocker(
     prerequisite: &str,
     add: bool,
     author: Option<BlockerAuthor<'_>>,
-    direct_actor: &str,
+    editor: Option<&project_graph::Editor>,
     now: i64,
 ) -> Result<bool> {
     let exists: bool = tx.query_row(
@@ -349,11 +351,14 @@ fn edit_blocker(
     let expired = add && author.is_none() && recovery::expire(tx, now)?;
     let kind = if add { ADDED } else { REMOVED };
     let run = author.as_ref().map(|author| author.run);
+    let actor = run
+        .or_else(|| editor.map(project_graph::Editor::actor))
+        .ok_or(Error::InvalidActivity)?;
     tx.execute(
         "UPDATE issues SET version=version+1 WHERE id=?",
         [dependent],
     )?;
-    event(tx, kind, run.unwrap_or(direct_actor), dependent, run)?;
+    event(tx, kind, actor, dependent, run)?;
     let sequence = tx.last_insert_rowid();
     if let Some(claim) = author.as_ref().and_then(|author| author.claim) {
         tx.execute(
@@ -366,11 +371,14 @@ fn edit_blocker(
         .filter(|author| author.issue == prerequisite)
         .map(|author| author.run);
     related(tx, sequence, prerequisite, kind, related_run)?;
+    if let Some(editor) = editor {
+        editor.record(tx, sequence, project_graph::Operands::Blocker(prerequisite))?;
+    }
     if add {
-        let actor = if author.is_some() {
+        let actor = if author.is_some() || editor.is_some_and(project_graph::Editor::delegated) {
             "server"
         } else {
-            direct_actor
+            actor
         };
         record_blocked_reservation(tx, dependent, actor)?;
     }
@@ -682,20 +690,20 @@ impl Store {
         add: bool,
         resolve: impl FnOnce(&Transaction<'_>) -> Result<(Uuid, Uuid)>,
     ) -> Result<()> {
-        let actor = execution_access::direct_principal(&self.db, &self.keys, user)?;
-        let tx = self.db.transaction()?;
-        let (dependent, prerequisite) = resolve(&tx)?;
-        // The direct owner can write both endpoints anywhere in this instance.
-        // Even a set replay must name two existing issues.
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let actor = project_graph::Editor::authorize(
+            &tx,
+            &self.keys,
+            user,
+            crate::integration_grant::Capability::EditIssueRelations,
+        )?;
+        let (dependent, prerequisite) = resolve(&tx).map_err(|e| actor.conceal_missing(e))?;
+        // Authorize both direct operands, including no-op replays, without
+        // treating any canonical root or affected dependent as an operand.
         for id in [dependent, prerequisite] {
-            let present: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM issues WHERE id=?)",
-                [id.to_string()],
-                |row| row.get(0),
-            )?;
-            if !present {
-                return Err(Error::Missing);
-            }
+            actor.require_issue(&tx, &id.to_string())?;
         }
         let expired = edit_blocker(
             &tx,
@@ -703,7 +711,7 @@ impl Store {
             &prerequisite.to_string(),
             add,
             None,
-            actor.id(),
+            Some(&actor),
             (self.clock)(),
         )?;
         tx.commit()?;
@@ -781,7 +789,7 @@ impl Store {
                     issue,
                     claim: Some(&claim),
                 }),
-                run,
+                None,
                 now,
             )?;
             Ok(())
@@ -826,10 +834,19 @@ impl Store {
         requested_project: Option<&str>,
         resolve: impl FnOnce(&Transaction<'_>, &str) -> Result<(Uuid, ChangeDuplicate)>,
     ) -> Result<()> {
-        let (project, actor) = self.work_project(user, requested_project)?;
-        let tx = self.db.transaction()?;
-        let (id, edit) = resolve(&tx, project)?;
-        let expired = edit_duplicate(&tx, project, id, edit, None, actor.id(), (self.clock)())?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let actor = project_graph::Editor::authorize(
+            &tx,
+            &self.keys,
+            user,
+            crate::integration_grant::Capability::EditIssueRelations,
+        )?;
+        let project = actor.require_project(&tx, requested_project)?;
+        let (id, edit) = resolve(&tx, project).map_err(|e| actor.conceal_missing(e))?;
+        let expired = edit_duplicate(&tx, project, id, edit, None, Some(&actor), (self.clock)())
+            .map_err(|e| actor.conceal_missing(e))?;
         tx.commit()?;
         self.dispatch_changed |= expired;
         Ok(())
@@ -866,7 +883,7 @@ impl Store {
                     edit.try_map(|reference| uuid(&reference))?,
                 ),
             };
-            edit_duplicate(tx, &project, id, edit, Some(run), run, now)?;
+            edit_duplicate(tx, &project, id, edit, Some(run), None, now)?;
             Ok(())
         })
     }
@@ -878,7 +895,7 @@ fn edit_duplicate(
     id: Uuid,
     edit: ChangeDuplicate,
     author: Option<&str>,
-    direct_actor: &str,
+    editor: Option<&project_graph::Editor>,
     now: i64,
 ) -> Result<bool> {
     let (expected, target) = match edit {
@@ -945,10 +962,13 @@ fn edit_duplicate(
     } else {
         None
     };
+    let actor = author
+        .or_else(|| editor.map(project_graph::Editor::actor))
+        .ok_or(Error::InvalidActivity)?;
     event(
         tx,
         "duplicate_changed",
-        author.unwrap_or(direct_actor),
+        actor,
         &alias,
         author.or(reservation.as_deref()),
     )?;
@@ -957,6 +977,16 @@ fn edit_duplicate(
         tx.execute(
             "UPDATE activity SET claim_id=? WHERE sequence=?",
             params![claim, sequence],
+        )?;
+    }
+    if let Some(editor) = editor {
+        editor.record(
+            tx,
+            sequence,
+            project_graph::Operands::Duplicate {
+                old: expected.as_deref(),
+                new: target.as_deref(),
+            },
         )?;
     }
     if let Some(run) = reservation {

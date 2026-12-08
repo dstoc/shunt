@@ -529,6 +529,7 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
     super::proposals::verify_external_reviews(db)?;
     // Check every metadata witness before exempting it from direct-member attribution.
     super::issue_metadata::verify(db)?;
+    super::project_graph::verify(db)?;
     member_keys::verify(db)?;
     let valid = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM instance_users WHERE id='user' AND active=1)
@@ -549,9 +550,11 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
             SELECT 1 FROM activity a LEFT JOIN instance_users u ON a.actor=u.id
             LEFT JOIN issues i ON i.id=a.issue_id
             LEFT JOIN external_issue_metadata_audit metadata ON metadata.sequence=a.sequence
+            LEFT JOIN external_issue_graph_audit graph ON graph.sequence=a.sequence
             WHERE (a.kind='issue_created' AND i.create_integration IS NULL
-                   OR a.kind IN ('issue_runner_opted_in','issue_runner_opted_out',
-                             'issue_manually_parked','issue_manual_park_cleared','issue_retry_resumed')
+                   OR a.kind IN ('issue_runner_opted_in','issue_runner_opted_out')
+                   OR (a.kind IN ('issue_manually_parked','issue_manual_park_cleared','issue_retry_resumed')
+                       AND graph.sequence IS NULL)
                    OR (a.kind IN ('issue_edited','issue_labels_added','issue_labels_removed')
                        AND metadata.sequence IS NULL))
               AND (u.id IS NULL OR a.issue_id IS NULL OR a.run_id IS NOT NULL

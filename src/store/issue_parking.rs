@@ -10,15 +10,24 @@ impl Store {
         base_version: Result<i64>,
     ) -> Result<()> {
         let selected = project;
-        let (project, principal) = self.work_project(owner, selected)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let editor = project_graph::Editor::authorize(
+            &tx,
+            &self.keys,
+            owner,
+            crate::integration_grant::Capability::ParkIssue,
+        )?;
+        let project = editor.require_project(&tx, selected)?;
         let base_version = base_version?;
         if base_version < 1 {
             return Err(Error::Invalid("expected a positive issue version"));
         }
-        let tx = self
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let issue = id.into().resolve(&tx, selected)?;
+        let issue = id
+            .into()
+            .resolve(&tx, selected)
+            .map_err(|e| editor.conceal_missing(e))?;
         let (version, before, category): (i64, bool, Option<String>) = tx
             .query_row(
                 "SELECT i.version,i.manually_parked,s.kind FROM issues i
@@ -28,7 +37,7 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
-            .ok_or(Error::Missing)?;
+            .ok_or_else(|| editor.conceal_missing(Error::Missing))?;
         project_archive::allow_write(&tx, project)?;
         if version != base_version {
             return Err(Error::Conflict("stale issue version"));
@@ -50,17 +59,23 @@ impl Store {
             "UPDATE issues SET manually_parked=1,version=? WHERE id=?",
             params![next, issue],
         )?;
-        event(&tx, "issue_manually_parked", principal.id(), &issue, None)?;
-        if let Some(claim) = tx
+        event(&tx, "issue_manually_parked", editor.actor(), &issue, None)?;
+        let sequence = tx.last_insert_rowid();
+        let claim = tx
             .query_row(
                 "SELECT id FROM claims WHERE issue_id=? AND outcome IS NULL",
                 [&issue],
                 |r| r.get::<_, String>(0),
             )
-            .optional()?
-        {
-            agent_controls::revoke_as(&tx, &claim, principal.id())?;
+            .optional()?;
+        if let Some(claim) = &claim {
+            agent_controls::revoke_as(&tx, claim, editor.actor())?;
         }
+        editor.record(
+            &tx,
+            sequence,
+            project_graph::Operands::Park(claim.as_deref()),
+        )?;
         tx.commit()?;
         Ok(())
     }
