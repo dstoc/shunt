@@ -4166,7 +4166,7 @@ async fn issue_labels_make_one_qualified_request() {
     let mut denied = cli();
     denied
         .env("SHUNT_SERVER", &origin)
-        .env("SHUNT_API_KEY", "sk-she-actor")
+        .env("SHUNT_API_KEY", "sk-shr-run")
         .args([
             "issue",
             "label",

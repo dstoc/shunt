@@ -68,7 +68,11 @@ Set `action`, `version`, and `revision` from the same `issue actions` response: 
 
 Members can take eligible actions on work routed to them. Integration actions require both a current project grant and a matching route. An agent needs a live claim for that state visit. Backlog activation and terminal reopening use configured actions too, but do not require a route. An archived project or restore hold prevents new actions.
 
-`issue move ISSUE --state STATE_UUID --base-version VERSION` is a direct move between active states, not a workflow action. Only members and integrations explicitly granted `direct-move` can use it. It bypasses action gates, starts a new state visit, and releases any claim on that issue. Add `--workflow-id UUID` to move into a different workflow.
+`issue move ISSUE --state STATE_UUID --base-version VERSION` moves an issue to a different backlog, active, or terminal state. Add `--workflow-id UUID` to move into a different workflow in the same instance. The issue stays in its project.
+
+Only members and integrations granted `direct-move` can use this override. A move does not run an action or satisfy its evidence gates. Use `issue transition` to take a configured action, and approve a quarantined issue before moving it. Rejected issues cannot be moved.
+
+A move starts a new state visit and revokes any live claim on that issue without adding a strike. Moving a prerequisite into a terminal state clears it as a blocker; moving it out of a terminal state restores the blocker. A move does not clear parking or other pickup holds.
 
 ### Claim work during an agent run
 
