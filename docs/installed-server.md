@@ -77,6 +77,15 @@ available port. This deployment only accepts loopback HTTP connections. Use
 `instance/project` in `SHUNT_PROJECT` and `instance/project/number` to refer to
 an issue without relying on that setting. Names shown as labels are not IDs.
 
+`shunt project list` lists projects in one instance. It selects the instance
+from `--instance`, then `SHUNT_INSTANCE`, then the instance part of
+`SHUNT_PROJECT`. The same order applies to `workflow definition show`,
+`agent list`, `agent history`, `member list`, `integration key show`, and
+`integration grant show`. If none selects an instance, the command fails
+without making a request. Access changes, agent cancellation, workflow
+definition changes, and restore activation require `--instance` or
+`SHUNT_INSTANCE`.
+
 ## Run one issue
 
 A fresh instance has no routing policy, so ready issues won't dispatch until

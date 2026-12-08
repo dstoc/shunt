@@ -3047,7 +3047,7 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
         command
             .env("SHUNT_API_KEY", OWNER)
             .env("SHUNT_SERVER", &origin)
-            .arg("integration")
+            .args(["--instance", "lab", "integration"])
             .args(args);
         command
     };
@@ -3082,12 +3082,12 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
     for group in ["key", "grant"] {
         let view = parse_report(bounded_output(run(&[group, "show", ACTOR])).await);
         assert!(view.get("bearer").is_none());
-        let path = format!("/v1/integrations/{ACTOR}/{group}");
+        let path = format!("/instances/lab/v1/integrations/{ACTOR}/{group}");
         assert_eq!(seen.try_recv().unwrap(), (Method::GET, path, None));
         assert!(seen.try_recv().is_err(), "show made an extra request");
     }
 
-    let key_path = format!("/v1/integrations/{ACTOR}/key");
+    let key_path = format!("/instances/lab/v1/integrations/{ACTOR}/key");
     for (operation, destination, base) in [
         ("register", Some(&first), None),
         ("register", Some(&reissued), Some(("1", "none"))),
@@ -3135,7 +3135,7 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
         }
     }
 
-    let grant_path = format!("/v1/integrations/{ACTOR}/grant");
+    let grant_path = format!("/instances/lab/v1/integrations/{ACTOR}/grant");
     let initial = format!("v1.{BINDING}.0.-");
     let current = format!("v1.{BINDING}.1.{GRANT}");
     for (verb, flags, grant, version) in [
@@ -4216,6 +4216,154 @@ async fn qualified_issue_show_uses_one_instance_scoped_request() {
         cmd.args(args);
         assert!(!bounded_output(cmd).await.status.success());
         assert!(received.try_recv().is_err());
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn project_list_selects_the_instance_in_one_request_or_fails_locally() {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |method: Method, uri: Uri| {
+            let sent = sent.clone();
+            async move {
+                let body = if uri.path().ends_with("/key") {
+                    json!({
+                        "integration_id":"5dfad185-68e4-4a37-9ded-f2996f309838",
+                        "credential_id":null,
+                        "version":"key-v1.5dfad185-68e4-4a37-9ded-f2996f309838.1.-"
+                    })
+                } else {
+                    json!({"items": [], "next_cursor": null})
+                };
+                sent.send((method, uri)).unwrap();
+                Json(body)
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let command = || {
+        let mut command = cli();
+        command
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_API_KEY", "sk-shu-fixture");
+        command
+    };
+    for (project, env_instance, flag, expected) in [
+        ("work/ops", None, None, "work"),
+        ("work/ops", Some("lab"), None, "lab"),
+        ("work/ops", Some("lab"), Some("test"), "test"),
+        ("not-qualified", Some("lab"), None, "lab"),
+    ] {
+        let mut cmd = command();
+        cmd.env("SHUNT_PROJECT", project);
+        if let Some(instance) = env_instance {
+            cmd.env("SHUNT_INSTANCE", instance);
+        }
+        if let Some(instance) = flag {
+            cmd.args(["--instance", instance]);
+        }
+        cmd.args(["project", "list", "--after", "ops"]);
+        assert_eq!(
+            parse_report(bounded_output(cmd).await),
+            json!({"items": [], "next_cursor": null})
+        );
+        let (method, uri) = received.try_recv().unwrap();
+        assert_eq!(method, Method::GET);
+        assert_eq!(
+            uri.to_string(),
+            format!("/instances/{expected}/v1/projects?after=ops")
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "project list made an extra request"
+        );
+    }
+
+    for project in [None, Some("ops"), Some("work/ops/extra"), Some("work/auto")] {
+        let mut cmd = command();
+        if let Some(project) = project {
+            cmd.env("SHUNT_PROJECT", project);
+        }
+        cmd.args(["project", "list"]);
+        let output = bounded_output(cmd).await;
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("project list requires --instance"),
+            "{output:?}"
+        );
+        assert!(received.try_recv().is_err(), "invalid scope sent a request");
+    }
+    const ID: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
+    for (args, path) in [
+        (
+            &["workflow", "definition", "show", ID][..],
+            format!("/v1/workflows/{ID}"),
+        ),
+        (&["agent", "list"], "/v1/agents".to_owned()),
+        (&["agent", "history", ID], format!("/v1/agents/{ID}")),
+        (&["member", "list"], "/v1/members".to_owned()),
+        (
+            &["integration", "key", "show", "ci"],
+            "/v1/integrations/ci/key".to_owned(),
+        ),
+        (
+            &["integration", "grant", "show", "ci"],
+            "/v1/integrations/ci/grant".to_owned(),
+        ),
+    ] {
+        let mut cmd = command();
+        cmd.args(args);
+        let missing = bounded_output(cmd).await;
+        assert!(!missing.status.success(), "{args:?}: {missing:?}");
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("requires --instance"));
+        assert!(
+            received.try_recv().is_err(),
+            "missing instance made a request"
+        );
+
+        let mut cmd = command();
+        cmd.env("SHUNT_PROJECT", "work/ops").args(args);
+        let output = bounded_output(cmd).await;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let (method, uri) = received.try_recv().unwrap();
+        assert_eq!(method, Method::GET);
+        assert_eq!(uri.to_string(), format!("/instances/work{path}"));
+        assert!(
+            received.try_recv().is_err(),
+            "instance read made an extra request"
+        );
+    }
+
+    for args in [
+        &["agent", "cancel", ID][..],
+        &["member", "revoke", "alice"],
+        &[
+            "integration",
+            "key",
+            "register",
+            "ci",
+            "--key-out",
+            "unused.key",
+        ],
+        &["workflow", "definition", "create", "unused.json"],
+        &["restore", "activate", ID, "--original-fenced"],
+    ] {
+        let mut cmd = command();
+        cmd.env("SHUNT_PROJECT", "work/ops").args(args);
+        let output = bounded_output(cmd).await;
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("select an instance with --instance")
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "instance write used the project fallback"
+        );
     }
     server.abort();
 }
