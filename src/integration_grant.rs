@@ -21,6 +21,10 @@ pub(crate) enum Capability {
     CreateIssue,
     /// Move issues without taking a configured transition.
     DirectMove,
+    /// Edit issue titles.
+    EditIssue,
+    /// Add and remove issue labels.
+    EditLabels,
     /// Read and edit project context.
     ManageContext,
     /// Read and edit project journals.
@@ -297,11 +301,11 @@ mod tests {
     #[test]
     fn grant_capabilities_are_an_exhaustive_set() {
         let grant: DesiredGrant = serde_json::from_str(
-            r#"{"scope":"all","capabilities":["review-proposals","create-issue","review-proposals"]}"#,
+            r#"{"scope":"all","capabilities":["review-proposals","create-issue","edit-labels","edit-issue","review-proposals"]}"#,
         ).unwrap();
         assert_eq!(
             serde_json::to_value(grant).unwrap(),
-            serde_json::json!({"scope":"all","capabilities":["create-issue","review-proposals"]}),
+            serde_json::json!({"scope":"all","capabilities":["create-issue","edit-issue","edit-labels","review-proposals"]}),
         );
         let grant: DesiredGrant = serde_json::from_str(r#"{"scope":"all"}"#).unwrap();
         assert_eq!(

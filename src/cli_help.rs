@@ -421,7 +421,11 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
 
     match (command.get_name(), kind) {
         ("label", Owner | Integration) => command.mut_subcommands(|verb| {
-            typed_help::<crate::issue_labels::Labels>(verb, "JSON Output", None)
+            if kind == Integration && matches!(verb.get_name(), "add" | "remove") {
+                typed_help::<crate::issue_labels::LabelChangeReceipt>(verb, "JSON Output", None)
+            } else {
+                typed_help::<crate::issue_labels::Labels>(verb, "JSON Output", None)
+            }
         }),
         ("create", Owner | Run | Integration) => typed_help::<Created>(command, "JSON Output", None),
         ("comment", Owner | Run | Integration) => typed_help::<CommentReceipt>(command, "JSON Output", None),
@@ -670,7 +674,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                     "watch" => matches!(kind, Owner | Run | Integration),
                     "actions" => matches!(kind, Owner | Run | Integration),
                     "transition" => matches!(kind, Owner | Run | Integration),
-                    "move" | "approve" | "reject" => matches!(kind, Owner | Integration),
+                    "edit" | "move" | "approve" | "reject" => matches!(kind, Owner | Integration),
                     _ => kind == Owner,
                 };
                 verb.hide(!visible)
@@ -693,8 +697,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
             })
             .mut_subcommand("label", |sub| {
                 sub.mut_subcommands(|verb| {
-                    let visible = kind == Owner || (kind == Integration && verb.get_name() == "list");
-                    verb.hide(!visible)
+                    verb.hide(!matches!(kind, Owner | Integration))
                 })
             })
             .mut_subcommands(|sub| issue_output_help(sub, kind))

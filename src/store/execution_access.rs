@@ -524,6 +524,8 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
 
     verify_external_creation(db)?;
     super::proposals::verify_external_reviews(db)?;
+    // Check every metadata witness before exempting it from direct-member attribution.
+    super::issue_metadata::verify(db)?;
     member_keys::verify(db)?;
     let valid = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM instance_users WHERE id='user' AND active=1)
@@ -543,10 +545,12 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
          ) AND NOT EXISTS(
             SELECT 1 FROM activity a LEFT JOIN instance_users u ON a.actor=u.id
             LEFT JOIN issues i ON i.id=a.issue_id
+            LEFT JOIN external_issue_metadata_audit metadata ON metadata.sequence=a.sequence
             WHERE (a.kind='issue_created' AND i.create_integration IS NULL
-                   OR a.kind IN ('issue_runner_opted_in','issue_runner_opted_out','issue_edited',
-                             'issue_labels_added','issue_labels_removed',
-                             'issue_manually_parked','issue_manual_park_cleared','issue_retry_resumed'))
+                   OR a.kind IN ('issue_runner_opted_in','issue_runner_opted_out',
+                             'issue_manually_parked','issue_manual_park_cleared','issue_retry_resumed')
+                   OR (a.kind IN ('issue_edited','issue_labels_added','issue_labels_removed')
+                       AND metadata.sequence IS NULL))
               AND (u.id IS NULL OR a.issue_id IS NULL OR a.run_id IS NOT NULL
                    OR (u.id<>'user' AND (u.grant_sequence>=a.sequence OR u.revoke_sequence<=a.sequence))
                    OR (a.kind='issue_created' AND a.actor IS NOT i.create_actor))

@@ -423,7 +423,8 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                       LEFT JOIN history h ON h.credential_id=a.external_credential_id
                       LEFT JOIN integration_key i ON i.id=h.integration_id
                       LEFT JOIN history following ON following.integration_id=h.integration_id AND following.generation=h.generation+1
-                      WHERE (a.kind IN ('issue_transitioned','comment_added') AND substr(a.actor,1,9)='external:')<>(a.external_credential_id IS NOT NULL)
+                      WHERE (a.kind IN ('issue_transitioned','comment_added','issue_edited','issue_labels_added','issue_labels_removed')
+                                AND substr(a.actor,1,9)='external:')<>(a.external_credential_id IS NOT NULL)
                          OR (a.external_credential_id IS NOT NULL AND (
                               a.actor IS NOT ('external:'||i.actor)
                               OR h.sequence IS NULL OR h.sequence>=a.sequence OR following.sequence<=a.sequence)))",
