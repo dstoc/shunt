@@ -869,13 +869,14 @@ fn delegated_duplicate_settlements_bind_each_optional_run_to_its_subject() -> an
             // Removing this alias's duplicate target reopens the blocker and
             // settles a dependent's pending reservation, not the alias's.
             let dependent = issue(&mut store);
-            store.external_action(
+            store.move_issue(
+                USER,
+                None,
                 canonical,
-                "sk-she-test",
-                "complete",
-                TakeAction {
-                    evidence_versions: vec![],
+                DirectMove {
+                    state: WorkflowStateId::DONE.as_str().parse()?,
                     base_version: 1,
+                    workflow_id: None,
                 },
             )?;
             store.change_duplicate(
