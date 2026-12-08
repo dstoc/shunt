@@ -62,7 +62,12 @@ async fn handle(State(s):State<Service>,headers:HeaderMap,body:Result<Json<Value
         }
         "events/list"|"events/subscribe"|"events/unsubscribe"=>{
             let mut params=params;params.as_object_mut().expect("checked object").remove("_meta");
-            match s.events.rpc(method,params).await{Ok(v)=>v,Err(_)=>return rpc_error(id.clone(),-32602,"Event request rejected")}
+            match s.events.rpc(method,params).await{
+                Ok(v)=>v,
+                Err(e)=>{ if let Some(callback)=e.downcast_ref::<crate::events::CallbackError>() {
+                    return Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32015,"message":"Callback endpoint error","data":{"reason":callback.reason}}})).into_response();
+                } return rpc_error(id.clone(),-32602,"Event request rejected");}
+            }
         }
         _=>return rpc_error(id.clone(),-32601,"Method not found")
     };
