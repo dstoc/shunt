@@ -23,7 +23,8 @@ impl Clock {
     }
 
     pub(crate) fn now(self) -> i64 {
-        self.epoch + self.started.elapsed().as_secs() as i64
+        self.epoch
+            .saturating_add(self.started.elapsed().as_secs() as i64)
     }
 }
 

@@ -1,7 +1,7 @@
 //! A single declaration and launch budget per authenticated deployment runner.
 use super::*;
 use crate::store::{
-    agent_work::{Availability, RankedOffer},
+    agent_work::{Availability, GlobalRanking, RankedOffer},
     runner_registry::Credential,
 };
 use shunt::runner_declaration::{Rejected, RunnerConnection};
@@ -320,7 +320,7 @@ pub(super) async fn reserve(
                     ));
                 }
                 // Exact replay stays with the original instance and durable receipt.
-                Some(_) => None,
+                Some(_) => GlobalRanking::Local,
                 None => match best_offer(
                     &instances,
                     session,
@@ -328,8 +328,8 @@ pub(super) async fn reserve(
                     body.available.generation,
                 )? {
                     Some((winner, _)) if winner != id => return Err(Error::OfferProjectChanged),
-                    Some((_, winner)) => Some(winner.rank),
-                    None => None,
+                    Some((_, winner)) => GlobalRanking::Winner(winner.rank),
+                    None => GlobalRanking::NoOffer,
                 },
             };
             let (app, _) = instances.get(&id).ok_or(Error::Unauthorized)?;
@@ -337,7 +337,7 @@ pub(super) async fn reserve(
                 return Err(Error::Conflict("server is stopping"));
             }
             let mut store = app.store.lock().map_err(|_| Error::InvalidActivity)?;
-            let result = store.register_ranked_available(&bearer, body, expected_rank.as_ref())?;
+            let result = store.register_ranked_available(&bearer, body, expected_rank)?;
             app.wake.send_replace(());
             Ok(result)
         })

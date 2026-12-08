@@ -97,6 +97,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
     let registry_path = registry.database_path();
     let mut http_routes = Router::new().route("/healthz", get(health::live));
     let mut instance_routes = std::collections::BTreeMap::new();
+    let mut stores = Vec::new();
     for instance in instances {
         let keys = Keys::deployment(&seed)?;
         let boundary = crate::deployment::Boundary {
@@ -104,8 +105,13 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             deployment,
             instance: &instance,
         };
-        let mut store = Store::open_bound(&registry.instance_file(&instance), keys, boundary)?;
+        let store = Store::open_bound(&registry.instance_file(&instance), keys, boundary)?;
+        stores.push((instance, store));
+    }
+    let pickup_clock = Store::restored_pickup_clock(backoff_clock, stores.iter().map(|(_, s)| s))?;
+    for (instance, mut store) in stores {
         store.set_deployment_backoff_clock(backoff_clock);
+        store.set_deployment_pickup_clock(pickup_clock);
         let app = App::new(store, stopped.clone());
         let router = routes(app.clone());
         let scoped = router
@@ -2165,8 +2171,14 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
             serde_json::from_str(data).unwrap()
         }
         let stale = offer(&mut frames).await;
-        assert_eq!(stale.project_id, "default");
-        assert_eq!(offer(&mut frames).await.project_id, "default");
+        // Both projects may have become eligible in the same clock tick.
+        // This stream test withdraws whichever project actually won the tie.
+        let other = match stale.project_id.as_str() {
+            "default" => "ops",
+            "ops" => "default",
+            unexpected => panic!("unexpected offered project {unexpected}"),
+        };
+        assert_eq!(offer(&mut frames).await.project_id, stale.project_id);
 
         let mut owner = HeaderMap::new();
         owner.insert(
@@ -2176,7 +2188,7 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
         assert!(
             set_agent_pairs(
                 State(app.clone()),
-                Path(("default".into(), Uuid::parse_str(state).unwrap())),
+                Path((stale.project_id.clone(), Uuid::parse_str(state).unwrap())),
                 owner,
                 Json(crate::store::agent_settings::SetPairs {
                     base_revision: 1,
@@ -2191,7 +2203,7 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
             .ok()
             .unwrap();
         let replacement = offer(&mut frames).await;
-        assert_eq!(replacement.project_id, "ops");
+        assert_eq!(replacement.project_id, other);
 
         let mut delivery = app.delivery.subscribe();
         let mut wrong_generation = stale.clone();

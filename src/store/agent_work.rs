@@ -12,6 +12,12 @@ pub(crate) const PROJECT: &str = "default";
 mod scheduling;
 pub(crate) use scheduling::{Rank, RankedOffer};
 
+pub(crate) enum GlobalRanking {
+    Local,
+    NoOffer,
+    Winner(Rank),
+}
+
 fn permits_agent(declaration: &Declaration, project: &str, workflow: &str, state: &str) -> bool {
     if !declaration.has_profiles() && declaration.enabled_agents().is_none() {
         return project == PROJECT;
@@ -562,6 +568,28 @@ impl Store {
         Ok(ActorRouteTurn::Continue)
     }
 
+    /// Existing waits must predate new work even if the wall clock moved
+    /// backwards while the deployment was stopped.
+    pub(crate) fn restored_pickup_clock<'a>(
+        deployment: runner_backoff::Clock,
+        stores: impl IntoIterator<Item = &'a Self>,
+    ) -> Result<runner_backoff::Clock> {
+        let mut floor = deployment.now();
+        for store in stores {
+            let last: i64 = store.db.query_row(
+                "SELECT coalesce(max(pickup_since),0) FROM issues WHERE pickup_since>0",
+                [],
+                |row| row.get(0),
+            )?;
+            floor = floor.max(last.checked_add(1).ok_or(Error::InvalidActivity)?);
+        }
+        runner_backoff::Clock::anchored(floor)
+    }
+
+    pub(crate) fn set_deployment_pickup_clock(&mut self, clock: runner_backoff::Clock) {
+        self.deployment_pickup_clock = Some(clock);
+    }
+
     pub(crate) fn publish_destination(
         &mut self,
         project: &str,
@@ -570,7 +598,9 @@ impl Store {
         let issue = evaluated.issue();
         // Pickup timestamps are compared across named instances. Use the common
         // deployment clock, not this store's independently recovered lease clock.
-        let now = self.runner_backoff_now();
+        let now = self
+            .deployment_pickup_clock
+            .map_or_else(|| self.runner_backoff_now(), runner_backoff::Clock::now);
         let tx = self.db.transaction()?;
         if project_archive::archived(&tx, project)? {
             return Ok(());
@@ -837,14 +867,14 @@ impl Store {
     }
 
     pub(crate) fn register_available(&mut self, key: &str, body: Register) -> Result<Assignment> {
-        self.register_ranked_available(key, body, None)
+        self.register_ranked_available(key, body, GlobalRanking::Local)
     }
 
     pub(crate) fn register_ranked_available(
         &mut self,
         key: &str,
         body: Register,
-        expected: Option<&Rank>,
+        expected: GlobalRanking,
     ) -> Result<Assignment> {
         let runner = self.runner(key)?;
         let Availability {
@@ -923,10 +953,12 @@ impl Store {
                     now,
                 )?
                 .ok_or(Error::Conflict("work is no longer available"))?;
-                if expected.is_some_and(|observed| observed != &winner.rank) {
-                    // The cross-instance comparison was made on a different
-                    // lead issue. Retry; never silently reserve for its successor.
-                    return Err(Error::Conflict("work is no longer available"));
+                // A fresh request must still match the global observation, even if
+                // local work appeared after an empty global scan.
+                match &expected {
+                    GlobalRanking::Local => (),
+                    GlobalRanking::Winner(rank) if *rank == winner.rank => (),
+                    _ => return Err(Error::Conflict("work is no longer available")),
                 }
                 if winner.available.project_id != *project {
                     return Err(Error::OfferProjectChanged);
@@ -3818,6 +3850,38 @@ destination := {"kind":"agent","pairs":[{"model":"sol","effort":"medium"}]} if i
     }
 
     #[test]
+    fn restart_preserves_cross_instance_pickup_order_after_clock_rollback() -> anyhow::Result<()> {
+        let first = recovery_tests::Fixture::new();
+        let second = recovery_tests::Fixture::new();
+        let deployment = runner_backoff::Clock::anchored(0)?;
+        let prior = deployment.now() + 3600;
+        {
+            let mut store = first.open();
+            let issue = recovery_tests::issue(&mut store);
+            fixed_policy(&mut store)?;
+            store.db.execute(
+                "UPDATE issues SET pickup_since=?1 WHERE id=?2",
+                params![prior, issue.to_string()],
+            )?;
+        }
+        let older = first.open();
+        let mut newer = second.open();
+        let common = Store::restored_pickup_clock(deployment, [&older, &newer])?;
+        newer.set_deployment_backoff_clock(deployment);
+        newer.set_deployment_pickup_clock(common);
+        let issue = recovery_tests::issue(&mut newer);
+        fixed_policy(&mut newer)?;
+        let age: i64 = newer.db.query_row(
+            "SELECT pickup_since FROM issues WHERE id=?",
+            [issue.to_string()],
+            |row| row.get(0),
+        )?;
+        assert!(age > prior);
+        assert!(newer.runner_backoff_now() < prior);
+        Ok(())
+    }
+
+    #[test]
     fn target_reservation_rechecks_the_leading_issue_not_only_its_state() -> anyhow::Result<()> {
         let fixture = recovery_tests::Fixture::new();
         let mut store = fixture.open();
@@ -3826,29 +3890,35 @@ destination := {"kind":"agent","pairs":[{"model":"sol","effort":"medium"}]} if i
         let runner = parse_id(RUNNER_ID)?;
         let generation = store.declare("test-runner", None, Declaration::local_command())?;
         let observed = store.ranked_availability_for(runner, generation)?.unwrap();
-        fixture.at(10);
-        let later = recovery_tests::issue(&mut store);
-        publish_all(&mut store, PROJECT)?;
         store.db.execute(
             "UPDATE issues SET manually_parked=1 WHERE id=?",
             [first.to_string()],
         )?;
+        assert!(store.ranked_availability_for(runner, generation)?.is_none());
+        fixture.at(10);
+        let later = recovery_tests::issue(&mut store);
+        publish_all(&mut store, PROJECT)?;
         let request = Register {
             request: Uuid::new_v4(),
             available: observed.available,
         };
-        assert!(matches!(
-            store.register_ranked_available("test-runner", request.clone(), Some(&observed.rank)),
-            Err(Error::Conflict("work is no longer available"))
-        ));
+        for stale in [GlobalRanking::NoOffer, GlobalRanking::Winner(observed.rank)] {
+            assert!(matches!(
+                store.register_ranked_available("test-runner", request.clone(), stale),
+                Err(Error::Conflict("work is no longer available"))
+            ));
+        }
         let current = store.ranked_availability_for(runner, generation)?.unwrap();
         assert_eq!(current.rank.issue_id(), later.to_string());
-        let run =
-            store.register_ranked_available("test-runner", request.clone(), Some(&current.rank))?;
-        // The old observation does not retroactively invalidate a committed receipt.
+        let run = store.register_ranked_available(
+            "test-runner",
+            request.clone(),
+            GlobalRanking::Winner(current.rank),
+        )?;
+        // An empty global scan does not retroactively invalidate a committed receipt.
         assert_eq!(
             store
-                .register_ranked_available("test-runner", request, Some(&observed.rank))?
+                .register_ranked_available("test-runner", request, GlobalRanking::NoOffer)?
                 .run_id,
             run.run_id
         );

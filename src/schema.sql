@@ -663,6 +663,7 @@ CREATE TABLE activity_related (
 
 CREATE INDEX actor_activity_sequence ON activity_related(sequence, issue_id);
 
+CREATE INDEX pickup_clock_floor ON issues(pickup_since) WHERE pickup_since>0;
 CREATE INDEX launch_candidates_by_wait ON issues(project_id,workflow_id,workflow_state,pickup_since,id)
     WHERE manually_parked=0 AND duplicate_of IS NULL AND strikes<3;
 CREATE TRIGGER end_claimed_pickup_wait AFTER INSERT ON claims
