@@ -780,7 +780,6 @@ impl Store {
         self.availability_for(parse_id(RUNNER_ID)?, generation)
     }
 
-    #[cfg(test)]
     pub(crate) fn availability_for(
         &self,
         runner: Uuid,
