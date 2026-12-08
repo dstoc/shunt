@@ -3229,6 +3229,142 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
 }
 
 #[tokio::test]
+async fn run_journal_show_reads_only_its_live_journal_in_one_request() {
+    const KEY: &str = "sk-shr-synthetic-journal";
+    const RUN: &str = "a0a796bf-19d7-4275-bda4-603ba52abec6";
+    const EXECUTION: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let journal = json!({"project_id":"ops","state_id":EXECUTION,"version":3,"activity_sequence":42,"body":"latest"});
+    let response = journal.clone();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+            let sent = sent.clone();
+            let response = response.clone();
+            async move {
+                sent.send((method, uri.to_string(), headers["authorization"].clone()))
+                    .unwrap();
+                Json(response)
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let run = |args: &[&str]| {
+        let mut cmd = cli();
+        cmd.env("SHUNT_API_KEY", KEY)
+            .env("SHUNT_AGENT_RUN", RUN)
+            .env("SHUNT_AGENT_EXECUTION", EXECUTION)
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_PROJECT", "other/project")
+            .env("SHUNT_INSTANCE", "other")
+            .args(args);
+        cmd
+    };
+    assert_eq!(
+        parse_report(bounded_output(run(&["journal", "show"])).await),
+        journal
+    );
+    let (method, path, bearer) = seen.try_recv().unwrap();
+    assert_eq!(method, Method::GET);
+    assert_eq!(
+        path,
+        format!("/v1/agents/{RUN}/journal?execution_id={EXECUTION}")
+    );
+    assert_eq!(bearer, format!("Bearer {KEY}"));
+    assert!(seen.try_recv().is_err(), "unexpected additional request");
+
+    for args in [
+        &["--project", "other/project", "journal", "show"][..],
+        &["journal", "show", "--instance", "other"],
+        &["journal", "show", "--state", EXECUTION],
+        &["journal", "show", "--version", "1"],
+        &["journal", "history", "--state", EXECUTION],
+        &[
+            "journal",
+            "append",
+            "--state",
+            EXECUTION,
+            "--request-id",
+            RUN,
+            "--file",
+            "-",
+        ],
+        &[
+            "journal",
+            "rewrite",
+            "--state",
+            EXECUTION,
+            "--request-id",
+            RUN,
+            "--file",
+            "-",
+            "--base-version",
+            "0",
+        ],
+    ] {
+        let result = bounded_output(run(args)).await;
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{args:?}"
+        );
+        assert!(seen.try_recv().is_err(), "{args:?} reached the server");
+    }
+    for name in ["SHUNT_AGENT_RUN", "SHUNT_AGENT_EXECUTION"] {
+        for value in [None, Some("not-a-uuid")] {
+            let mut cmd = run(&["journal", "show"]);
+            if let Some(value) = value {
+                cmd.env(name, value);
+            } else {
+                cmd.env_remove(name);
+            }
+            let result = bounded_output(cmd).await;
+            assert!(!result.status.success() && result.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&result.stderr).contains(name));
+            assert!(seen.try_recv().is_err());
+        }
+    }
+    server.abort();
+}
+
+#[test]
+fn journal_help_matches_credentials() {
+    let help = |key: &str, args: &[&str]| {
+        let output = cli().env("SHUNT_API_KEY", key).args(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let lists = |text: &str, verb| {
+        text.lines()
+            .any(|line| line.split_whitespace().next() == Some(verb))
+    };
+    let run = "sk-shr-synthetic-journal";
+    assert!(lists(&help(run, &["--help"]), "journal"));
+    assert!(!lists(
+        &help("sk-shn-synthetic-runner", &["--help"]),
+        "journal"
+    ));
+    for (key, managed) in [
+        (run, false),
+        ("sk-shu-owner", true),
+        ("sk-she-integration", true),
+    ] {
+        let group = help(key, &["journal", "--help"]);
+        assert!(lists(&group, "show"));
+        for verb in ["history", "append", "rewrite"] {
+            assert_eq!(lists(&group, verb), managed);
+        }
+        let show = help(key, &["journal", "show", "--help"]);
+        assert!(show.contains("type LiveJournal ="));
+        for selector in ["--state", "--version", "JournalVersionRecord"] {
+            assert_eq!(show.contains(selector), managed, "{show}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn scoped_journal_commands_use_exactly_one_project_state_request() {
     const OWNER: &str = "sk-shu-fixture-only";
     const STATE: &str = "a0a796bf-19d7-4275-bda4-603ba52abec6";

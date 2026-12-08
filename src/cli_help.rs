@@ -522,12 +522,27 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                 "execute" => false,
                 "agent" => kind == Owner,
                 "issue" => matches!(kind, Owner | Run | Integration),
-                "workflow" | "context" | "journal" => matches!(kind, Owner | Integration),
+                "workflow" | "context" => matches!(kind, Owner | Integration),
+                "journal" => matches!(kind, Owner | Integration | Run),
                 "artifact" => matches!(kind, Owner | Run),
                 "runner" => matches!(kind, Owner | Runner),
                 _ => kind == Owner,
             };
             sub.hide(!visible)
+        })
+        .mut_subcommand("journal", |journal| {
+            if kind != Run {
+                return journal;
+            }
+            journal.about("Read the live journal.").mut_subcommands(|verb| {
+                if verb.get_name() != "show" {
+                    return verb.hide(true);
+                }
+                verb.about("Read the live journal.")
+                    .mut_arg("state", |arg| arg.hide(true).required(false))
+                    .mut_arg("version", |arg| arg.hide(true))
+                    .after_long_help(format!("JSON Output\n\n{}", json_types::<LiveJournal>(None)))
+            })
         })
         .mut_subcommand("integration", |sub| {
             sub.mut_subcommand("key", |key| {

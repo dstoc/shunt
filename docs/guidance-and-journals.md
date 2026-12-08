@@ -62,7 +62,9 @@ If context exceeds a launch limit, Shunt holds the launch instead of dropping re
 
 A journal is shared by agents in one project and workflow state. Agents in another project have a different journal even when they use the same workflow. Use it for findings that later or concurrent agents should see without changing their launch context.
 
-Select the project and set `state` to its workflow state UUID. Put the text to append in `entry.txt` or the replacement body in `replacement.txt`.
+From an admitted run, read the current body and version with `shunt journal show`. Shunt uses the run’s project and state. The command does not take a project, state, or version selector.
+
+Members with access and integrations granted `manage-journals` select the project and set `state` to its workflow state UUID. Put the text to append in `entry.txt` or the replacement body in `replacement.txt`.
 
 ```sh
 shunt --project work/default journal show --state "$state"
@@ -76,6 +78,6 @@ shunt --project work/default journal rewrite --state "$state" \
 
 Choose separate UUIDs for the append and rewrite. The first append creates version 1. Read the current version before rewriting; use version 0 to create a new journal by rewriting with nonblank text. Prior bodies stay readable. Pass the returned `next_cursor` to `history --cursor` to continue the same history scan. Retry a lost response with the same request ID and text as the same authenticated writer.
 
-Members with access and integrations granted `manage-journals` use these commands with an explicit project. An admitted run accesses only the live journal for its own project and state. It uses `GET`, `POST` (append), or `PUT` (rewrite) on `/v1/agents/{run}/journal` at the deployment origin. Send the run key as the bearer, and the execution UUID as `execution_id`: in the query for `GET`, in the JSON body for writes. An append also sends `request_id` and `entry`; a rewrite sends `request_id`, `base_version`, and `body`.
+For writes from an admitted run, use `POST` (append) or `PUT` (rewrite) on `/v1/agents/{run}/journal` at the deployment origin. Send the run key as the bearer and the execution UUID as `execution_id` in the JSON body. An append also sends `request_id` and `entry`; a rewrite sends `request_id`, `base_version`, and `body`.
 
 Archived projects reject new context and journal writes. During a [restore hold](offline-backup.md), members can read retained data, but new writes wait for activation. Restore withdraws integration credentials and grants.
