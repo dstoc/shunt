@@ -2,148 +2,279 @@
 mod callback;
 mod store;
 
+use crate::api::{Api, valid_project};
 use anyhow::{Result, ensure};
 use callback::{Https, Post, Receiver};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc, time::{SystemTime, UNIX_EPOCH}};
-use time::{OffsetDateTime,format_description::well_known::Rfc3339};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use store::{Activation, Store};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Mutex;
-use store::{Activation,Store};
-use crate::api::{Api,valid_project};
 
 const EVENT: &str = "shunt.test";
-const MAX_SUBSCRIPTIONS: usize = 64;
+const MAX_SUBSCRIPTIONS: i64 = 64;
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+#[derive(Debug)]
+pub(crate) struct Busy;
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("event service busy")
+    }
+}
+impl std::error::Error for Busy {}
 const MAX_ATTEMPTS: u32 = 8;
 const MAX_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const VERIFY_CACHE_MS: i64 = 5 * 60 * 1000;
 const ROTATION_MS: i64 = 5 * 60 * 1000;
 
 #[derive(Debug)]
-pub(crate) struct CallbackError { pub(crate) reason: &'static str }
+pub(crate) struct CallbackError {
+    pub(crate) reason: &'static str,
+}
 impl std::fmt::Display for CallbackError {
-    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { write!(f,"callback endpoint error: {}",self.reason) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "callback endpoint error: {}", self.reason)
+    }
 }
 impl std::error::Error for CallbackError {}
 impl CallbackError {
-    fn timeout()->Self { Self {reason:"timeout"} }
-    fn unavailable()->Self { Self {reason:"unavailable"} }
-    fn challenge()->Self { Self {reason:"challenge_failed"} }
-    fn destination()->Self { Self {reason:"invalid_destination"} }
+    fn timeout() -> Self {
+        Self { reason: "timeout" }
+    }
+    fn unavailable() -> Self {
+        Self {
+            reason: "unavailable",
+        }
+    }
+    fn challenge() -> Self {
+        Self {
+            reason: "challenge_failed",
+        }
+    }
+    fn destination() -> Self {
+        Self {
+            reason: "invalid_destination",
+        }
+    }
 }
 
-fn iso8601(now:i64)->Result<String>{
-    Ok(OffsetDateTime::from_unix_timestamp_nanos(i128::from(now)*1_000_000)?.format(&Rfc3339)?)
+fn iso8601(now: i64) -> Result<String> {
+    Ok(OffsetDateTime::from_unix_timestamp_nanos(i128::from(now) * 1_000_000)?.format(&Rfc3339)?)
 }
-fn project_schema()->Value { json!({"type":"object","properties":{"project":{"type":"string","description":"Project ID within this connection's instance."}},"required":["project"],"additionalProperties":false}) }
-fn catalog()->Value { json!({"events":[{"name":EVENT,"description":"Receive one synthetic event to verify this private connection. No issue data is included.","delivery":["webhook"],"inputSchema":project_schema(),"payloadSchema":project_schema()}]}) }
+fn project_schema() -> Value {
+    json!({"type":"object","properties":{"project":{"type":"string","description":"Project ID within this connection's instance."}},"required":["project"],"additionalProperties":false})
+}
+fn catalog() -> Value {
+    json!({"events":[{"name":EVENT,"description":"Receive one synthetic event to verify this private connection. No issue data is included.","delivery":["webhook"],"inputSchema":project_schema(),"payloadSchema":project_schema()}]})
+}
 trait Authority: Send + Sync {
-    fn binding(&self)->&str;
-    fn allows(&self,project:&str)->impl Future<Output=Result<bool>> + Send;
+    fn binding(&self) -> &str;
+    fn allows(&self, project: &str) -> impl Future<Output = Result<bool>> + Send;
 }
-impl Authority for Api{
-    fn binding(&self)->&str { self.binding_id() }
-    async fn allows(&self,project:&str)->Result<bool>{ self.authorize_project(project).await }
+impl Authority for Api {
+    fn binding(&self) -> &str {
+        self.binding_id()
+    }
+    async fn allows(&self, project: &str) -> Result<bool> {
+        self.authorize_project(project).await
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Filter { project:String }
+struct Filter {
+    project: String,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Target{mode:String,url:String,secret:Option<String>}
+struct Target {
+    mode: String,
+    url: String,
+    secret: Option<String>,
+}
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields,rename_all="camelCase")]
-struct Params{name:String,arguments:Filter,delivery:Target,cursor:Option<String>,ttl_ms:Option<i64>}
-
-pub(crate) struct Events(Engine<Api,Https>);
-impl Events{
-    pub(crate) fn open(state_path:&Path,callback_origin:&str,api:Api)->Result<Self>{
-        Ok(Self(Engine::open(state_path,callback_origin,api,Https,Arc::new(||{
-            Ok(i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?)
-        }))?))
-    }
-    pub(crate) async fn rpc(&self,method:&str,params:Value)->Result<Value>{ self.0.rpc(method,params).await }
-    pub(crate) async fn pump(&self)->Result<()>{self.0.pump().await}
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Params {
+    name: String,
+    arguments: Filter,
+    delivery: Target,
+    cursor: Option<String>,
+    ttl_ms: Option<i64>,
 }
 
-type Clock = Arc<dyn Fn()->Result<i64> + Send + Sync>;
-struct Engine<A,R>{api:A,receiver:R,origin:String,store:Mutex<Store>,now:Clock}
-impl<A:Authority,R:Receiver> Engine<A,R>{
-    fn open(path:&Path,origin:&str,api:A,receiver:R,now:Clock)->Result<Self>{
-        let origin=callback::origin(origin)?;
-        let store=Mutex::new(Store::open(path,api.binding(),&origin)?);
-        Ok(Self{api,receiver,origin,store,now})
+pub(crate) struct Events(Engine<Api, Https>);
+impl Events {
+    pub(crate) fn open(state_path: &Path, callback_origin: &str, api: Api) -> Result<Self> {
+        Ok(Self(Engine::open(
+            state_path,
+            callback_origin,
+            api,
+            Https,
+            Arc::new(|| {
+                Ok(i64::try_from(
+                    SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
+                )?)
+            }),
+        )?))
     }
-    async fn rpc(&self,method:&str,params:Value)->Result<Value>{
-        if method=="events/list" {
-            ensure!(params==json!({}) || params==json!({"cursor":null}),"invalid event catalog cursor");
+    pub(crate) async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
+        self.0.rpc(method, params).await
+    }
+    pub(crate) async fn pump(&self) -> Result<()> {
+        self.0.pump().await
+    }
+}
+
+type Clock = Arc<dyn Fn() -> Result<i64> + Send + Sync>;
+struct Engine<A, R> {
+    api: A,
+    receiver: R,
+    origin: String,
+    store: Mutex<Store>,
+    now: Clock,
+}
+impl<A: Authority, R: Receiver> Engine<A, R> {
+    fn open(path: &Path, origin: &str, api: A, receiver: R, now: Clock) -> Result<Self> {
+        let origin = callback::origin(origin)?;
+        let store = Mutex::new(Store::open(path, api.binding(), &origin)?);
+        Ok(Self {
+            api,
+            receiver,
+            origin,
+            store,
+            now,
+        })
+    }
+    async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
+        if method == "events/list" {
+            ensure!(
+                params == json!({}) || params == json!({"cursor":null}),
+                "invalid event catalog cursor"
+            );
             return Ok(catalog());
         }
-        let p:Params=serde_json::from_value(params).map_err(|_|anyhow::anyhow!("invalid event arguments"))?;
-        ensure!(p.name==EVENT && valid_project(&p.arguments.project) && p.delivery.mode=="webhook","unknown event or filter");
-        let url=callback::destination(&p.delivery.url,&self.origin).map_err(|_| CallbackError::destination())?;
-        let project=p.arguments.project;
-        let identity=serde_json::to_vec(&(self.api.binding(),EVENT,url.as_str(),&project))?;
-        let id=format!("sub_{}",hex::encode(ring::digest::digest(&ring::digest::SHA256,&identity)));
+        let p: Params = serde_json::from_value(params)
+            .map_err(|_| anyhow::anyhow!("invalid event arguments"))?;
+        ensure!(
+            p.name == EVENT && valid_project(&p.arguments.project) && p.delivery.mode == "webhook",
+            "unknown event or filter"
+        );
+        let url = callback::destination(&p.delivery.url, &self.origin)
+            .map_err(|_| CallbackError::destination())?;
+        let project = p.arguments.project;
+        let identity = serde_json::to_vec(&(self.api.binding(), EVENT, url.as_str(), &project))?;
+        let id = format!(
+            "sub_{}",
+            hex::encode(ring::digest::digest(&ring::digest::SHA256, &identity))
+        );
         // Serialize refresh, unsubscribe, and delivery. Once unsubscribe has returned,
         // no new request can be initiated with the removed subscription or secret.
-        let mut store=self.store.lock().await;
-        let now=(self.now)()?;
+        let mut store = tokio::time::timeout(LOCK_WAIT, self.store.lock())
+            .await
+            .map_err(|_| Busy)?;
+        let now = (self.now)()?;
         store.cleanup(now)?;
-        if method=="events/unsubscribe" {
-            ensure!(p.delivery.secret.is_none() && p.ttl_ms.is_none() && p.cursor.is_none(),"unexpected unsubscribe options");
+        if method == "events/unsubscribe" {
+            ensure!(
+                p.delivery.secret.is_none() && p.ttl_ms.is_none() && p.cursor.is_none(),
+                "unexpected unsubscribe options"
+            );
             store.remove(&id)?;
             return Ok(json!({}));
         }
-        ensure!(method=="events/subscribe","unknown event method");
-        ensure!(p.cursor.is_none(),"this synthetic event has no replay cursor");
-        let ttl=p.ttl_ms.unwrap_or(MAX_TTL_MS);
-        ensure!(ttl>0,"expected a positive subscription lifetime");
-        let key=callback::key(p.delivery.secret.as_deref().unwrap_or(""))?;
+        ensure!(method == "events/subscribe", "unknown event method");
+        ensure!(
+            p.cursor.is_none(),
+            "this synthetic event has no replay cursor"
+        );
+        let ttl = p.ttl_ms.unwrap_or(MAX_TTL_MS);
+        ensure!(ttl > 0, "expected a positive subscription lifetime");
+        let key = callback::key(p.delivery.secret.as_deref().unwrap_or(""))?;
         // Never contact a subscriber-provided destination before checking Shunt.
         if !self.api.allows(&project).await? {
             store.forget_project(&project)?;
             anyhow::bail!("project access denied");
         }
-        ensure!(store.available(&id)?,"event subscription capacity reached");
-        let verified_at=if let Some(t)=store.cached_verification(url.as_str(),&key,now)? {t} else {
-            callback::verify(&self.receiver,&url,&id,&key,(self.now)()?).await?;
+        ensure!(store.available(&id)?, "event subscription capacity reached");
+        let verified_at = if let Some(t) = store.cached_verification(url.as_str(), &key, now)? {
+            t
+        } else {
+            callback::verify(&self.receiver, &url, &id, &key, (self.now)()?).await?;
             (self.now)()?
         };
-        let now=(self.now)()?;
-        let expiration=now.checked_add(ttl.min(MAX_TTL_MS)).ok_or_else(||anyhow::anyhow!("invalid subscription expiration"))?;
-        store.activate(Activation{id:&id,project:&project,url:url.as_str(),key:&key,expiration,verified_at},now)?;
+        let now = (self.now)()?;
+        let expiration = now
+            .checked_add(ttl.min(MAX_TTL_MS))
+            .ok_or_else(|| anyhow::anyhow!("invalid subscription expiration"))?;
+        store.activate(
+            Activation {
+                id: &id,
+                project: &project,
+                url: url.as_str(),
+                key: &key,
+                expiration,
+                verified_at,
+            },
+            now,
+        )?;
         Ok(json!({"id":id,"refreshBefore":iso8601(expiration)?,"cursor":null,"truncated":false}))
     }
 
-    async fn pump(&self)->Result<()>{
-        let store=self.store.lock().await;
-        let now=(self.now)()?;
+    async fn pump(&self) -> Result<()> {
+        let store = self.store.lock().await;
+        let now = (self.now)()?;
         store.cleanup(now)?;
-        let Some(job)=store.next(now)? else {return Ok(())};
+        let Some(job) = store.next(now)? else {
+            return Ok(());
+        };
         // Charge the bounded retry before I/O so process death does not reset it.
-        let delay=1000_i64 << job.attempts.min(7);
-        store.begin_attempt(&job.subscription,now.saturating_add(delay))?;
+        let delay = 1000_i64 << job.attempts.min(7);
+        store.begin_attempt(&job.subscription, now.saturating_add(delay))?;
         match self.api.allows(&job.project).await {
-            Ok(true)=>{},
-            Ok(false)=>{store.forget_project(&job.project)?;return Ok(())},
-            Err(_)=> return Ok(()),
+            Ok(true) => {}
+            Ok(false) => {
+                store.forget_project(&job.project)?;
+                return Ok(());
+            }
+            Err(_) => {
+                store.defer(&job.subscription, (self.now)()?.saturating_add(delay))?;
+                return Ok(());
+            }
         }
-        let now=(self.now)()?;
-        if job.expires<=now {store.remove(&job.subscription)?;return Ok(())}
-        let url=callback::destination(&job.url,&self.origin)?;
-        let previous=job.previous.as_deref().filter(|_|job.previous_until>now);
-        let msg=Post::signed(job.event_id,&job.subscription,now,job.body,&job.current,previous,false);
-        match self.receiver.post(&url,msg).await{
-            Ok(reply)=> match reply.status{
-                200..=299=>store.settle(&job.subscription,"received")?,
-                410=> store.remove(&job.subscription)?,
-                413=> store.settle(&job.subscription,"payload_rejected")?,
-                408|425|429|500..=599=>{},
-                _=>store.settle(&job.subscription,"rejected")?,
+        let now = (self.now)()?;
+        if job.expires <= now {
+            store.remove(&job.subscription)?;
+            return Ok(());
+        }
+        let url = callback::destination(&job.url, &self.origin)?;
+        let previous = job.previous.as_deref().filter(|_| job.previous_until > now);
+        let msg = Post::signed(
+            job.event_id,
+            &job.subscription,
+            now,
+            job.body,
+            &job.current,
+            previous,
+            false,
+        );
+        match self.receiver.post(&url, msg).await {
+            Ok(reply) => match reply.status {
+                200..=299 => store.settle(&job.subscription, "received")?,
+                410 => store.remove(&job.subscription)?,
+                413 => store.settle(&job.subscription, "payload_rejected")?,
+                408 | 425 | 429 | 500..=599 => {
+                    store.defer(&job.subscription, (self.now)()?.saturating_add(delay))?
+                }
+                _ => store.settle(&job.subscription, "rejected")?,
             },
-            Err(e) if e.reason=="invalid_destination"=>store.settle(&job.subscription,"destination_rejected")?,
-            Err(_)=>{},
+            Err(e) if e.reason == "invalid_destination" => {
+                store.settle(&job.subscription, "destination_rejected")?
+            }
+            Err(_) => store.defer(&job.subscription, (self.now)()?.saturating_add(delay))?,
         }
         Ok(())
     }

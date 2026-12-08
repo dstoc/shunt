@@ -1,8 +1,13 @@
+use super::{MAX_ATTEMPTS, MAX_SUBSCRIPTIONS, ROTATION_MS};
 use anyhow::{Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use std::{fs::{self, File, OpenOptions}, io::ErrorKind, os::unix::fs::{MetadataExt, OpenOptionsExt}, path::Path};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::ErrorKind,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+};
 use uuid::Uuid;
-use super::{MAX_ATTEMPTS, MAX_SUBSCRIPTIONS, ROTATION_MS};
 
 const APPLICATION_ID: i64 = 0x534d4350; // SMCP
 
@@ -29,33 +34,58 @@ pub(super) struct Delivery {
 impl Store {
     pub fn open(path: &Path, binding: &str, origin: &str) -> Result<Self> {
         const PRIVATE_ERROR: &str = "event state requires a private directory and a private regular file owned by this user";
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         let dir = fs::symlink_metadata(parent)?;
         let uid = rustix::process::geteuid().as_raw();
-        ensure!(dir.is_dir() && dir.uid() == uid && dir.mode() & 0o077 == 0, "{PRIVATE_ERROR}");
+        ensure!(
+            dir.is_dir() && dir.uid() == uid && dir.mode() & 0o077 == 0,
+            "{PRIVATE_ERROR}"
+        );
         let mut options = OpenOptions::new();
-        options.read(true).write(true).mode(0o600).custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        options
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
         let file = match options.create_new(true).open(path) {
             Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => options.create_new(false).open(path)?,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                options.create_new(false).open(path)?
+            }
             Err(e) => return Err(e.into()),
         };
         let meta = file.metadata()?;
-        ensure!(meta.is_file() && meta.uid() == uid && meta.nlink() == 1 && meta.mode() & 0o077 == 0, "{PRIVATE_ERROR}");
-        file.try_lock().map_err(|_| anyhow::anyhow!("event state is already in use"))?;
-        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        ensure!(
+            meta.is_file() && meta.uid() == uid && meta.nlink() == 1 && meta.mode() & 0o077 == 0,
+            "{PRIVATE_ERROR}"
+        );
+        file.try_lock()
+            .map_err(|_| anyhow::anyhow!("event state is already in use"))?;
+        let mut db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
         let current = fs::symlink_metadata(path)?;
-        ensure!(meta.dev() == current.dev() && meta.ino() == current.ino(), "{PRIVATE_ERROR}");
+        ensure!(
+            meta.dev() == current.dev() && meta.ino() == current.ino(),
+            "{PRIVATE_ERROR}"
+        );
 
         let app_id: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
         if app_id != APPLICATION_ID {
-            let count: i64 = db.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |r| r.get(0))?;
+            let count: i64 =
+                db.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |r| r.get(0))?;
             ensure!(app_id == 0 && count == 0, "not a Shunt MCP event store");
         }
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;")?;
         let tx = db.transaction()?;
         if app_id == 0 {
-            tx.pragma_update(None,"application_id",APPLICATION_ID)?;
+            tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.execute_batch("CREATE TABLE identity (id INTEGER PRIMARY KEY CHECK(id=1), binding TEXT NOT NULL, origin TEXT NOT NULL);
                 CREATE TABLE subscription(id TEXT PRIMARY KEY, project TEXT NOT NULL, url TEXT NOT NULL,
                     current_key BLOB NOT NULL, previous_key BLOB, previous_until INTEGER NOT NULL DEFAULT 0,
@@ -63,26 +93,42 @@ impl Store {
                 CREATE TABLE outbox(subscription TEXT PRIMARY KEY REFERENCES subscription(id) ON DELETE CASCADE,
                     event_id TEXT NOT NULL UNIQUE, body BLOB NOT NULL, due INTEGER NOT NULL,
                     attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending');")?;
-            tx.execute("INSERT INTO identity VALUES(1,?1,?2)",params![binding,origin])?;
+            tx.execute(
+                "INSERT INTO identity VALUES(1,?1,?2)",
+                params![binding, origin],
+            )?;
         }
-        let matches: bool = tx.query_row("SELECT binding=?1 AND origin=?2 FROM identity WHERE id=1",params![binding,origin],|r|r.get(0))?;
-        ensure!(matches,"event store is bound to a different connection; use a new private state file");
+        let matches: bool = tx.query_row(
+            "SELECT binding=?1 AND origin=?2 FROM identity WHERE id=1",
+            params![binding, origin],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            matches,
+            "event store is bound to a different connection; use a new private state file"
+        );
         tx.commit()?;
-        Ok(Self { db, _exclusive: file })
+        Ok(Self {
+            db,
+            _exclusive: file,
+        })
     }
 
     pub fn cleanup(&self, now: i64) -> Result<()> {
-        self.db.execute("DELETE FROM subscription WHERE expires<=?1", [now])?;
+        self.db
+            .execute("DELETE FROM subscription WHERE expires<=?1", [now])?;
         self.db.execute("UPDATE subscription SET previous_key=NULL, previous_until=0 WHERE previous_key IS NOT NULL AND previous_until<=?1", [now])?;
         self.db.execute("UPDATE outbox SET status='attempts_exhausted' WHERE status='pending' AND attempts>=?1 AND due<=?2",params![MAX_ATTEMPTS,now])?;
         Ok(())
     }
     pub fn remove(&self, id: &str) -> Result<()> {
-        self.db.execute("DELETE FROM subscription WHERE id=?1", [id])?;
+        self.db
+            .execute("DELETE FROM subscription WHERE id=?1", [id])?;
         Ok(())
     }
     pub fn forget_project(&self, project: &str) -> Result<()> {
-        self.db.execute("DELETE FROM subscription WHERE project=?1", [project])?;
+        self.db
+            .execute("DELETE FROM subscription WHERE project=?1", [project])?;
         Ok(())
     }
     pub fn available(&self, id: &str) -> Result<bool> {
@@ -93,23 +139,37 @@ impl Store {
     }
 
     pub fn activate(&mut self, activation: Activation<'_>, now: i64) -> Result<()> {
-        let Activation {id,project,url,key,expiration,verified_at} = activation;
+        let Activation {
+            id,
+            project,
+            url,
+            key,
+            expiration,
+            verified_at,
+        } = activation;
         let tx = self.db.transaction()?;
-        let count = tx.execute("UPDATE subscription SET
+        let count = tx.execute(
+            "UPDATE subscription SET
             previous_key=CASE WHEN current_key!=?2 THEN current_key ELSE previous_key END,
             previous_until=CASE WHEN current_key!=?2 THEN ?3 ELSE previous_until END,
             current_key=?2, expires=?4, verified_at=?5 WHERE id=?1",
-            params![id,key,now+ROTATION_MS,expiration,verified_at])?;
+            params![id, key, now + ROTATION_MS, expiration, verified_at],
+        )?;
         if count == 0 {
-            let n: usize = tx.query_row("SELECT count(*) FROM subscription",[],|r|r.get(0))?;
-            if n >= MAX_SUBSCRIPTIONS { bail!("event subscription capacity reached"); }
+            let n: i64 = tx.query_row("SELECT count(*) FROM subscription", [], |r| r.get(0))?;
+            if n >= MAX_SUBSCRIPTIONS {
+                bail!("event subscription capacity reached");
+            }
             tx.execute("INSERT INTO subscription(id,project,url,current_key,expires,verified_at) VALUES(?1,?2,?3,?4,?5,?6)",params![id,project,url,key,expiration,verified_at])?;
-            let event_id = format!("evt_{}",Uuid::new_v4());
+            let event_id = format!("evt_{}", Uuid::new_v4());
             let body = serde_json::to_vec(&serde_json::json!({
                 "eventId":event_id, "timestamp":super::iso8601(now)?, "name":super::EVENT,
                 "data":{"project":project}, "cursor":null
             }))?;
-            tx.execute("INSERT INTO outbox(subscription,event_id,body,due) VALUES(?1,?2,?3,?4)",params![id,event_id,body,now])?;
+            tx.execute(
+                "INSERT INTO outbox(subscription,event_id,body,due) VALUES(?1,?2,?3,?4)",
+                params![id, event_id, body, now],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -127,13 +187,29 @@ impl Store {
         self.db.execute("UPDATE outbox SET attempts=attempts+1,due=?2 WHERE subscription=?1 AND status='pending'",params![id,due])?;
         Ok(())
     }
+    pub fn defer(&self, id: &str, due: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE outbox SET due=?2 WHERE subscription=?1 AND status='pending'",
+            params![id, due],
+        )?;
+        Ok(())
+    }
     pub fn settle(&self, id: &str, status: &'static str) -> Result<()> {
-        self.db.execute("UPDATE outbox SET status=?2 WHERE subscription=?1",params![id,status])?;
+        self.db.execute(
+            "UPDATE outbox SET status=?2 WHERE subscription=?1",
+            params![id, status],
+        )?;
         Ok(())
     }
     #[cfg(test)]
-    pub fn outcome(&self,id:&str) -> (String,u32) {
-        self.db.query_row("SELECT status,attempts FROM outbox WHERE subscription=?1",[id],|r| Ok((r.get(0)?,r.get(1)?))).unwrap()
+    pub fn outcome(&self, id: &str) -> (String, u32) {
+        self.db
+            .query_row(
+                "SELECT status,attempts FROM outbox WHERE subscription=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
     }
 }
 
