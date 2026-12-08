@@ -151,7 +151,9 @@ fn same_state_issues_have_distinct_routes_and_only_current_decisions_can_act() {
     policy(&db, 1, &source());
     let agent = work(&mut db, a, false);
     assert_eq!(agent.issue(), a);
+    assert!(agent.is_agent());
     let external = work(&mut db, b, true);
+    assert!(!external.is_agent());
     let tx = db.transaction().unwrap();
     assert!(matches!(
         publish(&tx, PROJECT, Ready, agent).unwrap(),

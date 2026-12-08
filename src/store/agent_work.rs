@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 pub(crate) const PROJECT: &str = "default";
 
 mod scheduling;
-pub(crate) use scheduling::RankedOffer;
+pub(crate) use scheduling::{Rank, RankedOffer};
 
 fn permits_agent(declaration: &Declaration, project: &str, workflow: &str, state: &str) -> bool {
     if !declaration.has_profiles() && declaration.enabled_agents().is_none() {
@@ -568,7 +568,9 @@ impl Store {
         evaluated: Evaluated,
     ) -> Result<()> {
         let issue = evaluated.issue();
-        let now = (self.clock)();
+        // Pickup timestamps are compared across named instances. Use the common
+        // deployment clock, not this store's independently recovered lease clock.
+        let now = self.runner_backoff_now();
         let tx = self.db.transaction()?;
         if project_archive::archived(&tx, project)? {
             return Ok(());
@@ -700,6 +702,7 @@ impl Store {
             let mut matching = 0;
             let mut unpaused = 0;
             let mut free_match = false;
+            let now = self.scheduling_time();
             for (runner, connection) in self.connections.iter() {
                 if !connection
                     .declaration()
@@ -725,14 +728,14 @@ impl Store {
                     matching += 1;
                     if !runner_pickup::paused(tx, *runner)? {
                         unpaused += 1;
-                        let reservations = dispatch::Reservation::read(tx, *runner)?;
-                        let charges: Vec<_> = reservations
-                            .iter()
-                            .map(dispatch::Reservation::charge)
-                            .collect();
-                        let free = available_pairs(connection, project, &charges);
-                        if !agent || allowed_refs.iter().any(|pair| free.contains(pair)) {
-                            free_match = true;
+                        if !free_match && !runner_backoff::active(tx, *runner, now.backoff)? {
+                            let reservations = dispatch::Reservation::read(tx, *runner)?;
+                            let charges: Vec<_> = reservations
+                                .iter()
+                                .map(dispatch::Reservation::charge)
+                                .collect();
+                            let free = available_pairs(connection, project, &charges);
+                            free_match = !agent || allowed_refs.iter().any(|pair| free.contains(pair));
                         }
                     }
                 }
@@ -761,7 +764,7 @@ impl Store {
                         issue,
                         &allowed_refs,
                         &self.connections,
-                        self.scheduling_time(),
+                        now,
                     )?
                 {
                     return Ok(Some("agent_pair_unavailable"));
@@ -833,6 +836,15 @@ impl Store {
     }
 
     pub(crate) fn register_available(&mut self, key: &str, body: Register) -> Result<Assignment> {
+        self.register_ranked_available(key, body, None)
+    }
+
+    pub(crate) fn register_ranked_available(
+        &mut self,
+        key: &str,
+        body: Register,
+        expected: Option<&Rank>,
+    ) -> Result<Assignment> {
         let runner = self.runner(key)?;
         let Availability {
             instance_id: _,
@@ -910,6 +922,11 @@ impl Store {
                     now,
                 )?
                 .ok_or(Error::Conflict("work is no longer available"))?;
+                if expected.is_some_and(|observed| observed != &winner.rank) {
+                    // The cross-instance comparison was made on a different
+                    // lead issue. Retry; never silently reserve for its successor.
+                    return Err(Error::Conflict("work is no longer available"));
+                }
                 if winner.available.project_id != *project {
                     return Err(Error::OfferProjectChanged);
                 }
@@ -3701,6 +3718,125 @@ destination := {"kind":"agent","pairs":[{"model":"sol","effort":"medium"}]} if i
             .ranked_availability_for(parse_id(RUNNER_ID)?, owner_gen)?
             .unwrap();
         assert_eq!(selected.rank.issue_id(), next.to_string());
+        Ok(())
+    }
+
+    #[test]
+    fn only_admitted_runs_cover_work_across_a_workflow_revision() -> anyhow::Result<()> {
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let issue = recovery_tests::issue(&mut store);
+        fixed_policy(&mut store)?;
+        let original = store.declare("test-runner", None, Declaration::local_command())?;
+        let other_key = format!("sk-shn-{}", "f0".repeat(32));
+        let other = store.register_runner(
+            "test-user",
+            crate::runner_registration::Register {
+                name: "replacement".into(),
+                bearer: other_key.clone(),
+            },
+        )?;
+        let second = store.declare(
+            &other_key,
+            None,
+            multi_pair_declaration(1, 2, &[("local", 2, &[("local-command", "fixed")])])?,
+        )?;
+        let stale = store.register_available(
+            "test-runner",
+            Register {
+                request: Uuid::new_v4(),
+                available: store.availability(original)?.unwrap(),
+            },
+        )?;
+        assert!(store.availability_for(other.id, second)?.is_none());
+        let rename = |store: &mut Store, name: &str| -> anyhow::Result<()> {
+            let id = definitions::STARTER_WORKFLOW;
+            let mut current = store.owner_workflow("test-user", id, None)?;
+            current.name = name.into();
+            store.edit_workflow("test-user", id, &serde_json::to_vec(&current)?)?;
+            publish_all(store, PROJECT)
+        };
+        rename(&mut store, "First edit")?;
+        assert!(matches!(
+            store.admit_registered(stale.run_id, &stale.run_key, Uuid::new_v4()),
+            Err(Error::Conflict("registered workflow definition changed"))
+        ));
+        // A different runner can reserve immediately, inside the stale run's grace.
+        let fresh = store.register_available(
+            &other_key,
+            Register {
+                request: Uuid::new_v4(),
+                available: store.availability_for(other.id, second)?.unwrap(),
+            },
+        )?;
+        let execution = Uuid::new_v4();
+        store.admit_registered(fresh.run_id, &fresh.run_key, execution)?;
+        rename(&mut store, "Second edit")?;
+        // An already-admitted compatible execution still covers and can claim.
+        assert!(store.availability_for(other.id, second)?.is_none());
+        let candidate = store.agent_candidates(&fresh.run_key, fresh.run_id, execution)?.remove(0);
+        assert_eq!(candidate.issue, issue);
+        store.take_published_claim(
+            &fresh.run_key,
+            fresh.run_id,
+            Claim {
+                execution_id: execution,
+                request: Uuid::new_v4(),
+                candidate,
+            },
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn pickup_age_uses_a_common_clock_even_when_store_recovery_clocks_differ()
+    -> anyhow::Result<()> {
+        let older = recovery_tests::Fixture::new();
+        let newer = recovery_tests::Fixture::new();
+        older.at(80_000);
+        newer.at(20);
+        let shared = runner_backoff::Clock::anchored(0)?;
+        let baseline = shared.now();
+        let publish = |fixture: &recovery_tests::Fixture| -> anyhow::Result<i64> {
+            let mut store = fixture.open();
+            store.set_deployment_backoff_clock(shared);
+            let issue = recovery_tests::issue(&mut store);
+            fixed_policy(&mut store)?;
+            Ok(store.db.query_row(
+                "SELECT pickup_since FROM issues WHERE id=?",
+                [issue.to_string()],
+                |row| row.get(0),
+            )?)
+        };
+        let first = publish(&older)?;
+        let second = publish(&newer)?;
+        assert!(baseline <= first && first <= second && second <= shared.now());
+        Ok(())
+    }
+
+    #[test]
+    fn target_reservation_rechecks_the_leading_issue_not_only_its_state() -> anyhow::Result<()> {
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let first = recovery_tests::issue(&mut store);
+        fixed_policy(&mut store)?;
+        let runner = parse_id(RUNNER_ID)?;
+        let generation = store.declare("test-runner", None, Declaration::local_command())?;
+        let observed = store.ranked_availability_for(runner, generation)?.unwrap();
+        fixture.at(10);
+        let later = recovery_tests::issue(&mut store);
+        publish_all(&mut store, PROJECT)?;
+        store.db.execute("UPDATE issues SET manually_parked=1 WHERE id=?", [first.to_string()])?;
+        let request = Register { request: Uuid::new_v4(), available: observed.available };
+        assert!(matches!(
+            store.register_ranked_available("test-runner", request.clone(), Some(&observed.rank)),
+            Err(Error::Conflict("work is no longer available"))
+        ));
+        let current = store.ranked_availability_for(runner, generation)?.unwrap();
+        assert_eq!(current.rank.issue_id(), later.to_string());
+        let run = store.register_ranked_available("test-runner", request.clone(), Some(&current.rank))?;
+        // The old observation does not retroactively invalidate a committed receipt.
+        assert_eq!(store.register_ranked_available("test-runner", request, Some(&observed.rank))?.run_id, run.run_id);
         Ok(())
     }
 

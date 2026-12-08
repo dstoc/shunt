@@ -59,7 +59,11 @@ fn live_cover(
                 (SELECT max(timestamp) FROM activity t WHERE t.run_id=a.id AND t.kind IN ('agent_registered','issue_claimed') AND t.kind='issue_claimed')
          FROM runs a WHERE a.issue_id IS NULL AND a.finish IS NULL AND a.recovery IS NULL
            AND (a.agent_project,a.agent_workflow,a.agent_state)=(?1,?2,?3)
-           AND coalesce(a.reconcile_deadline,a.owner_deadline,a.assignment_deadline)>?4",
+           AND coalesce(a.reconcile_deadline,a.owner_deadline,a.assignment_deadline)>?4
+           AND (a.execution_id IS NOT NULL OR EXISTS(
+               SELECT 1 FROM current_workflow_states s
+               WHERE (s.workflow_id,s.id)=(a.agent_workflow,a.agent_state)
+                 AND s.kind='active' AND s.revision=json_extract(a.launch,'$.workflow_revision')))",
     )?;
     let mut rows = query.query(params![
         scope.project,

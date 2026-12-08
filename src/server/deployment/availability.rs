@@ -313,31 +313,26 @@ pub(super) async fn reserve(
             if session.connection.for_instance(id.as_str()).is_none() {
                 return Err(Error::CapabilityUnavailable);
             }
-            match db.launch_instance(runner.runner, body.request)? {
+            let expected_rank = match db.launch_instance(runner.runner, body.request)? {
                 Some(previous) if previous != id => {
                     return Err(Error::Conflict(
                         "launch request changed or is no longer live",
                     ));
                 }
-                None if best_offer(
-                    &instances,
-                    session,
-                    runner.runner,
-                    body.available.generation,
-                )?
-                .is_some_and(|(winner, _)| winner != id) =>
-                {
-                    return Err(Error::OfferProjectChanged);
-                }
-                // A replay stays with the original store and its durable receipt.
-                _ => (),
-            }
+                // Exact replay stays with the original instance and durable receipt.
+                Some(_) => None,
+                None => match best_offer(&instances, session, runner.runner, body.available.generation)? {
+                    Some((winner, _)) if winner != id => return Err(Error::OfferProjectChanged),
+                    Some((_, winner)) => Some(winner.rank),
+                    None => None,
+                },
+            };
             let (app, _) = instances.get(&id).ok_or(Error::Unauthorized)?;
             if app.stopped.is_stopped() {
                 return Err(Error::Conflict("server is stopping"));
             }
             let mut store = app.store.lock().map_err(|_| Error::InvalidActivity)?;
-            let result = store.register_available(&bearer, body)?;
+            let result = store.register_ranked_available(&bearer, body, expected_rank.as_ref())?;
             app.wake.send_replace(());
             Ok(result)
         })
