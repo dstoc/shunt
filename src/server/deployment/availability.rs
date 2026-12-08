@@ -321,7 +321,12 @@ pub(super) async fn reserve(
                 }
                 // Exact replay stays with the original instance and durable receipt.
                 Some(_) => None,
-                None => match best_offer(&instances, session, runner.runner, body.available.generation)? {
+                None => match best_offer(
+                    &instances,
+                    session,
+                    runner.runner,
+                    body.available.generation,
+                )? {
                     Some((winner, _)) if winner != id => return Err(Error::OfferProjectChanged),
                     Some((_, winner)) => Some(winner.rank),
                     None => None,

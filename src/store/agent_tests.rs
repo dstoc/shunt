@@ -3829,17 +3829,28 @@ fn reported_runner_backoff_holds_fresh_state_agent_launches_until_server_expiry(
     store.declare(RUNNER, Some(g), declaration(2, Some(20))?)?;
     assert!(store.availability(g)?.is_none());
     assert!(store.availability_for(other, g_other)?.is_some());
-    store.set_runner_pickup("test-user", other, crate::runner_pickup::SetPickup {
-        base_revision: 1,
-        paused: true,
-    })?;
+    store.set_runner_pickup(
+        "test-user",
+        other,
+        crate::runner_pickup::SetPickup {
+            base_revision: 1,
+            paused: true,
+        },
+    )?;
     // The two free-looking slots cannot actually launch: one runner is paused,
     // the other is backing off and its pending reservation cannot start.
-    assert_eq!(store.show("test-user", issue)?["pickup_hold_reason"], "agent_pair_unavailable");
-    store.set_runner_pickup("test-user", other, crate::runner_pickup::SetPickup {
-        base_revision: 2,
-        paused: false,
-    })?;
+    assert_eq!(
+        store.show("test-user", issue)?["pickup_hold_reason"],
+        "agent_pair_unavailable"
+    );
+    store.set_runner_pickup(
+        "test-user",
+        other,
+        crate::runner_pickup::SetPickup {
+            base_revision: 2,
+            paused: false,
+        },
+    )?;
     assert_eq!(reserve(&mut store, request)?.run_id, reserved.run_id);
     assert!(matches!(
         reserve(&mut store, Uuid::new_v4()),

@@ -735,7 +735,8 @@ impl Store {
                                 .map(dispatch::Reservation::charge)
                                 .collect();
                             let free = available_pairs(connection, project, &charges);
-                            free_match = !agent || allowed_refs.iter().any(|pair| free.contains(pair));
+                            free_match =
+                                !agent || allowed_refs.iter().any(|pair| free.contains(pair));
                         }
                     }
                 }
@@ -3774,7 +3775,9 @@ destination := {"kind":"agent","pairs":[{"model":"sol","effort":"medium"}]} if i
         rename(&mut store, "Second edit")?;
         // An already-admitted compatible execution still covers and can claim.
         assert!(store.availability_for(other.id, second)?.is_none());
-        let candidate = store.agent_candidates(&fresh.run_key, fresh.run_id, execution)?.remove(0);
+        let candidate = store
+            .agent_candidates(&fresh.run_key, fresh.run_id, execution)?
+            .remove(0);
         assert_eq!(candidate.issue, issue);
         store.take_published_claim(
             &fresh.run_key,
@@ -3789,8 +3792,8 @@ destination := {"kind":"agent","pairs":[{"model":"sol","effort":"medium"}]} if i
     }
 
     #[test]
-    fn pickup_age_uses_a_common_clock_even_when_store_recovery_clocks_differ()
-    -> anyhow::Result<()> {
+    fn pickup_age_uses_a_common_clock_even_when_store_recovery_clocks_differ() -> anyhow::Result<()>
+    {
         let older = recovery_tests::Fixture::new();
         let newer = recovery_tests::Fixture::new();
         older.at(80_000);
@@ -3826,17 +3829,29 @@ destination := {"kind":"agent","pairs":[{"model":"sol","effort":"medium"}]} if i
         fixture.at(10);
         let later = recovery_tests::issue(&mut store);
         publish_all(&mut store, PROJECT)?;
-        store.db.execute("UPDATE issues SET manually_parked=1 WHERE id=?", [first.to_string()])?;
-        let request = Register { request: Uuid::new_v4(), available: observed.available };
+        store.db.execute(
+            "UPDATE issues SET manually_parked=1 WHERE id=?",
+            [first.to_string()],
+        )?;
+        let request = Register {
+            request: Uuid::new_v4(),
+            available: observed.available,
+        };
         assert!(matches!(
             store.register_ranked_available("test-runner", request.clone(), Some(&observed.rank)),
             Err(Error::Conflict("work is no longer available"))
         ));
         let current = store.ranked_availability_for(runner, generation)?.unwrap();
         assert_eq!(current.rank.issue_id(), later.to_string());
-        let run = store.register_ranked_available("test-runner", request.clone(), Some(&current.rank))?;
+        let run =
+            store.register_ranked_available("test-runner", request.clone(), Some(&current.rank))?;
         // The old observation does not retroactively invalidate a committed receipt.
-        assert_eq!(store.register_ranked_available("test-runner", request, Some(&observed.rank))?.run_id, run.run_id);
+        assert_eq!(
+            store
+                .register_ranked_available("test-runner", request, Some(&observed.rank))?
+                .run_id,
+            run.run_id
+        );
         Ok(())
     }
 
