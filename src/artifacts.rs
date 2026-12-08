@@ -414,8 +414,13 @@ impl Command {
                 if let Some(directory) = folder {
                     ensure!(
                         !crate::agent_issue_selected()
-                            && crate::api_key::Kind::of(&key) == Some(crate::api_key::Kind::Owner),
-                        "--folder requires an owner key"
+                            && matches!(
+                                crate::api_key::Kind::of(&key),
+                                Some(
+                                    crate::api_key::Kind::Owner | crate::api_key::Kind::Integration
+                                )
+                            ),
+                        "--folder is unavailable with this credential"
                     );
                     return folder::attach(
                         &project,

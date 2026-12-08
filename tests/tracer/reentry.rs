@@ -611,7 +611,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
         let expected = if case == "inactive archived state" {
             "state ID must retain its historical category"
         } else {
-            "inconsistent file publication activity"
+            "inconsistent artifact publication activity"
         };
         snapshot
             .reject_corruption(
