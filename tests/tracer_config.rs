@@ -111,7 +111,7 @@ fn removed_server_flag_is_rejected_before_or_after_the_command() {
 }
 
 #[test]
-fn artifact_attach_requires_one_source_and_keeps_folders_owner_only() {
+fn artifact_attach_requires_one_source_and_rejects_run_and_runner_folder_uploads() {
     const ISSUE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let sources: [&[&str]; 5] = [
         &["--file", "not-a-file"],
@@ -148,11 +148,7 @@ fn artifact_attach_requires_one_source_and_keeps_folders_owner_only() {
         .unwrap();
     assert_eq!(wrong_flag.status.code(), Some(2), "{wrong_flag:?}");
 
-    for key in [
-        "sk-shr-fixture-only",
-        "sk-shn-fixture-only",
-        "sk-she-fixture-only",
-    ] {
+    for key in ["sk-shr-fixture-only", "sk-shn-fixture-only"] {
         let folder = attach()
             .env("SHUNT_API_KEY", key)
             .env("SHUNT_AGENT_RUN", ISSUE)
@@ -161,8 +157,21 @@ fn artifact_attach_requires_one_source_and_keeps_folders_owner_only() {
             .output()
             .unwrap();
         assert!(!folder.status.success() && folder.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&folder.stderr).contains("--folder requires an owner key"));
+        let stderr = String::from_utf8_lossy(&folder.stderr);
+        assert!(stderr.contains("--folder is unavailable with this credential"));
     }
+    let empty = tempfile::tempdir().unwrap();
+    let integration = attach()
+        .env("SHUNT_API_KEY", "sk-she-fixture-only")
+        .env("SHUNT_PROJECT", "work/default")
+        .arg("--folder")
+        .arg(empty.path().join("missing"))
+        .output()
+        .unwrap();
+    assert!(!integration.status.success() && integration.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&integration.stderr);
+    assert!(stderr.contains("read source directory"));
+
     for args in [
         &["artifact", "upload"][..],
         &["artifact", "folder", "upload"],
