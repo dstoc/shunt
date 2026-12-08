@@ -360,7 +360,8 @@ destination := {"kind":"agent","pairs":[{"model":"fixture-a","effort":"high"},{"
             let issue = view();
             issue["workflow_state"] == state
                 && issue["proposal"]["decision"] == "approved"
-                && issue["hold_reason"].is_null()
+                && issue["route"]["kind"] == "agent"
+                && issue["pickup_hold_reason"] == "agent_pair_unavailable"
         });
         assert!(
             !queue()

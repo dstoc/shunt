@@ -564,18 +564,28 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
     assert!(stop(execution).status().is_success());
     assert_eq!(holds(&url), json!([]));
 
-    // The original instance is still held. The matching stop alone releases
-    // its charge so its independently activated sibling may run.
-    let mut stream = open(&url);
-    let offer = frame(&mut stream);
-    assert_eq!(offer["instance_id"], sibling_id);
-    // Probe the held scope with the current connection generation while
-    // capacity is free, so a stale session or the slot limit cannot mask it.
+    // With the old charge cleared, probe only the held instance. Otherwise the
+    // sibling's valid offer can win the global comparison before the hold check.
+    let mut held_only = declaration.clone();
+    held_only["enabled_agents"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|scope| scope["instance_id"] == winner_id);
+    let held_stream = connect_work(&url, RUNNER, &held_only, WAIT)
+        .error_for_status()
+        .unwrap();
     let mut held_offer = winning_offer.clone();
-    held_offer["generation"] = offer["generation"].clone();
+    held_offer["generation"] = json!(super::declarations::generation(&held_stream));
     let held_launch = register(&url, Uuid::new_v4(), &held_offer);
     assert_eq!(held_launch.status(), StatusCode::CONFLICT);
     assert_eq!(held_launch.text().unwrap(), "dispatch held after restore");
+    drop(held_stream);
+
+    // The matching stop released the charge, so the activated sibling can run
+    // even while the original instance remains held.
+    let mut stream = open(&url);
+    let offer = frame(&mut stream);
+    assert_eq!(offer["instance_id"], sibling_id);
     let assignment = json_response(register(&url, Uuid::new_v4(), &offer));
     let complete = |instance: &str, run: &str, key: &str, execution: Uuid| {
         let before = show(&url, instance);
