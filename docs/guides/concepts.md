@@ -26,7 +26,7 @@ Every request to Shunt uses a typed bearer key in `SHUNT_API_KEY`. The CLI inspe
 | Key type | Who holds it | What it can do |
 | --- | --- | --- |
 | **Direct-user (member)** | A person using the CLI | Manages projects, issues, comments, artifacts, workflows, context, journals, and personal runners within instances they belong to. Instance owners can also manage members, routing policy, integration keys/grants, and restore activation. |
-| **Integration** | A CI watcher, bot, or external service | Represents one named external actor (such as `ci`). Can read and take routed workflow actions in granted projects, plus any explicitly granted capabilities (`create-issue`, `direct-move`, `manage-context`, `manage-journals`, `review-proposals`). |
+| **Integration** | A CI watcher, bot, or external service | Represents one named external actor (such as `ci`). Can inspect, comment on, and take workflow actions on issues routed to it in granted projects, plus any explicitly granted capabilities (`create-issue`, `direct-move`, `manage-context`, `manage-journals`, `review-proposals`). |
 | **Runner** | One registered `shunt runner` daemon | Advertises configured profiles, model/effort pairs, and slot capacity; watches for eligible work; launches and supervises executors. Cannot edit issues or take workflow actions directly. |
 | **Agent run** | One launched agent session | Temporary key issued by Shunt at launch, scoped to one run, project, and workflow state. Claims eligible issues in that state, reads/comments on project issues, attaches evidence, and takes workflow actions on claimed issues. Expires when the run ends. |
 

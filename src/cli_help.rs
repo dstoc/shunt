@@ -424,7 +424,7 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             typed_help::<crate::issue_labels::Labels>(verb, "JSON Output", None)
         }),
         ("create", Owner | Run | Integration) => typed_help::<Created>(command, "JSON Output", None),
-        ("comment", Owner | Run) => typed_help::<CommentReceipt>(command, "JSON Output", None),
+        ("comment", Owner | Run | Integration) => typed_help::<CommentReceipt>(command, "JSON Output", None),
         ("comments", Owner) => typed_help::<CommentPage>(
             command,
             "JSON Output\nPass next_after to --after when it is not null.",
@@ -639,7 +639,8 @@ fn for_kind(command: Command, kind: Kind) -> Command {
             sub.mut_subcommands(|verb| {
                 let visible = match verb.get_name() {
                     "create" => matches!(kind, Owner | Run | Integration),
-                    "list" | "show" | "comments" | "comment" | "block" | "unblock"
+                    "comment" => matches!(kind, Owner | Run | Integration),
+                    "list" | "show" | "comments" | "block" | "unblock"
                     | "duplicate" => {
                         matches!(kind, Owner | Run)
                     }

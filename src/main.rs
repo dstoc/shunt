@@ -985,7 +985,11 @@ fn main() -> Result<()> {
                     let path = project.owner_show_path(&id, cli.project.as_deref())?;
                     client::request(api.post(&format!("{path}/comments"), &key, &comment))
                         .with_context(|| {
-                            format!("comment failed. Fetch the current issue with GET {path}")
+                            if api_key::Kind::of(&key) == Some(api_key::Kind::Integration) {
+                                "comment failed. Inspect with `shunt issue actions` using the same issue reference".into()
+                            } else {
+                                format!("comment failed. Fetch the current issue with GET {path}")
+                            }
                         })?
                 }
                 Issue::Comments { id, page } => {

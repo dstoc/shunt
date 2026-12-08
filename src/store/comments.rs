@@ -6,6 +6,18 @@ use crate::issue_comments::{
 
 const PAGE_ROWS: usize = 32;
 
+#[derive(Clone, Copy)]
+enum CommentAuthor<'a> {
+    User(&'a str),
+    Run(&'a str),
+    Integration {
+        name: &'a str,
+        project: &'a str,
+        principal: integration_keys::Principal,
+        grant_id: Uuid,
+    },
+}
+
 impl<'a> CommentTarget<'a> {
     fn shared_project(
         self,
@@ -57,7 +69,7 @@ impl Store {
         let request = request?;
         let tx = self.db.transaction()?;
         let issue = target.resolve(&tx, project)?;
-        let receipt = append_in(&tx, &issue, actor.id(), None, request)?;
+        let receipt = append_in(&tx, &issue, CommentAuthor::User(actor.id()), request)?;
         tx.commit()?;
         Ok(receipt)
     }
@@ -72,8 +84,41 @@ impl Store {
         let target = target.into();
         self.agent_transaction(run, key, execution, |tx, run| {
             let issue = target.resolve_for_run(tx, run)?;
-            append_in(tx, &issue, run, Some(run), request?)
+            append_in(tx, &issue, CommentAuthor::Run(run), request?)
         })
+    }
+
+    pub(crate) fn append_integration_comment(
+        &mut self,
+        key: &str,
+        project: &str,
+        reference: &str,
+        request: Result<AppendComment>,
+    ) -> Result<CommentReceipt> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let principal =
+            integration_keys::authorize(&tx, &self.keys, integration_keys::Proof::Bearer(key))?;
+        let grant = external_project_grants::project_grant_for(&tx, principal, project)?
+            .ok_or(Error::Unauthorized)?;
+        let name = integration_keys::actor_name(&tx, principal.integration)?;
+        let grant_id = grant.grant.grant_id;
+        let (issue, _) =
+            transitions::require_routed_issue(&tx, project, reference, &name, grant_id)?;
+        let receipt = append_in(
+            &tx,
+            &issue.to_string(),
+            CommentAuthor::Integration {
+                name: &name,
+                project,
+                principal,
+                grant_id,
+            },
+            request?,
+        )?;
+        tx.commit()?;
+        Ok(receipt)
     }
 
     pub(crate) fn edit_comment<'a>(
@@ -247,6 +292,7 @@ fn edit_in(
     let owns: bool = tx
         .query_row(
             "SELECT a.actor=?3 AND a.kind='comment_added' AND a.run_id IS NULL
+                AND a.external_credential_id IS NULL
              FROM issue_comments c JOIN activity a ON a.sequence=c.sequence
              WHERE c.issue_id=?1 AND c.issue_version=?2",
             params![issue, comment_version, actor],
@@ -314,15 +360,37 @@ fn edit_in(
 fn append_in(
     tx: &Transaction<'_>,
     issue: &str,
-    actor: &str,
-    run: Option<&str>,
+    author: CommentAuthor<'_>,
     request: AppendComment,
 ) -> Result<CommentReceipt> {
+    let external;
+    let (actor, run, integration) = match author {
+        CommentAuthor::User(actor) => (actor, None, None),
+        CommentAuthor::Run(run) => (run, Some(run), None),
+        CommentAuthor::Integration {
+            name, principal, ..
+        } => {
+            external = format!("external:{name}");
+            (
+                external.as_str(),
+                None,
+                Some(principal.integration.to_string()),
+            )
+        }
+    };
     let request_id = request.request_id.to_string();
     let previous = tx
         .query_row(
             "SELECT c.issue_id=?2 AND base_version IS ?3 AND body=?4 AND (base_version IS NULL)=?5
-                    AND a.actor=?6 AND a.run_id IS ?7,
+                    AND a.actor=?6 AND a.run_id IS ?7
+                    AND (?8 IS NULL OR EXISTS(
+                      SELECT 1 FROM integration_key_history h
+                      WHERE h.credential_id=a.external_credential_id AND h.integration_id=?8
+                        AND NOT EXISTS(
+                          SELECT 1 FROM integration_key_history reset
+                          JOIN activity marking ON marking.sequence=reset.sequence
+                          WHERE reset.integration_id=h.integration_id AND reset.sequence>a.sequence
+                            AND marking.kind='integration_key_restored_inactive'))),
                     c.issue_version,c.sequence FROM issue_comments c
              JOIN activity a USING(sequence) WHERE request_id=?1",
             params![
@@ -332,7 +400,8 @@ fn append_in(
                 request.body,
                 request.blind,
                 actor,
-                run
+                run,
+                integration
             ],
             |row| {
                 Ok((
@@ -378,7 +447,22 @@ fn append_in(
         return Err(Error::Conflict("stale issue version"));
     }
     let issue_version = advance_issue_version(tx, issue, version)?;
-    event(tx, "comment_added", actor, issue, run)?;
+    match author {
+        CommentAuthor::Integration {
+            name,
+            project,
+            principal,
+            grant_id,
+        } => {
+            tx.execute(
+                "INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,
+                                      external_credential_id,route_actor,route_project_id,route_grant_id)
+                 SELECT 'comment_added',?2,id,workflow_state,version,?3,?4,?5,?6 FROM issues WHERE id=?1",
+                params![issue, actor, principal.credential.to_string(), name, project, grant_id.to_string()],
+            )?;
+        }
+        _ => event(tx, "comment_added", actor, issue, run)?,
+    }
     let sequence = tx.last_insert_rowid();
     tx.execute(
         "INSERT INTO issue_comments(issue_id,issue_version,sequence,request_id,base_version,body)
