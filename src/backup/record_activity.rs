@@ -500,7 +500,10 @@ fn verify_sibling_lifecycle(db: &Connection) -> Result<()> {
 pub(super) fn verify_comments(db: &Connection) -> Result<()> {
     // Admission records the activity cutoff before inserting the start event.
     // A settled run retains its execution ID, so verify the comment against
-    // that start and the verified settlement.
+    // that start and the verified settlement. For integration comments this
+    // checks the actor and routed issue; integration_keys::verify and
+    // external_project_grants::verify check the credential and grant at the
+    // recorded event sequence.
     let consistent: bool = db.query_row(
         "WITH starts AS (
             SELECT run_id,min(sequence) AS sequence

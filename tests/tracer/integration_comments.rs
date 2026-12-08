@@ -24,6 +24,19 @@ fn register(instance: &NamedInstance, actor: &str, path: &Path) -> (Value, Strin
     )
 }
 
+fn rotate(instance: &NamedInstance, actor: &str, expected: &Value) -> Value {
+    http()
+        .put(format!("{}/v1/integrations/{actor}/key", instance.url))
+        .bearer_auth(&instance.owner)
+        .json(&json!({"operation":"rotate","expected":expected}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap()
+}
+
 fn observation(instance: &NamedInstance, key: &str, project: &str) -> Value {
     let path = format!(
         "{}/v1/integration/projects/{project}/issues/1/workflow",
@@ -163,16 +176,7 @@ fn routed_integration_comments_require_current_authority_even_on_retry() {
     // A replacement preserving access and then a key rotation keep the retry identity.
     grant_actor_projects_with(&instance.url, &instance.owner, "ci", &["ops", "peer"]);
     assert_eq!(retry(&ci).json::<Value>().unwrap(), receipt);
-    let rotated: Value = http()
-        .put(format!("{}/v1/integrations/ci/key", instance.url))
-        .bearer_auth(&instance.owner)
-        .json(&json!({"operation":"rotate","expected":key_view["version"]}))
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .unwrap();
+    let rotated = rotate(&instance, "ci", &key_view["version"]);
     let new_ci = rotated["bearer"].as_str().unwrap();
     assert_eq!(retry(&ci).status(), 403);
     assert_eq!(retry(new_ci).json::<Value>().unwrap(), receipt);
@@ -244,7 +248,7 @@ fn routed_integration_comments_require_current_authority_even_on_retry() {
 fn offline_commands_verify_routed_integration_comments_and_fence_prior_receipts() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (server, instance) = NamedInstance::start(root.path(), "work");
-    let (_, ci) = register(&instance, "ci", &root.path().join("ci.key"));
+    let (key_view, ci) = register(&instance, "ci", &root.path().join("ci.key"));
     grant_actor_projects_with(&instance.url, &instance.owner, "ci", &["default"]);
     instance.install_default_workflow(queue_definition());
     instance.issue(&["create", "--title", "Verify comment attribution"]);
@@ -262,19 +266,66 @@ fn offline_commands_verify_routed_integration_comments_and_fence_prior_receipts(
         "Preserve this observation",
     ];
     let original = success(instance.cli().env("SHUNT_API_KEY", &ci).args(args));
+    let rotated = rotate(&instance, "ci", &key_view["version"]);
+    let replacement = rotated["bearer"].as_str().unwrap();
+    assert_eq!(
+        success(instance.cli().env("SHUNT_API_KEY", replacement).args(args)),
+        original
+    );
+    let later = success(instance.cli().env("SHUNT_API_KEY", replacement).args([
+        "issue",
+        "comment",
+        "work/default/1",
+        "--blind",
+        "--body",
+        "After key rotation",
+    ]));
+    let original_sequence = original["sequence"].as_i64().unwrap();
+    let later_sequence = later["sequence"].as_i64().unwrap();
+    let original_credential = key_view["credential_id"].as_str().unwrap();
+    let replacement_credential = rotated["credential_id"].as_str().unwrap();
+    assert_ne!(original_credential, replacement_credential);
     stop_server(server);
     let snapshot = Snapshot::new(root.path(), &instance)?;
     let restored_root = root.path().join("restored");
-    snapshot.verify_and_restore(&restored_root);
+    let restored_image = snapshot.verify_and_restore(&restored_root);
+    {
+        let db = Connection::open(restored_image)?;
+        for (sequence, credential) in [
+            (original_sequence, original_credential),
+            (later_sequence, replacement_credential),
+        ] {
+            let recorded: String = db.query_row(
+                "SELECT external_credential_id FROM activity WHERE sequence=? AND kind='comment_added'",
+                [sequence],
+                |row| row.get(0),
+            )?;
+            assert_eq!(recorded, credential);
+        }
+    }
+    let rejected = root.path().join("rejected");
     for sql in [
-        "UPDATE activity SET route_actor='other' WHERE kind='comment_added'",
-        "DELETE FROM actor_route_activity WHERE sequence=(SELECT sequence FROM issue_comments)",
+        "UPDATE activity SET route_actor='other' WHERE sequence=?",
+        "DELETE FROM actor_route_activity WHERE sequence=?",
     ] {
         snapshot.reject_with(
             sql,
-            [],
+            [original_sequence],
             "inconsistent comment activity",
-            &root.path().join("rejected"),
+            &rejected,
+        )?;
+    }
+    // Same actor, route, grant, and a valid checksum are not enough. Reject
+    // both a key not yet issued and a key already retired at the write.
+    for (sequence, wrong_credential) in [
+        (original_sequence, replacement_credential),
+        (later_sequence, original_credential),
+    ] {
+        snapshot.reject_with(
+            "UPDATE activity SET external_credential_id=?1 WHERE sequence=?2",
+            rusqlite::params![wrong_credential, sequence],
+            "invalid integration credential history",
+            &rejected,
         )?;
     }
 
@@ -295,7 +346,7 @@ fn offline_commands_verify_routed_integration_comments_and_fence_prior_receipts(
     assert_eq!(post(&path, &fresh, body).status(), 409);
     assert_eq!(
         restored.issue(&["show", "1"])["version"],
-        original["issue_version"]
+        later["issue_version"]
     );
     let next = success(restored.cli().env("SHUNT_API_KEY", &fresh).args([
         "issue",
@@ -307,7 +358,7 @@ fn offline_commands_verify_routed_integration_comments_and_fence_prior_receipts(
     ]));
     assert_eq!(
         next["issue_version"],
-        original["issue_version"].as_i64().unwrap() + 1
+        later["issue_version"].as_i64().unwrap() + 1
     );
     Ok(())
 }
