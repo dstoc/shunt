@@ -1302,7 +1302,7 @@ mod tests {
             ReplacePolicy {
                 base_revision: 1,
                 source: r#"package shunt.routing
-destination := {"kind":"agent"}"#
+destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]}"#
                     .into(),
             },
         )?;

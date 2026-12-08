@@ -69,7 +69,7 @@ fn seed(path: &Path) -> anyhow::Result<(Uuid, Uuid)> {
     db.execute(
         "INSERT INTO agent_routes
          SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
-                h.revision,p.revision,i.id,'external_actor','tracer'
+                h.revision,p.revision,i.id,'external_actor','tracer',NULL
          FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p",
         [],
     )?;

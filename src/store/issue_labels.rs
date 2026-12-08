@@ -311,7 +311,7 @@ mod tests {
                 source: r#"package shunt.routing
 manual_check if "manual-check" in input.issue.labels
 destination := {"kind":"any_user"} if manual_check
-destination := {"kind":"agent"} if not manual_check"#
+destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]} if not manual_check"#
                     .into(),
             },
         )?;

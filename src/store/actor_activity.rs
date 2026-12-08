@@ -645,10 +645,10 @@ mod tests {
             store.db.execute(
                 "INSERT INTO agent_routes(
                      issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
-                     workflow_revision,policy_revision,decision_id,outcome,target
+                     workflow_revision,policy_revision,decision_id,outcome,target,pairs
                  )
                  SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
-                        h.revision,p.revision,i.id,'external_actor','tracer'
+                        h.revision,p.revision,i.id,'external_actor','tracer',NULL
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p
                  WHERE i.number<=?1 ON CONFLICT(issue_id) DO NOTHING",
                 [through],
@@ -789,10 +789,10 @@ mod tests {
         store.db.execute(
             "INSERT INTO agent_routes(
                  issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
-                 workflow_revision,policy_revision,decision_id,outcome,target
+                 workflow_revision,policy_revision,decision_id,outcome,target,pairs
              )
              SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
-                    h.revision,p.revision,i.id,'external_actor','tracer'
+                    h.revision,p.revision,i.id,'external_actor','tracer',NULL
              FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p",
             [],
         )?;
@@ -1195,7 +1195,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
             "INSERT INTO issues(id,number,task) VALUES('desired',1,'desired');
              INSERT INTO agent_routes
              SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
-                    2,1,i.id,'external_actor','ci' FROM issues i WHERE i.id='desired';"
+                    2,1,i.id,'external_actor','ci',NULL FROM issues i WHERE i.id='desired';"
         )?;
         let steps = || -> anyhow::Result<i32> {
             let mut query = db.prepare(&format!(
@@ -1215,7 +1215,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
              INSERT INTO issues(id,number,task) SELECT printf('other-%d',i),i,'other' FROM n;
              INSERT INTO agent_routes
              SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
-                    2,1,i.id,'external_actor','review' FROM issues i WHERE i.id<>'desired';"
+                    2,1,i.id,'external_actor','review',NULL FROM issues i WHERE i.id<>'desired';"
         )?;
         let after = steps()?;
         assert!(

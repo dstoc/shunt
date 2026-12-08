@@ -67,12 +67,15 @@ pub(super) fn allow_declared_scope(
     if !pair_allowed(db, run, &project, &state, Some(connection))? {
         return Err(Error::CapabilityUnavailable);
     }
-    // Retain the existing default lookup/recheck ordering.
-    if project != PROJECT
-        && !connection
-            .declaration()
-            .is_some_and(|d| permits_agent(d, &project, &workflow, &state))
+    if !connection
+        .declaration()
+        .is_some_and(|d| permits_agent(d, &project, &workflow, &state))
     {
+        return Err(Error::CapabilityUnavailable);
+    }
+    project_pause::allow_pickup(db, &project)?;
+    let runner = runner_registry::run_runner(db, run)?;
+    if !has_eligible_work_for_run(db, run, &project, &workflow, &state, runner)? {
         return Err(Error::CapabilityUnavailable);
     }
     Ok(())
@@ -194,43 +197,80 @@ fn opt_in_candidates(scope: &str, limit: usize) -> String {
     )
 }
 
+#[cfg(test)]
 fn candidates(
-    tx: &Transaction<'_>,
+    db: &Connection,
     project: &str,
     workflow: Option<&str>,
     state: Option<&str>,
     user: Option<&str>,
 ) -> Result<Vec<Candidate>> {
+    candidates_for_pair(db, project, workflow, state, user, None, 32)
+}
+
+fn candidates_for_pair(
+    db: &Connection,
+    project: &str,
+    workflow: Option<&str>,
+    state: Option<&str>,
+    user: Option<&str>,
+    pair: Option<ModelEffort<'_>>,
+    limit: usize,
+) -> Result<Vec<Candidate>> {
+    let pair_filter = |m: usize, e: usize| {
+        if pair.is_some() {
+            format!(
+                " AND EXISTS (SELECT 1 FROM json_each(r.pairs) rp WHERE rp.value->>'model'=?{m} AND rp.value->>'effort'=?{e})"
+            )
+        } else {
+            String::new()
+        }
+    };
     let (sql, args): (String, Vec<&dyn rusqlite::ToSql>) = if user.is_some() {
         if workflow.is_none() || state.is_none() {
             return Err(Error::Invalid(
                 "personal pickup requires a workflow and state",
             ));
         }
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&project, &workflow, &state, &user];
+        if let Some(pair) = &pair {
+            args.push(&pair.model);
+            args.push(&pair.effort);
+        }
         (
             opt_in_candidates(
-                "AND opt.project_id=?1 AND opt.workflow_id=?2 AND opt.state_id=?3 AND opt.user_id=?4",
-                32,
+                &format!(
+                    "AND opt.project_id=?1 AND opt.workflow_id=?2 AND opt.state_id=?3 AND opt.user_id=?4{}",
+                    pair_filter(5, 6)
+                ),
+                limit,
             ),
-            vec![&project, &workflow, &state, &user],
+            args,
         )
     } else {
-        let (source, scope) = match (workflow, state) {
+        let (source, mut scope) = match (workflow, state) {
             (Some(_), Some(_)) => (
                 "issues i INDEXED BY issues_availability_tail",
-                "AND i.workflow_id=?2 AND i.workflow_state=?3",
+                "AND i.workflow_id=?2 AND i.workflow_state=?3".to_owned(),
             ),
             _ => (
                 "issues i INDEXED BY project_agent_candidates",
-                "AND (?2 IS NULL OR i.workflow_id=?2) AND (?3 IS NULL OR i.workflow_state=?3)",
+                "AND (?2 IS NULL OR i.workflow_id=?2) AND (?3 IS NULL OR i.workflow_state=?3)"
+                    .to_owned(),
             ),
         };
+        scope.push_str(&pair_filter(4, 5));
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&project, &workflow, &state];
+        if let Some(pair) = &pair {
+            args.push(&pair.model);
+            args.push(&pair.effort);
+        }
         (
-            candidate_sql("i.id,i.number,i.version", source, scope, 32),
-            vec![&project, &workflow, &state],
+            candidate_sql("i.id,i.number,i.version", source, &scope, limit),
+            args,
         )
     };
-    let mut query = tx.prepare_cached(&sql)?;
+    let mut query = db.prepare_cached(&sql)?;
     let rows = query.query_map(rusqlite::params_from_iter(args), |row| {
         Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
     })?;
@@ -245,17 +285,68 @@ fn candidates(
     .collect()
 }
 
+fn has_eligible_work_for_run(
+    db: &Connection,
+    run: &str,
+    project: &str,
+    workflow: &str,
+    state: &str,
+    runner: Uuid,
+) -> Result<bool> {
+    let (model, effort, _, _) = Store::registered_capability(db, run)?;
+    let pair = ModelEffort {
+        model: &model,
+        effort: &effort,
+    };
+    let user = execution_access::runner_consent_user(db, runner)?;
+    Ok(!candidates_for_pair(
+        db,
+        project,
+        Some(workflow),
+        Some(state),
+        user.as_deref(),
+        Some(pair),
+        1,
+    )?
+    .is_empty())
+}
+
+fn route_pair_allowed_and_available(allowed_param: usize, available_param: usize) -> String {
+    format!(
+        "AND EXISTS (
+            SELECT 1 FROM json_each(r.pairs) rp
+            JOIN json_each(?{allowed_param}) sp
+              ON (sp.value->>'model', sp.value->>'effort') = (rp.value->>'model', rp.value->>'effort')
+            JOIN json_each(?{available_param}) ap
+              ON (ap.value->>'model', ap.value->>'effort') = (rp.value->>'model', rp.value->>'effort')
+        )"
+    )
+}
+
+fn route_pair_matches_setting_and_available(pairs_param: usize) -> String {
+    format!(
+        "AND EXISTS (
+            SELECT 1 FROM project_state_agent_settings setting,
+            json_each(setting.pairs) sp
+            JOIN json_each(r.pairs) rp
+              ON (sp.value->>'model', sp.value->>'effort') = (rp.value->>'model', rp.value->>'effort')
+            JOIN json_each(?{pairs_param}) ap
+              ON (ap.value->>'model', ap.value->>'effort') = (rp.value->>'model', rp.value->>'effort')
+            WHERE setting.project_id=i.project_id AND setting.state_id=i.workflow_state
+        )"
+    )
+}
+
 fn availability_prefix_sql() -> String {
     // Limit the physical project rows before testing declaration or eligibility.
     // The first remaining project number also tells us whether a seek is needed.
-    let first = candidate_sql(
-        "i.workflow_id,i.workflow_state",
-        "prefix i",
+    let scope = format!(
         "AND (i.project_id,i.workflow_id,i.workflow_state) IN (
             SELECT value->>'project_id',value->>'workflow',value->>'state' FROM json_each(?2)
-         )",
-        1,
+         ) {}",
+        route_pair_matches_setting_and_available(3)
     );
+    let first = candidate_sql("i.workflow_id,i.workflow_state", "prefix i", &scope, 1);
     format!(
         "WITH prefix AS MATERIALIZED (
              SELECT id,number,version,state_entry_version,project_id,workflow_id,workflow_state,
@@ -273,11 +364,15 @@ fn availability_prefix_sql() -> String {
 fn availability_seek_sql() -> String {
     // Find each tuple's first eligible number within its ordered index range.
     // The minimum of those winners is also the first eligible project issue.
+    let scope = format!(
+        "AND i.workflow_id=enabled.value->>'workflow'
+         AND i.workflow_state=enabled.value->>'state' AND i.number>=?3 {}",
+        route_pair_matches_setting_and_available(4)
+    );
     let first = candidate_sql(
         "i.number",
         "issues i INDEXED BY issues_availability_tail",
-        "AND i.workflow_id=enabled.value->>'workflow'
-         AND i.workflow_state=enabled.value->>'state' AND i.number>=?3",
+        &scope,
         1,
     );
     format!(
@@ -291,14 +386,18 @@ fn availability_seek_sql() -> String {
 fn availability_with_settings_sql() -> String {
     // Resolve the set of eligible workflow states before touching issue rows.
     // Each state seeks its first candidate in the existing ordered range.
-    let allowed = STATE_PAIR_AVAILABLE;
     let first = candidate_sql(
         "i.number",
         "issues i INDEXED BY issues_availability_tail",
-        "AND i.workflow_id=eligible.workflow_id AND i.workflow_state=eligible.id",
+        "AND i.workflow_id=eligible.workflow_id AND i.workflow_state=eligible.id
+         AND EXISTS (
+             SELECT 1 FROM json_each(r.pairs) rp
+             JOIN json_each(eligible.pairs) ep
+               ON (rp.value->>'model', rp.value->>'effort') = (ep.value->>'model', ep.value->>'effort')
+         )",
         1,
     );
-    availability_for_eligible_sql(&first, allowed)
+    availability_for_eligible_sql(&first, STATE_PAIR_AVAILABLE)
 }
 
 const STATE_PAIR_AVAILABLE: &str = "EXISTS (
@@ -309,9 +408,18 @@ const STATE_PAIR_AVAILABLE: &str = "EXISTS (
          WHERE setting.project_id=?1 AND setting.state_id=s.id
     )";
 fn availability_for_eligible_sql(first: &str, allowed: &str) -> String {
+    let pairs_projection = if allowed == STATE_PAIR_AVAILABLE {
+        ",(SELECT json_group_array(json_object('model', available.value->>'model', 'effort', available.value->>'effort'))
+           FROM project_state_agent_settings setting,
+           json_each(setting.pairs) allowed JOIN json_each(?2) available
+             ON (allowed.value->>'model',allowed.value->>'effort') = (available.value->>'model',available.value->>'effort')
+           WHERE setting.project_id=?1 AND setting.state_id=s.id) AS pairs"
+    } else {
+        ""
+    };
     format!(
         "WITH eligible AS MATERIALIZED (
-             SELECT s.workflow_id,s.id FROM current_workflow_states s
+             SELECT s.workflow_id,s.id{pairs_projection} FROM current_workflow_states s
              WHERE s.kind='active' AND {allowed}
          )
          SELECT workflow_id,workflow_state FROM issues WHERE (project_id,number)=(?1,(
@@ -321,22 +429,41 @@ fn availability_for_eligible_sql(first: &str, allowed: &str) -> String {
 }
 
 fn personal_availability_sql(explicit_scopes: bool) -> String {
-    let first = ordered_candidates(
-        "opt.issue_number",
-        CONSENT_SOURCE,
-        "AND opt.project_id=?1 AND opt.workflow_id=eligible.workflow_id
-         AND opt.state_id=eligible.id AND opt.user_id=?3",
-        "opt.issue_number",
-        1,
-    );
-    let allowed = if explicit_scopes {
-        "EXISTS (SELECT 1 FROM json_each(?2) scope
-          WHERE (scope.value->>'project_id',scope.value->>'workflow',scope.value->>'state')
-                =(?1,s.workflow_id,s.id))"
+    if explicit_scopes {
+        let scope = format!(
+            "AND opt.project_id=?1 AND opt.workflow_id=eligible.workflow_id
+             AND opt.state_id=eligible.id AND opt.user_id=?3 {}",
+            route_pair_matches_setting_and_available(4)
+        );
+        let first = ordered_candidates(
+            "opt.issue_number",
+            CONSENT_SOURCE,
+            &scope,
+            "opt.issue_number",
+            1,
+        );
+        availability_for_eligible_sql(
+            &first,
+            "EXISTS (SELECT 1 FROM json_each(?2) scope
+              WHERE (scope.value->>'project_id',scope.value->>'workflow',scope.value->>'state')
+                    =(?1,s.workflow_id,s.id))",
+        )
     } else {
-        STATE_PAIR_AVAILABLE
-    };
-    availability_for_eligible_sql(&first, allowed)
+        let first = ordered_candidates(
+            "opt.issue_number",
+            CONSENT_SOURCE,
+            "AND opt.project_id=?1 AND opt.workflow_id=eligible.workflow_id
+             AND opt.state_id=eligible.id AND opt.user_id=?3
+             AND EXISTS (
+                 SELECT 1 FROM json_each(r.pairs) rp
+                 JOIN json_each(eligible.pairs) ep
+                   ON (rp.value->>'model', rp.value->>'effort') = (ep.value->>'model', ep.value->>'effort')
+             )",
+            "opt.issue_number",
+            1,
+        );
+        availability_for_eligible_sql(&first, STATE_PAIR_AVAILABLE)
+    }
 }
 
 fn first_availability(
@@ -347,6 +474,9 @@ fn first_availability(
     pairs: &[ModelEffort<'_>],
     user: Option<&str>,
 ) -> Result<Option<Availability>> {
+    if pairs.is_empty() {
+        return Ok(None);
+    }
     let read_offer = |row: &rusqlite::Row<'_>| {
         Ok(Availability {
             instance_id: None,
@@ -356,21 +486,30 @@ fn first_availability(
             state: row.get(1)?,
         })
     };
+    let available_pairs_json = serde_json::to_string(pairs)?;
     if let Some(user) = user {
-        let available = if let Some(scopes) = scopes {
-            serde_json::to_string(scopes)?
-        } else {
-            serde_json::to_string(pairs)?
-        };
+        if let Some(scopes) = scopes {
+            if scopes.is_empty() {
+                return Ok(None);
+            }
+            let enabled = serde_json::to_string(scopes)?;
+            return Ok(db
+                .prepare_cached(&personal_availability_sql(true))?
+                .query_row(
+                    params![project, enabled, user, available_pairs_json],
+                    read_offer,
+                )
+                .optional()?);
+        }
         return Ok(db
-            .prepare_cached(&personal_availability_sql(scopes.is_some()))?
-            .query_row(params![project, available, user], read_offer)
+            .prepare_cached(&personal_availability_sql(false))?
+            .query_row(params![project, available_pairs_json, user], read_offer)
             .optional()?);
     }
     let Some(scopes) = scopes else {
         return Ok(db
             .prepare_cached(&availability_with_settings_sql())?
-            .query_row(params![project, serde_json::to_string(pairs)?], read_offer)
+            .query_row(params![project, available_pairs_json], read_offer)
             .optional()?);
     };
     if scopes.is_empty() {
@@ -378,7 +517,7 @@ fn first_availability(
     }
     let enabled = serde_json::to_string(scopes)?;
     let (offer, tail) = db.prepare_cached(&availability_prefix_sql())?.query_row(
-        params![project, enabled],
+        params![project, enabled, available_pairs_json],
         |row| {
             let offer = if !matches!(row.get_ref(0)?, rusqlite::types::ValueRef::Null) {
                 Some(read_offer(row)?)
@@ -393,7 +532,10 @@ fn first_availability(
     };
     Ok(db
         .prepare_cached(&availability_seek_sql())?
-        .query_row(params![project, enabled, tail], read_offer)
+        .query_row(
+            params![project, enabled, tail, available_pairs_json],
+            read_offer,
+        )
         .optional()?)
 }
 
@@ -825,13 +967,14 @@ impl Store {
         workflow: &str,
         state: &str,
     ) -> Result<Option<&'static str>> {
-        let agent = matches!(
-            route,
+        let route_pairs = match route {
             RouteView::Routed {
-                destination: Destination::Agent,
+                destination: Destination::Agent { pairs },
                 ..
-            }
-        );
+            } => Some(pairs.as_slice()),
+            _ => None,
+        };
+        let agent = route_pairs.is_some();
         if agent
             || (project != PROJECT
                 && matches!(route, RouteView::Held(Hold::Pending | Hold::MissingPolicy)))
@@ -839,9 +982,21 @@ impl Store {
             if project_pause::paused(tx, project)? {
                 return Ok(Some("project_pickup_paused"));
             }
+            let allowed_route = route_pairs
+                .map(|pairs| agent_settings::allowed_route_pairs(tx, project, state, pairs))
+                .transpose()?;
+            let allowed_pairs = match &allowed_route {
+                Some(agent_settings::RouteStateAllowance::Allowed(pairs)) => pairs.as_slice(),
+                _ => &[],
+            };
+            let allowed_refs: Vec<_> = allowed_pairs
+                .iter()
+                .map(agent_settings::Pair::borrowed)
+                .collect();
             let mut declared = Vec::new();
             let mut matching = 0;
             let mut unpaused = 0;
+            let mut free_match = false;
             for (runner, connection) in self.connections.iter() {
                 if !connection
                     .declaration()
@@ -850,10 +1005,24 @@ impl Store {
                     continue;
                 }
                 let pairs = available_pairs(connection, project, &[]);
-                if agent_settings::accepts_any(tx, project, state, &pairs)? {
+                let runner_matches = if agent {
+                    allowed_refs.iter().any(|pair| pairs.contains(pair))
+                } else {
+                    agent_settings::accepts_any(tx, project, state, &pairs)?
+                };
+                if runner_matches {
                     matching += 1;
                     if !runner_pickup::paused(tx, *runner)? {
                         unpaused += 1;
+                        let reservations = dispatch::Reservation::read(tx, *runner)?;
+                        let charges: Vec<_> = reservations
+                            .iter()
+                            .map(dispatch::Reservation::charge)
+                            .collect();
+                        let free = available_pairs(connection, project, &charges);
+                        if !agent || allowed_refs.iter().any(|pair| free.contains(pair)) {
+                            free_match = true;
+                        }
                     }
                 }
                 declared.extend(pairs);
@@ -861,24 +1030,59 @@ impl Store {
             let all_paused = if agent && self.connections.is_empty() {
                 tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM runners) AND NOT EXISTS(SELECT 1 FROM runners WHERE paused=0)",
-                    [], |row| row.get::<_, bool>(0),
+                    [],
+                    |row| row.get::<_, bool>(0),
                 )?
             } else {
                 matching > 0 && unpaused == 0
             };
-            if agent && all_paused {
+            if agent && all_paused && !allowed_refs.is_empty() {
                 return Ok(Some("runner_pickup_paused"));
             }
             if project != PROJECT && declared.is_empty() {
                 return Ok(Some("runner_unavailable"));
             }
-            if self.connections.is_empty() {
-                declared.push(FIXED_CHOICE);
-            }
-            if agent && let Some(hold) = agent_settings::hold(tx, project, state, &declared)? {
-                return Ok(Some(hold));
-            }
-            if agent {
+            if let Some(allowance) = &allowed_route {
+                match allowance {
+                    agent_settings::RouteStateAllowance::Unconfigured => {
+                        return Ok(Some("agent_pairs_unconfigured"));
+                    }
+                    agent_settings::RouteStateAllowance::Disabled => {
+                        return Ok(Some("agent_pickup_disabled"));
+                    }
+                    agent_settings::RouteStateAllowance::NoneAllowed => {
+                        return Ok(Some("agent_pair_not_allowed"));
+                    }
+                    agent_settings::RouteStateAllowance::Allowed(_) => {
+                        let disconnected_default_ok =
+                            self.connections.is_empty() && allowed_refs.contains(&FIXED_CHOICE);
+                        if !free_match && !disconnected_default_ok {
+                            let covered_by_live_run: bool = tx.query_row(
+                                "SELECT EXISTS(
+                                    SELECT 1 FROM runs r JOIN json_each(?4) ap
+                                      ON (json_extract(r.launch,'$.model'), json_extract(r.launch,'$.effort'))
+                                         = (ap.value->>'model', ap.value->>'effort')
+                                    WHERE r.issue_id IS NULL
+                                      AND r.agent_project=?1
+                                      AND r.agent_workflow=?2
+                                      AND r.agent_state=?3
+                                      AND r.finish IS NULL
+                                      AND r.recovery IS NULL
+                                )",
+                                params![
+                                    project,
+                                    workflow,
+                                    state,
+                                    serde_json::to_string(&allowed_refs)?,
+                                ],
+                                |row| row.get(0),
+                            )?;
+                            if !covered_by_live_run {
+                                return Ok(Some("agent_pair_unavailable"));
+                            }
+                        }
+                    }
+                }
                 return self.repository_hold(tx, project, state);
             }
         }
@@ -967,24 +1171,22 @@ impl Store {
                     .available_for_project(project, &charges)
                     .collect();
                 profiles.sort_unstable_by_key(|capability| (capability.pair, capability.profile));
-                let mut selection = None;
-                for capability in profiles {
-                    if agent_settings::allows_pair(tx, project, &state, capability.pair)? {
-                        selection = Some((capability.pair, capability.profile, capability.harness));
-                        break;
-                    }
-                }
-                let Some(selection) = selection else {
-                    if agent_settings::accepts_any(
-                        tx,
-                        project,
-                        &state,
-                        &available_pairs(&connection, project, &[]),
-                    )? {
-                        return Err(Error::Conflict("runner slot is occupied"));
-                    }
+                let state_allowed = agent_settings::allowed_pairs(tx, project, &state)?;
+                let all_declared_pairs = available_pairs(&connection, project, &[]);
+                let free_pairs = available_pairs(&connection, project, &charges);
+                if !state_allowed
+                    .iter()
+                    .any(|pair| all_declared_pairs.contains(&pair.borrowed()))
+                {
                     return Err(Error::OfferPairWithdrawn);
-                };
+                }
+                let allowed_free: Vec<_> = free_pairs
+                    .into_iter()
+                    .filter(|pair| state_allowed.iter().any(|allowed| allowed.borrowed() == *pair))
+                    .collect();
+                if allowed_free.is_empty() {
+                    return Err(Error::Conflict("runner slot is occupied"));
+                }
                 if !agents::repository_selection_valid(
                     tx,
                     project,
@@ -1004,18 +1206,78 @@ impl Store {
                     return Err(Error::OfferProjectChanged);
                 }
                 project_pause::allow_pickup(tx, project)?;
-                if candidates(
-                    tx,
-                    project,
-                    Some(&workflow),
-                    Some(&state),
-                    execution_access::runner_consent_user(tx, runner)?.as_deref(),
-                )?
-                .is_empty()
-                {
+                let user = execution_access::runner_consent_user(tx, runner)?;
+                let first_justifying = |pairs: &[ModelEffort<'_>]| -> Result<Option<String>> {
+                    if pairs.is_empty() {
+                        return Ok(None);
+                    }
+                    let state_allowed_json = serde_json::to_string(&state_allowed)?;
+                    let pairs_json = serde_json::to_string(pairs)?;
+                    let sql = if user.is_some() {
+                        let scope = format!(
+                            "AND opt.project_id=?1 AND opt.workflow_id=?2 AND opt.state_id=?3 AND opt.user_id=?4 {}",
+                            route_pair_allowed_and_available(5, 6)
+                        );
+                        ordered_candidates("r.pairs", CONSENT_SOURCE, &scope, "opt.issue_number", 1)
+                    } else {
+                        let scope = format!(
+                            "AND i.workflow_id=?2 AND i.workflow_state=?3 {}",
+                            route_pair_allowed_and_available(4, 5)
+                        );
+                        candidate_sql(
+                            "r.pairs",
+                            "issues i INDEXED BY issues_availability_tail",
+                            &scope,
+                            1,
+                        )
+                    };
+                    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&project, &workflow, &state];
+                    if let Some(user) = &user {
+                        args.push(user);
+                    }
+                    args.push(&state_allowed_json);
+                    args.push(&pairs_json);
+                    Ok(tx
+                        .prepare_cached(&sql)?
+                        .query_row(rusqlite::params_from_iter(args), |row| row.get(0))
+                        .optional()?)
+                };
+                let Some(justifying_pairs_json) = first_justifying(&allowed_free)? else {
+                    let declared_allowed: Vec<_> = all_declared_pairs
+                        .into_iter()
+                        .filter(|pair| {
+                            state_allowed
+                                .iter()
+                                .any(|allowed| allowed.borrowed() == *pair)
+                        })
+                        .collect();
+                    if first_justifying(&declared_allowed)?.is_some() {
+                        return Err(Error::Conflict("runner slot is occupied"));
+                    }
                     return Err(Error::Conflict("work is no longer available"));
+                };
+                let route_pairs = agent_routes::decode_pairs(&justifying_pairs_json)
+                    .map_err(|_| Error::InvalidActivity)?;
+                let mut selection = None;
+                for choice in &route_pairs {
+                    let wanted = ModelEffort {
+                        model: &choice.model,
+                        effort: &choice.effort,
+                    };
+                    if !state_allowed
+                        .iter()
+                        .any(|allowed| allowed.borrowed() == wanted)
+                    {
+                        continue;
+                    }
+                    if let Some(capability) =
+                        profiles.iter().find(|capability| capability.pair == wanted)
+                    {
+                        selection = Some((capability.pair, capability.profile, capability.harness));
+                        break;
+                    }
                 }
-                Ok(selection)
+                selection.ok_or(Error::Conflict("work is no longer available"))
             },
         )
     }
@@ -1043,14 +1305,7 @@ impl Store {
             if !connection
                 .declaration()
                 .is_some_and(|d| permits_agent(d, &project, &workflow, &state))
-                || candidates(
-                    tx,
-                    &project,
-                    Some(&workflow),
-                    Some(&state),
-                    execution_access::runner_consent_user(tx, runner)?.as_deref(),
-                )?
-                .is_empty()
+                || !has_eligible_work_for_run(tx, &id, &project, &workflow, &state, runner)?
             {
                 return Err(Error::CapabilityUnavailable);
             }
@@ -1097,12 +1352,19 @@ impl Store {
             {
                 return Ok(Vec::new());
             }
-            candidates(
+            let (model, effort, _, _) = Store::registered_capability(tx, &run.to_string())?;
+            let pair = ModelEffort {
+                model: &model,
+                effort: &effort,
+            };
+            candidates_for_pair(
                 tx,
                 &project,
                 Some(&workflow),
                 Some(&state),
                 execution_access::runner_consent_user(tx, runner)?.as_deref(),
+                Some(pair),
+                32,
             )
         })
     }
@@ -1137,7 +1399,7 @@ impl Store {
                     params![stamp.workflow_revision,stamp.state], |row| row.get(0),
                 )?;
                 if !work { return Err(Error::Conflict("state is unavailable for agent pickup")); }
-                let RouteView::Routed { decision, destination: Destination::Agent } =
+                let RouteView::Routed { decision, destination: Destination::Agent { pairs } } =
                     agent_routes::inspect(
                         tx,
                         stamp.request.issue,
@@ -1147,6 +1409,12 @@ impl Store {
                 else {
                     return Err(Error::Conflict("issue is not currently routed to an agent"));
                 };
+                let (model, effort, _, _) = Store::registered_capability(tx, &run.to_string())?;
+                if !pairs.iter().any(|pair| pair.model == model && pair.effort == effort) {
+                    return Err(Error::Conflict(
+                        "issue is not currently routed to this run's model and effort",
+                    ));
+                }
                 Ok(Some(decision))
             },
         )
@@ -1206,7 +1474,7 @@ mod tests {
         assert_eq!(missing_policy["hold_reason"], "missing_policy");
 
         for (index, destination) in [
-            json!({"kind":"agent"}),
+            json!({"kind":"agent","pairs":[FIXED_CHOICE]}),
             json!({"kind":"external_actor","actor":"ci"}),
             json!({"kind":"user","user_id":"alice"}),
             json!({"kind":"any_user"}),
@@ -1217,7 +1485,10 @@ mod tests {
         .enumerate()
         {
             let source = if destination["kind"] == "held" {
-                "package shunt.routing\ndestination := {\"kind\":\"agent\"} if input.issue.task == \"other\"".to_owned()
+                format!(
+                    "package shunt.routing\ndestination := {{\"kind\":\"agent\",\"pairs\":[{}]}} if input.issue.task == \"other\"",
+                    serde_json::to_string(&FIXED_CHOICE)?
+                )
             } else {
                 format!("package shunt.routing\ndestination := {destination}")
             };
@@ -1352,7 +1623,7 @@ mod tests {
         for (index, destination) in [
             json!({"kind":"external_actor","actor":"ci"}),
             json!({"kind":"any_user"}),
-            json!({"kind":"agent"}),
+            json!({"kind":"agent","pairs":[FIXED_CHOICE]}),
         ]
         .into_iter()
         .enumerate()
@@ -1418,10 +1689,10 @@ mod tests {
             store.db.execute(
                 "INSERT OR IGNORE INTO agent_routes(
                      issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
-                     workflow_revision,policy_revision,decision_id,outcome
+                     workflow_revision,policy_revision,decision_id,outcome,pairs
                  )
                  SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
-                        h.revision,p.revision,i.id,'agent'
+                        h.revision,p.revision,i.id,'agent','[{\"model\":\"local-command\",\"effort\":\"fixed\"}]'
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p
                  WHERE i.number>=?1",
                 [from],
@@ -1431,7 +1702,15 @@ mod tests {
             let implicit_steps = store.db.prepare_cached(&implicit)?.reset_status(VmStep);
             let explicit = availability_seek_sql();
             let mut stmt = store.db.prepare(&explicit)?;
-            let found: String = stmt.query_row(params![PROJECT, enabled, 33], |r| r.get(1))?;
+            let found: String = stmt.query_row(
+                params![
+                    PROJECT,
+                    enabled,
+                    33,
+                    serde_json::to_string(&[FIXED_CHOICE])?
+                ],
+                |r| r.get(1),
+            )?;
             assert_eq!(found, state);
             assert_eq!(stmt.get_status(Sort), 0);
             let tx = store.db.unchecked_transaction()?;
@@ -1504,10 +1783,10 @@ mod tests {
             store.db.execute(
                 "INSERT OR IGNORE INTO agent_routes(
                      issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
-                     workflow_revision,policy_revision,decision_id,outcome
+                     workflow_revision,policy_revision,decision_id,outcome,pairs
                  )
                  SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
-                        h.revision,p.revision,i.id,'agent'
+                        h.revision,p.revision,i.id,'agent','[{\"model\":\"local-command\",\"effort\":\"fixed\"}]'
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p
                  WHERE i.number>=?1",
                  [from],
@@ -1560,9 +1839,9 @@ mod tests {
             .execute("UPDATE issues SET workflow_state=?", [state])?;
         store.db.execute_batch(
             "INSERT INTO agent_routes(issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
-                workflow_revision,policy_revision,decision_id,outcome)
+                workflow_revision,policy_revision,decision_id,outcome,pairs)
              SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
-                h.revision,p.revision,i.id,'agent'
+                h.revision,p.revision,i.id,'agent','[{\"model\":\"local-command\",\"effort\":\"fixed\"}]'
              FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p;
              INSERT INTO issue_runner_opt_ins(issue_id,user_id,project_id,workflow_id,state_id,issue_number)
              SELECT id,CASE number WHEN 1 THEN 'user' ELSE 'member' END,project_id,workflow_id,workflow_state,number
@@ -1633,10 +1912,10 @@ mod tests {
         store.db.execute_batch(
             "INSERT INTO agent_routes(
                  issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
-                 workflow_revision,policy_revision,decision_id,outcome
+                 workflow_revision,policy_revision,decision_id,outcome,pairs
              )
              SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
-                    h.revision,p.revision,i.id,'agent'
+                    h.revision,p.revision,i.id,'agent','[{\"model\":\"local-command\",\"effort\":\"fixed\"}]'
              FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p;",
         )?;
         let prefix = availability_prefix_sql();
@@ -1826,7 +2105,7 @@ mod tests {
             "test-user",
             ReplacePolicy {
                 base_revision: 1,
-                source: "package shunt.routing\ndestination := {\"kind\":\"agent\"}".into(),
+                source: "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}".into(),
             },
         )?;
         while let Some(work) = store.next_destination("ops")? {
@@ -1868,7 +2147,7 @@ mod tests {
             USER,
             ReplacePolicy {
                 base_revision: 1,
-                source: "package shunt.routing\ndestination := {\"kind\":\"agent\"}".into(),
+                source: "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}".into(),
             },
         )?;
         let work = store.next_destination(PROJECT)?.unwrap();
@@ -1927,7 +2206,7 @@ mod tests {
             "test-user",
             ReplacePolicy {
                 base_revision: 1,
-                source: "package shunt.routing\ndestination := {\"kind\":\"agent\"}".into(),
+                source: "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}".into(),
             },
         )?;
         let work = store.next_destination(PROJECT)?.unwrap();
@@ -2135,7 +2414,7 @@ mod tests {
             ReplacePolicy {
                 base_revision: 1,
                 source: r#"package shunt.routing
-destination := {"kind":"agent"} if input.project.id == "sibling"
+destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]} if input.project.id == "sibling"
 destination := {"kind":"external_actor","actor":"tracer"} if input.project.id == "default"
 "#
                 .into(),
@@ -2252,7 +2531,7 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.project.id ==
                     source: format!(
                         r#"package shunt.routing
 destination := {destination} if input.issue.task == "shared state and issue number"
-destination := {{"kind":"agent"}} if input.issue.task != "shared state and issue number"
+destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fixed"}}]}} if input.issue.task != "shared state and issue number"
 "#
                     ),
                 },
@@ -2949,10 +3228,10 @@ destination := {"kind":"external_actor","actor":"tracer"}
         tx.execute_batch(
             "INSERT INTO agent_routes(
                  issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
-                 workflow_revision,policy_revision,decision_id,outcome
+                 workflow_revision,policy_revision,decision_id,outcome,pairs
              )
              SELECT i.id,i.version,i.state_entry_version,'default',i.workflow_id,i.workflow_state,
-                    h.revision,p.revision,i.id,'agent'
+                    h.revision,p.revision,i.id,'agent','[{\"model\":\"local-command\",\"effort\":\"fixed\"}]'
              FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
              CROSS JOIN routing_policy p WHERE i.number<=2",
         )
@@ -2960,5 +3239,588 @@ destination := {"kind":"external_actor","actor":"tracer"}
         let queue = candidates(&tx, PROJECT, None, None, None).unwrap();
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].issue, first);
+    }
+
+    fn publish_all(store: &mut Store, project: &str) -> anyhow::Result<()> {
+        while let Some(work) = store.next_destination(project)? {
+            store.publish_destination(project, work.evaluate().unwrap())?;
+        }
+        Ok(())
+    }
+
+    fn pair(model: &str, effort: &str) -> agent_settings::Pair {
+        agent_settings::Pair {
+            model: model.into(),
+            effort: effort.into(),
+        }
+    }
+
+    type ProfileSpec<'a> = (&'a str, u16, &'a [(&'a str, &'a str)]);
+
+    fn multi_pair_declaration(
+        sequence: u64,
+        total_slots: u16,
+        groups: &[ProfileSpec<'_>],
+    ) -> anyhow::Result<Declaration> {
+        let groups: Vec<_> = groups
+            .iter()
+            .map(|(id, slots, pairs)| {
+                let pairs: Vec<_> = pairs
+                    .iter()
+                    .map(|(model, effort)| {
+                        json!({"model": model, "effort": effort, "harness": "local-command"})
+                    })
+                    .collect();
+                json!({"id": id, "slots": slots, "pairs": pairs})
+            })
+            .collect();
+        Ok(serde_json::from_value(json!({
+            "version": 1,
+            "sequence": sequence,
+            "total_slots": total_slots,
+            "groups": groups,
+        }))?)
+    }
+
+    #[test]
+    fn malformed_agent_destination_policies_hold_issues_invalid() -> anyhow::Result<()> {
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let issue = recovery_tests::issue(&mut store);
+        for (revision, invalid_destination) in [
+            (1, r#"{"kind":"agent"}"#),
+            (2, r#"{"kind":"agent","pairs":[]}"#),
+            (
+                3,
+                r#"{"kind":"agent","pairs":{{"model":"astra","effort":"high"}}}"#,
+            ),
+            (
+                4,
+                r#"{"kind":"agent","pairs":[{"model":" ","effort":"high"}]}"#,
+            ),
+        ] {
+            store.install_destination(
+                "test-user",
+                ReplacePolicy {
+                    base_revision: revision,
+                    source: format!("package shunt.routing\ndestination := {invalid_destination}"),
+                },
+            )?;
+            publish_all(&mut store, PROJECT)?;
+            let shown = store.show_project_issue("test-user", PROJECT, "1")?;
+            assert_eq!(shown["issue_id"], issue.to_string());
+            assert_eq!(shown["route"], json!({"kind":"held","reason":"invalid"}));
+            assert_eq!(shown["hold_reason"], "route_invalid");
+            assert!(shown["pickup_hold_reason"].is_null());
+            let generation = store.declare(
+                "test-runner",
+                None,
+                multi_pair_declaration(revision as u64, 1, &[("astra", 1, &[("astra", "high")])])?,
+            )?;
+            assert!(store.availability(generation)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_pair_selection_fallback_and_admission_recheck() -> anyhow::Result<()> {
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let state = WorkflowStateId::IMPLEMENT.as_str();
+        let first = recovery_tests::issue(&mut store);
+        store.set_agent_pairs(
+            "test-user",
+            PROJECT,
+            parse_id(state)?,
+            agent_settings::SetPairs {
+                base_revision: 1,
+                pairs: vec![pair("astra", "high"), pair("sol", "medium")],
+            },
+        )?;
+        store.install_destination(
+            "test-user",
+            ReplacePolicy {
+                base_revision: 1,
+                source: r#"package shunt.routing
+destination := {"kind":"agent","pairs":[{"model":"astra","effort":"high"},{"model":"sol","effort":"medium"}]}"#.into(),
+            },
+        )?;
+        publish_all(&mut store, PROJECT)?;
+
+        // Runner offering both prefers the first listed pair.
+        let both_gen = store.declare(
+            "test-runner",
+            None,
+            multi_pair_declaration(
+                1,
+                2,
+                &[
+                    ("sol-group", 1, &[("sol", "medium")]),
+                    ("astra-group", 1, &[("astra", "high")]),
+                ],
+            )?,
+        )?;
+        let sol_key = format!("sk-shn-{}", "71".repeat(32));
+        let sol_runner = store.register_runner(
+            "test-user",
+            crate::runner_registration::Register {
+                name: "sol runner".into(),
+                bearer: sol_key.clone(),
+            },
+        )?;
+        let sol_gen = store.declare(
+            &sol_key,
+            None,
+            multi_pair_declaration(1, 1, &[("sol-group", 1, &[("sol", "medium")])])?,
+        )?;
+
+        // A second runner offering only sol/medium does not wait for the runner with astra/high.
+        let sol_offer = store.availability_for(sol_runner.id, sol_gen)?.unwrap();
+        let sol_run = store.register_available(
+            &sol_key,
+            Register {
+                request: Uuid::new_v4(),
+                available: sol_offer,
+            },
+        )?;
+        assert_eq!(
+            (sol_run.model.as_str(), sol_run.effort.as_str()),
+            ("sol", "medium")
+        );
+        store.cancel_agent("test-user", sol_run.run_id)?;
+
+        // Primary runner offers both and chooses first listed astra/high.
+        let astra_offer = store.availability(both_gen)?.unwrap();
+        let astra_run = store.register_available(
+            "test-runner",
+            Register {
+                request: Uuid::new_v4(),
+                available: astra_offer,
+            },
+        )?;
+        assert_eq!(
+            (astra_run.model.as_str(), astra_run.effort.as_str()),
+            ("astra", "high")
+        );
+        store.cancel_agent("test-user", astra_run.run_id)?;
+
+        // Unlisted pairs never fall back, even when state and runner share another pair.
+        store.install_destination(
+            "test-user",
+            ReplacePolicy {
+                base_revision: 2,
+                source: r#"package shunt.routing
+destination := {"kind":"agent","pairs":[{"model":"other","effort":"low"}]}"#
+                    .into(),
+            },
+        )?;
+        publish_all(&mut store, PROJECT)?;
+        assert!(store.availability(both_gen)?.is_none());
+
+        // Re-enable [astra/high, sol/medium], reserve sol/medium, then remove sol/medium from the route before start.
+        store.install_destination(
+            "test-user",
+            ReplacePolicy {
+                base_revision: 3,
+                source: r#"package shunt.routing
+destination := {"kind":"agent","pairs":[{"model":"astra","effort":"high"},{"model":"sol","effort":"medium"}]}"#.into(),
+            },
+        )?;
+        publish_all(&mut store, PROJECT)?;
+        let reserved_sol = store.register_available(
+            &sol_key,
+            Register {
+                request: Uuid::new_v4(),
+                available: store.availability_for(sol_runner.id, sol_gen)?.unwrap(),
+            },
+        )?;
+        store.install_destination(
+            "test-user",
+            ReplacePolicy {
+                base_revision: 4,
+                source: r#"package shunt.routing
+destination := {"kind":"agent","pairs":[{"model":"astra","effort":"high"}]}"#
+                    .into(),
+            },
+        )?;
+        publish_all(&mut store, PROJECT)?;
+        let exec = Uuid::new_v4();
+        assert!(matches!(
+            store.plan_registered_admission(reserved_sol.run_id, &reserved_sol.run_key, exec),
+            Err(Error::CapabilityUnavailable)
+        ));
+        let shown = store.show_project_issue("test-user", PROJECT, "1")?;
+        assert_eq!(shown["issue_id"], first.to_string());
+        Ok(())
+    }
+
+    #[test]
+    fn route_hold_diagnostics_distinguish_not_allowed_from_unavailable() -> anyhow::Result<()> {
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let state = WorkflowStateId::IMPLEMENT.as_str();
+        let other_state = Uuid::from_u128(91);
+        store.db.execute(
+            "INSERT INTO workflow_states(revision,id,kind,name,position)
+             SELECT revision,?1,'active','Other',2 FROM workflow_heads WHERE id=?2",
+            params![
+                other_state.to_string(),
+                definitions::STARTER_WORKFLOW.to_string()
+            ],
+        )?;
+        recovery_tests::issue(&mut store);
+        store.set_agent_pairs(
+            "test-user",
+            PROJECT,
+            parse_id(state)?,
+            agent_settings::SetPairs {
+                base_revision: 1,
+                pairs: vec![pair("sol", "medium")],
+            },
+        )?;
+        store.install_destination(
+            "test-user",
+            ReplacePolicy {
+                base_revision: 1,
+                source: r#"package shunt.routing
+destination := {"kind":"agent","pairs":[{"model":"astra","effort":"high"}]}"#
+                    .into(),
+            },
+        )?;
+        publish_all(&mut store, PROJECT)?;
+        let _generation = store.declare(
+            "test-runner",
+            None,
+            multi_pair_declaration(1, 1, &[("sol", 1, &[("sol", "medium")])])?,
+        )?;
+        let not_allowed = store.show_project_issue("test-user", PROJECT, "1")?;
+        assert_eq!(not_allowed["pickup_hold_reason"], "agent_pair_not_allowed");
+        assert_eq!(not_allowed["hold_reason"], "agent_pair_not_allowed");
+
+        // Now state allows both, but the connected runner only has a sol/medium slot.
+        store.set_agent_pairs(
+            "test-user",
+            PROJECT,
+            parse_id(state)?,
+            agent_settings::SetPairs {
+                base_revision: 2,
+                pairs: vec![pair("astra", "high"), pair("sol", "medium")],
+            },
+        )?;
+        let unavailable = store.show_project_issue("test-user", PROJECT, "1")?;
+        assert_eq!(unavailable["pickup_hold_reason"], "agent_pair_unavailable");
+        assert_eq!(unavailable["hold_reason"], "agent_pair_unavailable");
+
+        // Even when a runner declares astra/high + sol/medium, an occupied astra/high slot in another
+        // state leaves no matching free slot for this issue.
+        let generation = store.declare(
+            "test-runner",
+            None,
+            multi_pair_declaration(
+                2,
+                2,
+                &[
+                    ("astra", 1, &[("astra", "high")]),
+                    ("sol", 1, &[("sol", "medium")]),
+                ],
+            )?,
+        )?;
+        store.set_agent_pairs(
+            "test-user",
+            PROJECT,
+            other_state,
+            agent_settings::SetPairs {
+                base_revision: 0,
+                pairs: vec![pair("astra", "high")],
+            },
+        )?;
+        store.db.execute(
+            "INSERT INTO issues(number,id,task,workflow_state) VALUES (2,?,'other',?)",
+            params![Uuid::new_v4().to_string(), other_state.to_string()],
+        )?;
+        store.install_destination(
+            "test-user",
+            ReplacePolicy {
+                base_revision: 2,
+                source: r#"package shunt.routing
+destination := {"kind":"agent","pairs":[{"model":"astra","effort":"high"}]}"#
+                    .into(),
+            },
+        )?;
+        publish_all(&mut store, PROJECT)?;
+        let other_offer = Availability {
+            instance_id: None,
+            generation,
+            project_id: PROJECT.into(),
+            workflow: definitions::STARTER_WORKFLOW.into(),
+            state: other_state.to_string(),
+        };
+        let other_run = store.register_available(
+            "test-runner",
+            Register {
+                request: Uuid::new_v4(),
+                available: other_offer,
+            },
+        )?;
+        assert_eq!(other_run.model, "astra");
+        let slot_occupied = store.show_project_issue("test-user", PROJECT, "1")?;
+        assert_eq!(
+            slot_occupied["pickup_hold_reason"],
+            "agent_pair_unavailable"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compatible_candidates_filter_before_queue_page_limit() -> anyhow::Result<()> {
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let state = WorkflowStateId::IMPLEMENT.as_str();
+        store.set_agent_pairs(
+            "test-user",
+            PROJECT,
+            parse_id(state)?,
+            agent_settings::SetPairs {
+                base_revision: 1,
+                pairs: vec![pair("sol", "medium"), pair("astra", "high")],
+            },
+        )?;
+        for n in 1..=40 {
+            let task = if n <= 35 { "sol-only" } else { "astra-ok" };
+            store.db.execute(
+                "INSERT INTO issues(number,id,task,workflow_state) VALUES (?1,?2,?3,?4)",
+                params![n, format!("00000000-0000-4000-8000-{n:012}"), task, state],
+            )?;
+        }
+        store.install_destination(
+            "test-user",
+            ReplacePolicy {
+                base_revision: 1,
+                source: r#"package shunt.routing
+destination := {"kind":"agent","pairs":[{"model":"sol","effort":"medium"}]} if input.issue.task == "sol-only"
+destination := {"kind":"agent","pairs":[{"model":"astra","effort":"high"}]} if input.issue.task == "astra-ok"
+"#.into(),
+            },
+        )?;
+        publish_all(&mut store, PROJECT)?;
+        let generation = store.declare(
+            "test-runner",
+            None,
+            multi_pair_declaration(1, 1, &[("astra", 1, &[("astra", "high")])])?,
+        )?;
+        let run = store.register_available(
+            "test-runner",
+            Register {
+                request: Uuid::new_v4(),
+                available: store.availability(generation)?.unwrap(),
+            },
+        )?;
+        assert_eq!(run.model, "astra");
+        let exec = Uuid::new_v4();
+        store.admit_registered(run.run_id, &run.run_key, exec)?;
+        let queue = store.agent_candidates(&run.run_key, run.run_id, exec)?;
+        let numbers: Vec<_> = queue.iter().map(|c| c.number).collect();
+        assert_eq!(numbers, vec![36, 37, 38, 39, 40]);
+        Ok(())
+    }
+
+    #[test]
+    fn pair_rerouting_rejects_mismatch_at_same_version_while_preserving_replay_and_live_claims()
+    -> anyhow::Result<()> {
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let state = WorkflowStateId::IMPLEMENT.as_str();
+        let first = recovery_tests::issue(&mut store);
+        let second = recovery_tests::issue(&mut store);
+        store.set_agent_pairs(
+            "test-user",
+            PROJECT,
+            parse_id(state)?,
+            agent_settings::SetPairs {
+                base_revision: 1,
+                pairs: vec![pair("sol", "medium"), pair("astra", "high")],
+            },
+        )?;
+        store.install_destination(
+            "test-user",
+            ReplacePolicy {
+                base_revision: 1,
+                source: r#"package shunt.routing
+destination := {"kind":"agent","pairs":[{"model":"sol","effort":"medium"},{"model":"astra","effort":"high"}]}"#.into(),
+            },
+        )?;
+        publish_all(&mut store, PROJECT)?;
+        let generation = store.declare(
+            "test-runner",
+            None,
+            multi_pair_declaration(1, 1, &[("astra", 1, &[("astra", "high")])])?,
+        )?;
+        let run = store.register_available(
+            "test-runner",
+            Register {
+                request: Uuid::new_v4(),
+                available: store.availability(generation)?.unwrap(),
+            },
+        )?;
+        assert_eq!(run.model, "astra");
+        let exec = Uuid::new_v4();
+        store.admit_registered(run.run_id, &run.run_key, exec)?;
+
+        // List position is a launch preference only: second-listed astra/high claims Issue 1.
+        let claim_req = Uuid::new_v4();
+        let claim_body = || Claim {
+            execution_id: exec,
+            request: claim_req,
+            candidate: Candidate {
+                issue: first,
+                number: 1,
+                version: 1,
+            },
+        };
+        let claim_id = store.take_published_claim(&run.run_key, run.run_id, claim_body())?;
+
+        // Policy changes pair list to [sol/medium] only; neither Issue 1 nor Issue 2 increments version.
+        store.install_destination(
+            "test-user",
+            ReplacePolicy {
+                base_revision: 2,
+                source: r#"package shunt.routing
+destination := {"kind":"agent","pairs":[{"model":"sol","effort":"medium"}]}"#
+                    .into(),
+            },
+        )?;
+        publish_all(&mut store, PROJECT)?;
+
+        // Queue excludes Issue 2 and claiming Issue 2 at unchanged version=1 fails.
+        assert!(
+            store
+                .agent_candidates(&run.run_key, run.run_id, exec)?
+                .is_empty()
+        );
+        assert!(matches!(
+            store.take_published_claim(
+                &run.run_key,
+                run.run_id,
+                Claim {
+                    execution_id: exec,
+                    request: Uuid::new_v4(),
+                    candidate: Candidate {
+                        issue: second,
+                        number: 2,
+                        version: 1,
+                    },
+                },
+            ),
+            Err(Error::Conflict(
+                "issue is not currently routed to this run's model and effort"
+            ))
+        ));
+
+        // Claim replay and existing live-claim workflow/action still succeed after pair-list change.
+        assert_eq!(
+            store.take_published_claim(&run.run_key, run.run_id, claim_body())?,
+            claim_id
+        );
+        let wf = store.claim_workflow(run.run_id, &run.run_key, exec, claim_id)?;
+        assert_eq!(wf.view.version, 1);
+        let receipt = store.claim_action(
+            run.run_id,
+            &run.run_key,
+            exec,
+            claim_id,
+            "complete",
+            TakeClaimAction {
+                base_version: 1,
+                evidence_versions: vec![],
+                workflow_revision: WORKFLOW_REVISION,
+            },
+        )?;
+        assert_eq!(
+            serde_json::to_value(receipt)?["state"],
+            WorkflowStateId::DONE.as_str()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn backup_and_restore_preserve_ordered_agent_pairs_and_validate_pairs() -> anyhow::Result<()> {
+        let fixture = recovery_tests::Fixture::new();
+        let reference = crate::store::schema_reference()?;
+        let first = {
+            let mut store = fixture.open();
+            let first = store
+                .create(
+                    "test-user",
+                    None,
+                    CreateIssue {
+                        workflow_id: None,
+                        request_id: Uuid::new_v4(),
+                        title: "forward".into(),
+                        description: None,
+                        blocked_by: Default::default(),
+                        blocks: Default::default(),
+                        duplicate_of: None,
+                    },
+                )?
+                .issue_id;
+            let _second = store.create(
+                "test-user",
+                None,
+                CreateIssue {
+                    workflow_id: None,
+                    request_id: Uuid::new_v4(),
+                    title: "reversed".into(),
+                    description: None,
+                    blocked_by: Default::default(),
+                    blocks: Default::default(),
+                    duplicate_of: None,
+                },
+            )?;
+            store.install_destination(
+                "test-user",
+                ReplacePolicy {
+                    base_revision: 1,
+                    source: r#"package shunt.routing
+destination := {"kind":"agent","pairs":[{"model":"sol","effort":"medium"},{"model":"astra","effort":"high"}]} if input.issue.task == "forward"
+destination := {"kind":"agent","pairs":[{"model":"astra","effort":"high"},{"model":"sol","effort":"medium"}]} if input.issue.task == "reversed"
+"#.into(),
+                },
+            )?;
+            publish_all(&mut store, PROJECT)?;
+            first
+        };
+
+        let scratch = tempfile::tempdir()?;
+        let bundle = scratch.path().join("bundle");
+        let restored = scratch.path().join("restored");
+        crate::backup::backup(&fixture.path(), &bundle, &reference)?;
+        let report = crate::backup::restore(&bundle, &restored, &reference)?;
+        assert!(report.restore.is_some());
+
+        let restored_store = fixture.open_path(&restored.join("shunt.sqlite"));
+        let inspect = |number: &str| {
+            restored_store
+                .show_project_issue("test-user", PROJECT, number)
+                .unwrap()
+        };
+        assert_eq!(
+            inspect("1")["route"],
+            json!({"kind":"agent","pairs":[{"model":"sol","effort":"medium"},{"model":"astra","effort":"high"}]})
+        );
+        assert_eq!(
+            inspect("2")["route"],
+            json!({"kind":"agent","pairs":[{"model":"astra","effort":"high"},{"model":"sol","effort":"medium"}]})
+        );
+
+        // Corrupt pairs JSON with duplicate entries (passes SQL CHECK array syntax, fails domain validation).
+        restored_store.db.execute(
+            "UPDATE agent_routes SET pairs=? WHERE issue_id=?",
+            params![
+                r#"[{"model":"sol","effort":"medium"},{"model":"sol","effort":"medium"}]"#,
+                first.to_string()
+            ],
+        )?;
+        assert!(crate::backup::validate(&restored_store.db, &reference).is_err());
+        Ok(())
     }
 }

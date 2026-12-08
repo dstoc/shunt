@@ -6,20 +6,20 @@ The live server uses `data.shunt.routing.destination` to route ready issues. Use
 
 ```rego
 package shunt.routing
-destination := {"kind":"agent"}
+destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]}
 ```
 
 The evaluation snapshot contains `input.project.id`, `input.workflow.id`, `input.state.id`, and `input.issue` with `id`, `task`, `labels`, and `metadata`. Workflow and state identifiers are canonical UUIDs. The local tracer supplies an empty label list and an empty metadata object. The evaluator accepts five exact object shapes.
 
 | Kind | Additional field |
 | --- | --- |
-| `agent` | None. The agent is scoped to the input's project and state. |
+| `agent` | `pairs` with a nonempty ordered array of `{"model": ..., "effort": ...}` objects. The agent is scoped to the input's project and state. |
 | `external_actor` | `actor` with an actor name. The local tracer configures `tracer`. |
 | `any_actor` | None. The configured external actor can pick up the route. |
 | `user` | `user_id` with a user identifier. |
 | `any_user` | None. |
 
-The last two shapes are recognized by the evaluator. The local tracer's supported pickup paths are the state-agent and configured external-actor queues. A destination grants neither claim nor action authority on its own. The server checks route freshness and eligibility at pickup. The current local runner and agent launch use `local-command/fixed`. Registration and admission check runner capacity separately from the destination result.
+The last two shapes are recognized by the evaluator. The local tracer's supported pickup paths are the state-agent and configured external-actor queues. A destination grants neither claim nor action authority on its own. The server checks route freshness, state-allowed model and effort pairs, and runner capacity separately from the destination result. At launch, it selects the first listed pair that the state allows and a free profile on the requesting runner offers; at claim time, any listed and allowed pair matches.
 
 The owner reads or replaces the source at [`/instances/{instance}/v1/policy`](../docs/local-tracer.md#instance-routing-policy). The server parses nonempty source before updating its revision. It evaluates a snapshot outside the Store lock and checks that the issue version, current state entry, workflow revision, and policy revision still match before publishing a route. Ready issues without a program are held. Undefined, conflicting, invalid, or failed results also hold the issue. A busy evaluator defers the evaluation until capacity becomes available.
 

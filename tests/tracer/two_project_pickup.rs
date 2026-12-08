@@ -157,7 +157,7 @@ fn one_local_slot_runs_two_explicit_projects_and_restores_exact_stop_hold() {
     instance.set_policy(
         1,
         r#"package shunt.routing
-destination := {"kind":"agent"} if input.issue.task != "actor-observation"
+destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]} if input.issue.task != "actor-observation"
 destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
 "#,
     );

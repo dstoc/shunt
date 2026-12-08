@@ -38,7 +38,7 @@ const DEFINITION: &str = r#"{
 }"#;
 
 const ROUTES: &str = r#"package shunt.routing
-    destination := {"kind":"agent"} if { input.state.id != "00000000-0000-0000-0000-000000000065"; input.state.id != "00000000-0000-0000-0000-000000000066" }
+    destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]} if { input.state.id != "00000000-0000-0000-0000-000000000065"; input.state.id != "00000000-0000-0000-0000-000000000066" }
     destination := {"kind":"external_actor","actor":"tracer"} if input.state.id == "00000000-0000-0000-0000-000000000065"
     destination := {"kind":"external_actor","actor":"tracer"} if input.state.id == "00000000-0000-0000-0000-000000000066"
 "#;
@@ -2795,7 +2795,7 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
         3,
         r#"package shunt.routing
         destination := {"kind":"external_actor","actor":"tracer"} if input.project.id == "default"
-        destination := {"kind":"agent"} if input.project.id == "ops""#,
+        destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]} if input.project.id == "ops""#,
     );
     let owner = |instance: &deployment::NamedInstance, args: &[&str]| {
         instance

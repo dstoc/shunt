@@ -455,6 +455,14 @@ fn two_local_profiles(failure: Failure) {
     let root = TempDir::new().unwrap();
     let (_server, instance) = NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
+    instance.set_policy(
+        2,
+        r#"package shunt.routing
+destination := {"kind":"agent","pairs":[{"model":"fixture-a","effort":"high"}]} if input.issue.task == "parallel issue 1"
+destination := {"kind":"agent","pairs":[{"model":"fixture-b","effort":"low"}]} if input.issue.task == "parallel issue 2"
+destination := {"kind":"agent","pairs":[{"model":"fixture-a","effort":"high"},{"model":"fixture-b","effort":"low"}]} if input.issue.task == "parallel issue 3"
+"#,
+    );
     let a = json!({"model":"fixture-a","effort":"high"});
     let b = json!({"model":"fixture-b","effort":"low"});
     let set_pairs = |revision, pairs| {

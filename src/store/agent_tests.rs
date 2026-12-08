@@ -2091,7 +2091,7 @@ fn registered_agent_waits_for_a_current_route_and_matching_capability_before_adm
         base_revision,
         source: source.into(),
     };
-    let source = "package shunt.routing\ndestination := {\"kind\":\"agent\"}";
+    let source = "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}";
     store
         .install_destination("test-user", policy(1, source))
         .unwrap();
@@ -2802,7 +2802,7 @@ fn pause_first_archive_is_read_only_after_restore_and_leaves_sibling_open() -> a
             base_revision: 1,
             source: r#"package shunt.routing
 destination := {"kind":"external_actor","actor":"tracer"} if input.project.id == "default"
-destination := {"kind":"agent"} if input.project.id == "ops"
+destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]} if input.project.id == "ops"
 "#
             .into(),
         },
@@ -3172,7 +3172,7 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
                     db.execute(
                         "INSERT INTO agent_routes
                      SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,
-                            i.workflow_state,h.revision,p.revision,?2,'agent',NULL
+                            i.workflow_state,h.revision,p.revision,?2,'agent',NULL,'[{\"model\":\"local-command\",\"effort\":\"fixed\"}]'
                      FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
                      JOIN routing_policy p ON p.singleton=1 WHERE i.id=?1",
                         params![archived_issue.to_string(), Uuid::new_v4().to_string()],
@@ -3399,7 +3399,7 @@ fn restored_parallel_reservations_release_only_the_matching_execution() -> anyho
         ReplacePolicy {
             base_revision: 1,
             source: r#"package shunt.routing
-destination := {"kind":"agent"}"#
+destination := {"kind":"agent","pairs":[{"model":"a","effort":"high"},{"model":"b","effort":"low"}]}"#
                 .into(),
         },
     )?;
@@ -3752,7 +3752,7 @@ fn reported_runner_backoff_holds_fresh_state_agent_launches_until_server_expiry(
         "test-user",
         ReplacePolicy {
             base_revision: 1,
-            source: "package shunt.routing\ndestination := {\"kind\":\"agent\"}".into(),
+            source: "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}".into(),
         },
     )?;
     let work = store

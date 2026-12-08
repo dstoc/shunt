@@ -1504,7 +1504,7 @@ fn server_checks_typed_bearers_against_the_requested_role() {
     register_fixture_runner_as(&instance.origin, &instance.owner, RUNNER).unwrap();
     instance.set_policy(
         2,
-        "package shunt.routing\ndestination := {\"kind\":\"agent\"}",
+        "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}",
     );
     let agent = blockers::Agent::admit(&instance.origin, instance.launch_default_agent());
     assert!(agent.key().starts_with("sk-shr-"));

@@ -721,7 +721,7 @@ fn imported_activation_and_handoff_freeze_distinct_attempts_and_isolate_same_nam
         &format!(
             r#"package shunt.routing
 destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id == "{intake}"
-destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
+destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fixed"}}]}} if input.state.id != "{intake}""#
         ),
     );
     let created = instance.issue(&["create", "--title", "imported"]);

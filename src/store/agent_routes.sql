@@ -14,7 +14,11 @@ CREATE TABLE agent_routes (
         'undefined', 'conflicting', 'invalid', 'evaluation_failed'
     )),
     target TEXT,
-    CHECK ((target IS NOT NULL) = (outcome IN ('external_actor', 'user')))
+    pairs TEXT,
+    CHECK ((target IS NOT NULL) = (outcome IN ('external_actor', 'user'))),
+    CHECK ((pairs IS NOT NULL) = (outcome = 'agent')),
+    CHECK (pairs IS NULL OR (json_valid(pairs) AND json_type(pairs) = 'array'
+        AND json_array_length(pairs) > 0 AND length(CAST(pairs AS BLOB)) <= 16384))
 ) STRICT;
 
 CREATE INDEX agent_routes_project ON agent_routes(project_id, outcome, target);

@@ -24,7 +24,7 @@ fn usage_capture_belongs_to_one_real_agent_run() {
             policy.get(),
             &format!(
                 r#"package shunt.routing
-destination := {{"kind":"agent"}} if input.issue.id == "{issue}""#
+destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fixed"}}]}} if input.issue.id == "{issue}""#
             ),
         );
         policy.set(policy.get() + 1);

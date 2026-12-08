@@ -108,7 +108,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 const RUNNER_ID: &str = "11111111-1111-4111-8111-111111111111";
-pub(crate) const SCHEMA_VERSION: u32 = 79;
+pub(crate) const SCHEMA_VERSION: u32 = 80;
 
 #[cfg(test)]
 enum RunAccess {
@@ -175,7 +175,7 @@ impl agent_routes::Hold {
 pub(crate) enum IssueRoute {
     Ineligible,
     Held { reason: agent_routes::Hold },
-    Agent,
+    Agent { pairs: Vec<agent_settings::Pair> },
     ExternalActor { actor: String },
     User { user_id: String },
     AnyUser,
@@ -190,7 +190,15 @@ impl From<agent_routes::RouteView> for IssueRoute {
             RouteView::Ineligible => Self::Ineligible,
             RouteView::Held(reason) => Self::Held { reason },
             RouteView::Routed { destination, .. } => match destination {
-                Destination::Agent => Self::Agent,
+                Destination::Agent { pairs } => Self::Agent {
+                    pairs: pairs
+                        .into_iter()
+                        .map(|pair| agent_settings::Pair {
+                            model: pair.model,
+                            effort: pair.effort,
+                        })
+                        .collect(),
+                },
                 Destination::ExternalActor { actor } => Self::ExternalActor { actor },
                 Destination::User { user_id } => Self::User { user_id },
                 Destination::AnyUser => Self::AnyUser,
@@ -448,6 +456,7 @@ impl Store {
         }
         definitions::verify(&tx)?;
         definitions::verify_project_references(&tx)?;
+        agent_routes::verify(&tx)?;
         agents::verify_startup_project_scope(&tx)?;
         issue_labels::verify(&tx)?;
         issue_parking::verify(&tx)?;
@@ -1106,7 +1115,7 @@ impl Store {
         } else if matches!(
             &route,
             agent_routes::RouteView::Routed {
-                destination: shunt_policy::Destination::Agent,
+                destination: shunt_policy::Destination::Agent { .. },
                 ..
             }
         ) || agent_hold == Some("project_archived")

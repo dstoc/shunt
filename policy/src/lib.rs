@@ -16,7 +16,7 @@ const INPUT_MAX: usize = 64 * 1024;
 const OUTPUT_MAX: usize = 16 * 1024;
 const MAX_ACTIVE: usize = 4;
 
-#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Choice {
     pub model: String,
     pub effort: String,

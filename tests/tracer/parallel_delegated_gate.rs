@@ -125,7 +125,7 @@ fn member_edits_both_projects_and_shared_graph_but_cannot_change_instance_contro
             "/v1/policy",
             &member,
             json!({"base_revision":policy["revision"],
-                "source":"package shunt.routing\ndestination := {\"kind\":\"agent\"}"}),
+                "source":"package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}"}),
         )
         .status(),
         StatusCode::FORBIDDEN
@@ -272,6 +272,12 @@ fn two_users_claim_approved_prerequisites_with_distinct_pairs_and_private_logs()
     let (workflow, graph) = starter(&instance);
     new_project(&instance, &graph);
     instance.configure_fixed_runner();
+    instance.set_policy(
+        2,
+        r#"package shunt.routing
+destination := {"kind":"agent","pairs":[{"model":"fixture-a","effort":"high"},{"model":"fixture-b","effort":"low"}]}
+"#,
+    );
     let member_runner = format!("sk-shn-{}", "ab".repeat(32));
     send(
         origin,

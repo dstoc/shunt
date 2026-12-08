@@ -151,7 +151,7 @@ impl NamedAcceptance {
         http().put(format!("{instance}/v1/policy")).bearer_auth(&owner)
             .json(&json!({"base_revision":1,"source":format!(
                 r#"package shunt.routing
-                destination := {{"kind":"agent"}} if input.state.id != "{CHECK}"
+                destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fixed"}}]}} if input.state.id != "{CHECK}"
                 destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id == "{CHECK}""#
             )}))
             .send().unwrap().error_for_status().unwrap();

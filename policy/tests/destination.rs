@@ -1,5 +1,5 @@
 use serde_json::json;
-use shunt_policy::{Destination, DestinationError, evaluate_destination};
+use shunt_policy::{Choice, Destination, DestinationError, evaluate_destination};
 
 #[test]
 fn proposal_sample_routes_issues_in_the_same_state_differently() {
@@ -24,7 +24,18 @@ fn proposal_sample_routes_issues_in_the_same_state_differently() {
     };
     assert_eq!(
         evaluate("project-shunt", "state-implement", vec![]),
-        Ok(Destination::Agent)
+        Ok(Destination::Agent {
+            pairs: vec![
+                Choice {
+                    model: "astra".into(),
+                    effort: "high".into(),
+                },
+                Choice {
+                    model: "sol".into(),
+                    effort: "medium".into(),
+                },
+            ],
+        })
     );
     assert_eq!(
         evaluate("project-shunt", "state-check", vec!["manual-check"]),
@@ -46,18 +57,27 @@ fn destination_contract_distinguishes_outcomes() {
     let evaluate = |rules: &str| {
         evaluate_destination(&format!("package shunt.routing\n{rules}"), br#"{"x": 0}"#)
     };
+    let agent = r#"{"kind":"agent","pairs":[{"model":"astra","effort":"high"}]}"#;
+    let agent_dest = Destination::Agent {
+        pairs: vec![Choice {
+            model: "astra".into(),
+            effort: "high".into(),
+        }],
+    };
     assert_eq!(evaluate("helper := true"), Err(Undefined));
     assert_eq!(
-        evaluate("destination := {\"kind\":\"agent\"} if input.x > 0"),
+        evaluate(&format!("destination := {agent} if input.x > 0")),
         Err(Undefined)
     );
     assert_eq!(
-        evaluate("destination := {\"kind\":\"agent\"}\ndestination := {\"kind\":\"any_actor\"}"),
+        evaluate(&format!(
+            "destination := {agent}\ndestination := {{\"kind\":\"any_actor\"}}"
+        )),
         Err(Conflicting)
     );
     assert_eq!(
-        evaluate("destination := {\"kind\":\"agent\"}\ndestination := {\"kind\":\"agent\"}"),
-        Ok(Destination::Agent)
+        evaluate(&format!("destination := {agent}\ndestination := {agent}")),
+        Ok(agent_dest)
     );
     assert_eq!(
         evaluate("destination := {\"kind\":\"any_actor\"}"),
@@ -80,7 +100,9 @@ fn destination_contract_distinguishes_outcomes() {
         "[]",
         "{}",
         r#"{"kind":"model"}"#,
-        r#"{"kind":"agent","project":"elsewhere"}"#,
+        r#"{"kind":"agent"}"#,
+        r#"{"kind":"agent","pairs":[]}"#,
+        r#"{"kind":"agent","pairs":[{"model":"astra","effort":"high"}],"project":"elsewhere"}"#,
         r#"{"kind":"external_actor"}"#,
         r#"{"kind":"external_actor","actor":" "}"#,
         r#"{"kind":"external_actor","actor":"ci","user_id":"user-5"}"#,
@@ -121,7 +143,7 @@ fn destination_evaluation_bounds_source_input_and_result() {
 fn routing_metadata_can_choose_between_agent_and_actor_in_one_state() {
     let source = r#"package shunt.routing
 
-destination := {"kind": "agent"} if {
+destination := {"kind": "agent", "pairs": [{"model": "sol", "effort": "medium"}]} if {
     input.workflow.id == "workflow-shunt"
     input.state.id == "state-check"
     input.issue.metadata.manual == false
@@ -144,7 +166,12 @@ destination := {"kind": "external_actor", "actor": "ci"} if {
     };
     assert_eq!(
         evaluate_destination(source, &input(false)),
-        Ok(Destination::Agent)
+        Ok(Destination::Agent {
+            pairs: vec![Choice {
+                model: "sol".into(),
+                effort: "medium".into(),
+            }]
+        })
     );
     assert_eq!(
         evaluate_destination(source, &input(true)),

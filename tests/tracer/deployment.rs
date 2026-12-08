@@ -235,7 +235,7 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
         let instance = scoped(&url, id);
         http().put(format!("{instance}/v1/policy"))
             .bearer_auth(owner)
-            .json(&json!({"base_revision":1,"source":"package shunt.routing\ndestination := {\"kind\":\"agent\"}"}))
+            .json(&json!({"base_revision":1,"source":"package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}"}))
             .send().unwrap().error_for_status().unwrap();
         let project = json_response(get(
             &format!("{instance}/v1/projects/default/pickup"),
@@ -1270,7 +1270,7 @@ impl NamedInstance {
         super::register_fixture_runner_as(&self.origin, &self.owner, RUNNER).unwrap();
         self.set_policy(
             1,
-            "package shunt.routing\ndestination := {\"kind\":\"agent\"}",
+            "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}",
         );
     }
 

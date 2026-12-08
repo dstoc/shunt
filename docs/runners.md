@@ -55,7 +55,8 @@ shunt runner --config runner.toml
   project in that instance, including projects added later. List more selectors
   for other projects or instances. Selectors don't grant access or bypass
   issue consent, routing, or project state settings.
-- The project's agent state must allow at least one pair from `models`.
+- The project's agent state must allow at least one pair from `models` that
+  is also listed in the issue's routed `pairs` list.
   `harness` names what executed the run in history; it does not select or
   install a harness. The command is responsible for applying the chosen model
   and effort.

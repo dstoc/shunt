@@ -437,7 +437,7 @@ pub(super) fn named_routing(
         &format!(
             r#"package shunt.routing
         destination := {{"kind":"external_actor","actor":"tracer"}} if input.issue.task in {tasks}
-        destination := {{"kind":"agent"}} if not input.issue.task in {tasks}
+        destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fixed"}}]}} if not input.issue.task in {tasks}
     "#
         ),
     );

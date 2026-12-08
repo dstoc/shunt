@@ -1,11 +1,11 @@
 //! Evaluate the owner-authorized destination rule.
-use super::{ACTIVE, INPUT_MAX, OUTPUT_MAX, SOURCE_MAX, Slot};
+use super::{ACTIVE, Choice, INPUT_MAX, OUTPUT_MAX, SOURCE_MAX, Slot};
 use regorus::{Engine, Value};
 
 /// The pickup destination. An agent belongs to the input's project and state.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Destination {
-    Agent,
+    Agent { pairs: Vec<Choice> },
     ExternalActor { actor: String },
     User { user_id: String },
     AnyUser,
@@ -86,6 +86,37 @@ pub fn valid_actor_name(actor: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
 }
 
+fn parse_pairs(value: &Value) -> Option<Vec<Choice>> {
+    let items = value.as_array().ok()?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut pairs = Vec::with_capacity(items.len());
+    for item in items {
+        let fields = item.as_object().ok()?;
+        if fields.len() != 2 {
+            return None;
+        }
+        let Value::String(model) = &item["model"] else {
+            return None;
+        };
+        let Value::String(effort) = &item["effort"] else {
+            return None;
+        };
+        if model.trim().is_empty() || effort.trim().is_empty() {
+            return None;
+        }
+        let choice = Choice {
+            model: model.to_string(),
+            effort: effort.to_string(),
+        };
+        if !pairs.contains(&choice) {
+            pairs.push(choice);
+        }
+    }
+    Some(pairs)
+}
+
 fn parse_destination(value: &Value) -> Option<Destination> {
     let fields = value.as_object().ok()?;
     let Value::String(kind) = &value["kind"] else {
@@ -98,7 +129,9 @@ fn parse_destination(value: &Value) -> Option<Destination> {
         _ => None,
     };
     let destination = match (kind.as_ref(), fields.len()) {
-        ("agent", 1) => Destination::Agent,
+        ("agent", 2) => Destination::Agent {
+            pairs: parse_pairs(&value["pairs"])?,
+        },
         ("external_actor", 2) => Destination::ExternalActor {
             actor: identifier("actor").filter(|name| valid_actor_name(name))?,
         },
@@ -134,5 +167,53 @@ destination := {"kind":"any_actor"}"#;
             evaluate_destination(source, b"{}"),
             Ok(Destination::AnyActor)
         );
+    }
+
+    #[test]
+    fn agent_destination_requires_nonempty_ordered_pairs_and_deduplicates() {
+        let source = r#"package shunt.routing
+destination := {
+    "kind": "agent",
+    "pairs": [
+        {"model": "sol", "effort": "medium"},
+        {"model": "astra", "effort": "high"},
+        {"model": "sol", "effort": "medium"}
+    ]
+}"#;
+        assert_eq!(
+            evaluate_destination(source, b"{}"),
+            Ok(Destination::Agent {
+                pairs: vec![
+                    Choice {
+                        model: "sol".into(),
+                        effort: "medium".into()
+                    },
+                    Choice {
+                        model: "astra".into(),
+                        effort: "high".into()
+                    },
+                ]
+            })
+        );
+        for invalid in [
+            r#"{"kind":"agent"}"#,
+            r#"{"kind":"agent","pairs":[]}"#,
+            r#"{"kind":"agent","pairs":{{"model":"sol","effort":"medium"}}}"#,
+            r#"{"kind":"agent","pairs":[{"model":"sol"}]}"#,
+            r#"{"kind":"agent","pairs":[{"effort":"medium"}]}"#,
+            r#"{"kind":"agent","pairs":[{"model":" ","effort":"medium"}]}"#,
+            r#"{"kind":"agent","pairs":[{"model":"sol","effort":""}]}"#,
+            r#"{"kind":"agent","pairs":[{"model":"sol","effort":"medium","extra":1}]}"#,
+            r#"{"kind":"agent","pairs":[{"model":1,"effort":"medium"}]}"#,
+            r#"{"kind":"agent","pairs":"sol/medium"}"#,
+            r#"{"kind":"agent","pairs":[{"model":"sol","effort":"medium"}],"extra":true}"#,
+        ] {
+            let source = format!("package shunt.routing\ndestination := {invalid}");
+            assert_eq!(
+                evaluate_destination(&source, b"{}"),
+                Err(DestinationError::Invalid),
+                "{invalid}"
+            );
+        }
     }
 }

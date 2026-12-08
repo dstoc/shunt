@@ -1899,7 +1899,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
             ReplacePolicy {
                 base_revision: 1,
                 source: r#"package shunt.routing
-destination := {"kind":"agent"} if input.project.id == "default"
+destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]} if input.project.id == "default"
 destination := {"kind":"external_actor","actor":"tracer"} if input.project.id == "ops"
 "#
                 .into(),
@@ -2032,7 +2032,7 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.project.id ==
                 ReplacePolicy {
                     base_revision: 1,
                     source: r#"package shunt.routing
-destination := {"kind":"agent"}
+destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]}
 "#
                     .into(),
                 },

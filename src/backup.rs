@@ -100,6 +100,7 @@ pub(crate) fn validate(db: &Connection, reference: &Connection) -> Result<Report
     );
     crate::store::definitions::verify(db)?;
     crate::store::definitions::verify_project_references(db)?;
+    crate::store::agent_routes::verify(db)?;
     crate::store::restore::identity(db)?;
     crate::store::runner_registry::verify(db)?;
     crate::store::runner_backoff::verify_local(db)?;

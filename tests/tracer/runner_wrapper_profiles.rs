@@ -65,7 +65,7 @@ fn one_config_launches_distinct_profiles_and_cancels_only_the_wrapped_run() {
     let (server, instance) = NamedInstance::start(root.path(), "work");
     instance.set_policy(
         1,
-        "package shunt.routing\ndestination := {\"kind\":\"agent\"}",
+        "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}",
     );
     let key = root.path().join("runner.key");
     let runner = success(

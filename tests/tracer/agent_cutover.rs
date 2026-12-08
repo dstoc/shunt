@@ -46,7 +46,7 @@ fn real_runner_selects_second_issue_and_releases_exact_claim() {
             .is_success()
     );
 
-    let source = "package shunt.routing\ndestination := {\"kind\": \"agent\"}";
+    let source = "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}";
     let both_routes_published = || {
         wait_until(|| {
             [&first, &second]
@@ -175,7 +175,7 @@ print(instruction["message"])
         2,
         r#"package shunt.routing
 destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task == "second candidate"
-destination := {"kind":"agent"} if input.issue.task != "second candidate""#,
+destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]} if input.issue.task != "second candidate""#,
     );
     both_routes_published();
     fs::write(root.path().join("rerouted"), "").unwrap();
@@ -779,7 +779,7 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
         3,
         &format!(
             r#"package shunt.routing
-default destination := {{"kind":"agent"}}
+default destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fixed"}}]}}
 destination := {{"kind":"external_actor","actor":"tracer"}} if input.issue.id == "{sentinel}""#
         ),
     );

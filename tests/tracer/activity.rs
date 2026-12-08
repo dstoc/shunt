@@ -1258,7 +1258,7 @@ fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
          destination := {\"kind\":\"any_actor\"}';
          INSERT INTO agent_routes
          SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,h.revision,
-                p.revision,i.id,'any_actor',NULL FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
+                p.revision,i.id,'any_actor',NULL,NULL FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
          CROSS JOIN routing_policy p;",
     )
     .unwrap();

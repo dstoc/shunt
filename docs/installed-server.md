@@ -92,7 +92,7 @@ policy() {
 
 base=$(policy | jq -er .revision)
 jq -n --argjson base "$base" \
-  --arg source $'package shunt.routing\ndestination := {"kind":"agent"}' \
+  --arg source $'package shunt.routing\ndestination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]}' \
   '{base_revision: $base, source: $source}' |
   policy --request PUT --header 'Content-Type: application/json' --data-binary @- >/dev/null
 
