@@ -74,6 +74,9 @@ shunt --instance work integration grant revoke ci --base-version "$grant_version
 | `read-projects` | List granted projects and inspect their default workflow, pause, and archive settings. |
 | `read-issues` | List and inspect shared issues, labels, comments, and retained comment revisions. Relations omit endpoints or resolution paths outside the grant. |
 | `read-artifacts` | List attachments, inspect retained versions, and retrieve their exact stored contents. |
+| `read-context` | List and read context in granted projects, including project-state context and retained revisions. Excludes shared context. |
+| `read-journals` | Read the current and retained journal versions in granted projects. |
+| `read-shared-context` | List and read shared instance and shared state context using the explicit `--shared` on `context list` or `context show`. Excludes project context. |
 | `review-proposals` | Approve or reject quarantined issues created by agents (`issue approve`, `issue reject`). |
 
 ### Read shared work
@@ -120,6 +123,21 @@ shunt issue watch work/ops/42 --snapshot
 The CLI writes one JSON object per line. Start from the snapshot, apply each subsequent `page`, and save the line’s opaque `through` token only after processing the whole line. Pass it as `--after TOKEN` to resume the same watch. To select a project without `--project`, set `SHUNT_PROJECT=work/ops`. Watch each granted project separately. Follow a single issue only while it is routed to that integration.
 
 An integration watch does not accept state, kind, or time filters. For a large snapshot, Shunt can refuse the connection instead of returning an incomplete queue.
+
+### Read context and journals
+
+Grant `read-context` or `read-journals` for project-scoped reads. `manage-context` and `manage-journals` include the corresponding project-scoped reads. Neither permission exposes shared context.
+
+Grant `read-shared-context` and select the instance explicitly for shared reads. This capability works with `--no-projects` and does not confer access to any project.
+
+```sh
+shunt --project work/ops context list
+shunt --project work/ops journal show --state "$state"
+shunt --instance work context list --shared
+shunt --instance work context show "$item" --shared --revision 1
+```
+
+A retained context revision is visible only within that revision’s scope. Continue a listing with its original scope.
 
 ## 4. Inspect and act on issues
 

@@ -35,6 +35,12 @@ pub(crate) enum Capability {
     ReadIssues,
     /// Read attachment versions and contents.
     ReadArtifacts,
+    /// Read context in granted projects.
+    ReadContext,
+    /// Read journals in granted projects.
+    ReadJournals,
+    /// Read shared instance context.
+    ReadSharedContext,
     /// Approve or reject quarantined issues.
     ReviewProposals,
 }

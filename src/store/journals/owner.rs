@@ -1,5 +1,5 @@
 use super::*;
-use project_maintenance::{Capability, Maintainer};
+use project_maintenance::{Capability, Maintainer, authorize_project_read};
 
 #[derive(serde::Serialize, ts_rs::TS)]
 pub(crate) struct JournalVersionMetadata {
@@ -100,7 +100,7 @@ impl Store {
         state: Uuid,
     ) -> Result<LiveJournal> {
         let tx = self.db.unchecked_transaction()?;
-        Maintainer::authorize(&tx, &self.keys, key, Some(project), Capability::Journal)?;
+        authorize_project_read(&tx, &self.keys, key, Some(project), Capability::Journal)?;
         let journal = read_journal(&tx, project, state)?;
         if journal.version == 0 && !current_state(&tx, state)? {
             return Err(Error::Missing);
@@ -116,7 +116,7 @@ impl Store {
         version: i64,
     ) -> Result<JournalVersionRecord> {
         let tx = self.db.unchecked_transaction()?;
-        Maintainer::authorize(&tx, &self.keys, key, Some(project), Capability::Journal)?;
+        authorize_project_read(&tx, &self.keys, key, Some(project), Capability::Journal)?;
         read_journal_version(&tx, project, state, version)
     }
 
@@ -128,7 +128,7 @@ impl Store {
         cursor: Option<&str>,
     ) -> Result<JournalPage> {
         let tx = self.db.unchecked_transaction()?;
-        Maintainer::authorize(&tx, &self.keys, key, Some(project), Capability::Journal)?;
+        authorize_project_read(&tx, &self.keys, key, Some(project), Capability::Journal)?;
         Self::journal_history_in(&tx, project, state, cursor)
     }
 

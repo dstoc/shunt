@@ -686,7 +686,9 @@ fn main() -> Result<()> {
     };
     match cli.command {
         Command::Config(options) => options.run(server()?, server_source),
-        Command::Context { command } => command.run(server()?, cli.project.as_deref()),
+        Command::Context { command } => {
+            command.run(server()?, cli.project.as_deref(), instance_selected)
+        }
         Command::Journal { command } => {
             command.run(server()?, cli.project.as_deref(), explicit_instance)
         }
