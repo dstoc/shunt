@@ -11,6 +11,13 @@ pub(crate) struct Rank {
     issue: String,
 }
 
+#[cfg(test)]
+impl Rank {
+    pub(super) fn issue_id(&self) -> &str {
+        &self.issue
+    }
+}
+
 pub(crate) struct RankedOffer {
     pub(crate) rank: Rank,
     pub(crate) available: Availability,

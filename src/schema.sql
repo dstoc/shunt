@@ -206,6 +206,19 @@ CREATE TABLE issue_blockers (
     CHECK (dependent != prerequisite)
 ) STRICT;
 
+-- A fresh state entry or a pickup hold ends the current continuous wait.
+CREATE TRIGGER end_issue_pickup_wait
+AFTER UPDATE OF project_id,workflow_id,workflow_state,state_entry_version,version,manually_parked,strikes,duplicate_of ON issues
+WHEN NEW.pickup_since>0 AND (
+    (NEW.project_id,NEW.workflow_id,NEW.workflow_state,NEW.state_entry_version)
+        IS NOT (OLD.project_id,OLD.workflow_id,OLD.workflow_state,OLD.state_entry_version)
+    OR NEW.manually_parked<>0 OR NEW.strikes>=3 OR NEW.duplicate_of IS NOT NULL
+    OR EXISTS(SELECT 1 FROM direct_blockers b WHERE b.dependent=NEW.id AND NOT b.complete AND NOT b.withdrawn)
+)
+BEGIN
+    UPDATE issues SET pickup_since=0 WHERE id=NEW.id;
+END;
+
 CREATE INDEX issue_dependents ON issue_blockers(prerequisite, dependent);
 
 CREATE INDEX duplicate_targets ON issues(duplicate_of);
@@ -652,6 +665,11 @@ CREATE INDEX actor_activity_sequence ON activity_related(sequence, issue_id);
 
 CREATE INDEX launch_candidates_by_wait ON issues(project_id,workflow_id,workflow_state,pickup_since,id)
     WHERE manually_parked=0 AND duplicate_of IS NULL AND strikes<3;
+CREATE TRIGGER end_claimed_pickup_wait AFTER INSERT ON claims
+BEGIN
+    UPDATE issues SET pickup_since=0 WHERE id=NEW.issue_id AND pickup_since<>0;
+END;
+
 CREATE INDEX live_run_coverage ON runs(agent_project,agent_workflow,agent_state)
     WHERE issue_id IS NULL AND finish IS NULL AND recovery IS NULL;
 CREATE INDEX launch_claim_times ON activity(run_id,kind,timestamp)

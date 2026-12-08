@@ -262,6 +262,8 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
     let mut stream = open(&url);
     let beta_offer = frame(&mut stream);
     assert_eq!(beta_offer["instance_id"], "beta");
+    // Wait for the next availability tick so the two wall-clock ages are distinct.
+    assert_eq!(frame(&mut stream)["instance_id"], "beta");
     // Observe a genuine offer in each instance without relying on offer rotation.
     // Pause only beta pickup long enough for alpha to become the next candidate.
     let beta_pickup = |revision, paused| {
@@ -302,6 +304,10 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
         }
     };
     beta_pickup(2, false);
+    // The older issue is in beta, not the lexicographically first instance.
+    // Discard frames that may already have been in flight when pickup resumed.
+    let oldest = (0..3).map(|_| frame(&mut stream)).any(|offer| offer["instance_id"] == "beta");
+    assert!(oldest, "the oldest eligible instance did not regain priority");
     let alpha_request = Uuid::new_v4();
     let beta_request = Uuid::new_v4();
     let ready = std::sync::Barrier::new(2);
