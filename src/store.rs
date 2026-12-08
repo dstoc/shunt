@@ -21,7 +21,7 @@ mod guidance;
 pub(crate) mod integration_keys;
 pub(crate) mod integration_reads;
 pub(crate) mod issue_labels;
-pub(crate) mod issue_metadata;
+mod issue_metadata;
 pub(crate) mod issue_parking;
 pub(crate) mod issue_watch;
 pub(crate) mod issues;
@@ -448,7 +448,6 @@ impl Store {
         agent_routes::verify(&tx)?;
         agents::verify_startup_project_scope(&tx)?;
         issue_labels::verify(&tx)?;
-        issue_metadata::verify(&tx)?;
         issue_parking::verify(&tx)?;
         project_pause::verify_default_workflow_history(&tx)?;
         project_pause::verify_pickup_history(&tx)?;

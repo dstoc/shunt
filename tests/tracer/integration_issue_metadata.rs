@@ -334,6 +334,10 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
         ("missing-audit",
             "DELETE FROM external_issue_metadata_audit WHERE sequence=(SELECT min(sequence) FROM external_issue_metadata_audit)",
             "invalid integration issue metadata audit"),
+        ("wrong-actor",
+            "UPDATE activity SET actor='user'
+             WHERE sequence=(SELECT min(sequence) FROM external_issue_metadata_audit)",
+            "invalid integration issue metadata audit"),
         ("wrong-capability",
             "UPDATE external_project_grants SET edit_issue=0 WHERE generation=1",
             "invalid integration issue metadata audit"),

@@ -77,7 +77,7 @@ impl Editor {
     }
 }
 
-pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
+pub(super) fn verify(db: &Connection) -> anyhow::Result<()> {
     // integration_keys::verify independently verifies the exact credential
     // interval and actor. The witness here must name that actor's project
     // grant in force at the edit, not a future or superseded grant.
@@ -88,10 +88,12 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
            LEFT JOIN issues i ON i.id=a.issue_id
            LEFT JOIN external_project_grants g ON g.grant_id=m.grant_id
            LEFT JOIN integration_key_history key ON key.credential_id=a.external_credential_id
+           LEFT JOIN integration_key author ON author.id=key.integration_id
            LEFT JOIN activity created ON created.project_id=i.project_id
               AND created.project_default_workflow_revision=1 AND created.kind='project_created'
            WHERE a.valid_subject IS NOT 1 OR g.sequence IS NULL OR key.integration_id IS NULL
               OR key.integration_id IS NOT g.integration_id
+              OR a.actor IS NOT ('external:'||author.actor)
               OR a.run_id IS NOT NULL OR a.claim_id IS NOT NULL
               OR a.route_actor IS NOT NULL OR a.route_project_id IS NOT NULL OR a.route_grant_id IS NOT NULL
               OR a.action IS NOT NULL OR a.from_state IS NOT NULL OR a.from_entry_version IS NOT NULL
