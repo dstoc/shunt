@@ -23,12 +23,16 @@ pub(crate) enum Capability {
     DirectMove,
     /// Edit issue titles.
     EditIssue,
+    /// Add or remove issue blockers and duplicate links.
+    EditIssueRelations,
     /// Add and remove issue labels.
     EditLabels,
     /// Read and edit project context.
     ManageContext,
     /// Read and edit project journals.
     ManageJournals,
+    /// Park and resume issues.
+    ParkIssue,
     /// Read project information.
     ReadProjects,
     /// Read issues, labels, and comments.

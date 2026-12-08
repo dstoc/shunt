@@ -5403,3 +5403,87 @@ async fn integration_instance_configuration_uses_one_request() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn delegated_graph_commands_use_one_qualified_request() {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+            let tx = tx.clone();
+            async move {
+                assert_eq!(headers["authorization"], "Bearer sk-she-fixture");
+                tx.send((method, uri.to_string())).unwrap();
+                StatusCode::NO_CONTENT
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    for (args, method, path) in [
+        (
+            &["issue", "block", "work/ops/1", "work/docs/2"][..],
+            Method::PUT,
+            "/instances/work/v1/issues/2/blockers/1?dependent_project=docs&prerequisite_project=ops",
+        ),
+        (
+            &["issue", "unblock", "work/ops/1", "work/docs/2"],
+            Method::DELETE,
+            "/instances/work/v1/issues/2/blockers/1?dependent_project=docs&prerequisite_project=ops",
+        ),
+        (
+            &[
+                "issue",
+                "duplicate",
+                "move",
+                "work/ops/1",
+                "work/ops/2",
+                "work/ops/3",
+            ],
+            Method::POST,
+            "/instances/work/v1/projects/ops/issues/1/duplicate",
+        ),
+        (
+            &["issue", "park", "work/ops/1", "--base-version", "7"],
+            Method::POST,
+            "/instances/work/v1/projects/ops/issues/1/park",
+        ),
+        (
+            &["issue", "resume", "work/ops/1", "--base-version", "8"],
+            Method::POST,
+            "/instances/work/v1/projects/ops/issues/1/resume",
+        ),
+    ] {
+        let mut command = cli();
+        command
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_API_KEY", "sk-she-fixture")
+            .args(args);
+        let output = bounded_output(command).await;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(rx.try_recv().unwrap(), (method, path.to_owned()));
+        assert!(rx.try_recv().is_err(), "{args:?} made an extra request");
+    }
+    let help = cli()
+        .env("SHUNT_API_KEY", "sk-she-fixture")
+        .args(["issue", "--help"])
+        .output()
+        .unwrap();
+    let help = String::from_utf8(help.stdout).unwrap();
+    for command in ["block", "unblock", "duplicate", "park", "resume"] {
+        assert!(
+            help.lines()
+                .any(|line| line.split_whitespace().next() == Some(command)),
+            "{help}"
+        );
+    }
+    assert!(
+        !help
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("revoke")),
+        "{help}"
+    );
+    server.abort();
+}

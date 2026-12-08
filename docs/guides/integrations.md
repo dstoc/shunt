@@ -68,6 +68,8 @@ shunt --instance work integration grant revoke ci --base-version "$grant_version
 | `create-issue` | Create new issues (`issue create`). |
 | `direct-move` | Move an approved issue between different backlog, active, or terminal states without taking a configured transition (`issue move`). |
 | `edit-issue` | Change an issue title without changing its description (`issue edit`). |
+| `edit-issue-relations` | Add or remove blockers, and add, move, or remove duplicate links. Every supplied endpoint must be in a granted project. |
+| `park-issue` | Park and resume issues. Parking ends any live claim on that issue without adding a strike. This does not allow standalone claim revocation. |
 | `edit-labels` | Add or remove issue labels (`issue label add`, `issue label remove`). |
 | `manage-context` | Read and write project-scoped launch context items (`context`). Excludes instance-wide shared items. |
 | `manage-journals` | Read, append, and rewrite project state journals (`journal`). |
@@ -96,6 +98,19 @@ shunt --instance work integration grant set configurator --no-projects \
 ```
 
 `--no-projects` sets an active grant without project membership. It does not mean `--all` or revoke the grant. The equivalent API scope is `{"scope":"no_projects","capabilities":["manage-workflows"]}`. Configuration grants do not let an integration inspect project work or receive routed issues, even if the policy names that integration as a destination. An owner can deliberately combine instance capabilities with project access in the same grant.
+
+### Edit relationships and control issue pickup
+
+These capabilities use the ordinary issue commands without requiring the issue to be routed to the integration:
+
+```sh
+shunt issue block work/ops/42 work/docs/8
+shunt issue duplicate move work/ops/42 work/ops/12 work/ops/19
+shunt issue park work/ops/42 --base-version 5
+shunt issue resume work/ops/42 --base-version 6
+```
+
+Blockers may cross granted projects within one instance. Duplicate links stay within one project. Shunt updates existing dependent issues as their blockers change, but this does not grant access to those issues. Resuming an issue does not bypass blockers, routing rules, project pause, or archiving.
 
 ### Read shared work
 

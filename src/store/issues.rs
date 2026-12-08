@@ -165,15 +165,26 @@ impl Store {
         id: impl Into<OwnerIssueOperand<'a>>,
         base_version: i64,
     ) -> Result<()> {
-        let principal = execution_access::direct_principal(&self.db, &self.keys, key)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let editor = project_graph::Editor::authorize(
+            &tx,
+            &self.keys,
+            key,
+            crate::integration_grant::Capability::ParkIssue,
+        )?;
+        let selected = editor.require_project(&tx, project)?;
         if base_version < 1 {
             return Err(Error::Invalid("expected a positive issue version"));
         }
-        let tx = self.db.transaction()?;
-        let issue = id.into().resolve(&tx, project)?;
-        let project = project.unwrap_or(agent_work::PROJECT);
-        issues::require_project_issue(&tx, project, &issue)?;
-        project_archive::allow_write(&tx, project)?;
+        let issue = id
+            .into()
+            .resolve(&tx, project)
+            .map_err(|e| editor.conceal_missing(e))?;
+        issues::require_project_issue(&tx, selected, &issue)
+            .map_err(|e| editor.conceal_missing(e))?;
+        project_archive::allow_write(&tx, selected)?;
         restore::allow_work(&tx)?;
         let (version, manual, strikes, category): (i64, bool, i64, Option<String>) = tx
             .query_row(
@@ -209,9 +220,14 @@ impl Store {
             event(
                 &tx,
                 "issue_manual_park_cleared",
-                principal.id(),
+                editor.actor(),
                 &issue,
                 None,
+            )?;
+            editor.record(
+                &tx,
+                tx.last_insert_rowid(),
+                project_graph::Operands::Park(None),
             )?;
             tx.commit()?;
             return Ok(());
@@ -229,7 +245,12 @@ impl Store {
         if changed != 1 {
             return Err(Error::Conflict("only a parked issue can resume"));
         }
-        event(&tx, "issue_retry_resumed", principal.id(), &issue, None)?;
+        event(&tx, "issue_retry_resumed", editor.actor(), &issue, None)?;
+        editor.record(
+            &tx,
+            tx.last_insert_rowid(),
+            project_graph::Operands::Park(None),
+        )?;
         tx.commit()?;
         Ok(())
     }

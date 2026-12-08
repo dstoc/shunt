@@ -35,7 +35,11 @@ fn verify_settlements(db: &Connection) -> Result<()> {
                         AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence))))
                       OR (a.kind='issue_created' AND EXISTS (
                         SELECT 1 FROM external_issue_create_audit audit
-                        WHERE audit.sequence=a.sequence AND audit.issue_id=a.issue_id)))
+                        WHERE audit.sequence=a.sequence AND audit.issue_id=a.issue_id))
+                      OR (a.kind='duplicate_changed' AND EXISTS (
+                        SELECT 1 FROM external_issue_graph_audit audit
+                        WHERE audit.sequence=a.sequence AND audit.blocker_issue IS NULL
+                          AND (audit.old_target IS NOT NULL OR audit.new_target IS NOT NULL))))
                      AND r.recovery IN ('blocked_before_start','duplicate_before_start')
                      AND ((a.kind='duplicate_changed' AND p.kind IN ('duplicate_changed','blocker_resolution_changed'))
                           OR (a.kind='issue_created' AND p.kind='blocking_relations_added')))
@@ -112,7 +116,11 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
                               'claim_handoff_confirmed') AND a.claim_id IS NULL)
                OR (a.kind='duplicate_changed' AND NOT EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor AND
                         (u.id='user' OR (u.grant_sequence<a.sequence
-                        AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence)))) AND a.claim_id IS NULL)
+                        AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence))))
+                        AND NOT EXISTS(SELECT 1 FROM external_issue_graph_audit g
+                            WHERE g.sequence=a.sequence AND g.blocker_issue IS NULL
+                              AND (g.old_target IS NOT NULL OR g.new_target IS NOT NULL))
+                        AND a.claim_id IS NULL)
                OR (a.claim_id IS NOT NULL AND (
                       c.id IS NULL OR a.run_id IS NOT c.run_id
                       OR (a.issue_id IS NOT c.issue_id AND a.kind NOT IN
@@ -135,7 +143,12 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
                                 SELECT 1 FROM direct_move_audit m JOIN activity move USING(sequence)
                                 WHERE m.revoked_claim=c.id AND m.issue_id=a.issue_id
                                   AND move.sequence+1=a.sequence AND move.actor=a.actor
-                                  AND move.issue_version=a.issue_version))))
+                                  AND move.issue_version=a.issue_version)
+                              AND NOT EXISTS(
+                                SELECT 1 FROM external_issue_graph_audit g JOIN activity parked USING(sequence)
+                                WHERE g.revoked_claim=c.id AND parked.issue_id=a.issue_id
+                                  AND parked.kind='issue_manually_parked' AND parked.sequence+1=a.sequence
+                                  AND parked.actor=a.actor AND parked.issue_version=a.issue_version))))
                       OR (a.kind='claim_expired' AND c.outcome IS NOT 'expired')
                       OR (a.kind='claim_stalled' AND c.outcome IS NOT 'stalled')
                       OR (a.kind='claim_handoff_confirmed' AND (

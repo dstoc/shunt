@@ -856,6 +856,137 @@ fn duplicate_edit_before_policy_commit_fences_both_alias_and_reopened_prerequisi
 }
 
 #[test]
+fn delegated_duplicate_settlements_bind_each_optional_run_to_its_subject() -> anyhow::Result<()> {
+    use crate::integration_grant::{Capabilities, Capability, DesiredGrant};
+    use crate::integration_key::{Change, Mutation, Operation};
+
+    for settle_dependent in [false, true] {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let alias = issue(&mut store);
+        let canonical = issue(&mut store);
+        let (reserved_issue, write, peer) = if settle_dependent {
+            // Removing this alias's duplicate target reopens the blocker and
+            // settles a dependent's pending reservation, not the alias's.
+            let dependent = issue(&mut store);
+            store.external_action(
+                canonical,
+                "sk-she-test",
+                "complete",
+                TakeAction {
+                    evidence_versions: vec![],
+                    base_version: 1,
+                },
+            )?;
+            store.change_duplicate(
+                USER,
+                None,
+                alias,
+                ChangeDuplicate::Add { target: canonical },
+            )?;
+            store.set_blocker(USER, dependent, alias, true)?;
+            (
+                dependent,
+                ChangeDuplicate::Remove {
+                    target: canonical.to_string(),
+                },
+                dependent,
+            )
+        } else {
+            // Adding a duplicate target settles the alias's own reservation.
+            (
+                alias,
+                ChangeDuplicate::Add {
+                    target: canonical.to_string(),
+                },
+                canonical,
+            )
+        };
+
+        let Mutation::Provisioned(actor) = store.change_integration_key(
+            USER,
+            "relation-editor",
+            Change {
+                expected: None,
+                operation: Operation::Register,
+            },
+        )?
+        else {
+            anyhow::bail!("expected a provisioned credential")
+        };
+        let version = store
+            .external_project_grant(USER, "relation-editor")?
+            .version;
+        store.set_external_project_grant(
+            USER,
+            "relation-editor",
+            version,
+            DesiredGrant::Selected {
+                project_ids: vec!["default".into()],
+                capabilities: Capabilities::from([Capability::EditIssueRelations]),
+            },
+        )?;
+        let run = claim(&mut store).run_id.to_string();
+        let reserved = store
+            .db
+            .query_row("SELECT issue_id FROM runs WHERE id=?", [&run], |r| {
+                r.get::<_, String>(0)
+            })?;
+        assert_eq!(reserved, reserved_issue.to_string());
+
+        store.change_duplicate_references(
+            &actor.bearer,
+            Some("default"),
+            &alias.to_string(),
+            write,
+        )?;
+        let (sequence, primary, related): (i64, Option<String>, Option<String>) =
+            store.db.query_row(
+                "SELECT a.sequence,a.run_id,r.run_id FROM external_issue_graph_audit m
+             JOIN activity a USING(sequence)
+             JOIN activity_related r ON r.sequence=a.sequence AND r.issue_id=?",
+                [peer.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+        if settle_dependent {
+            assert_eq!((primary, related), (None, Some(run.clone())));
+        } else {
+            assert_eq!((primary, related), (Some(run.clone()), None));
+        }
+        super::project_graph::verify(&store.db)?;
+
+        // Adding a second reference to the real settled run does not disturb
+        // the inverse settlement witness. It still cannot name another issue.
+        let tx = store.db.transaction()?;
+        if settle_dependent {
+            tx.execute(
+                "UPDATE activity SET run_id=? WHERE sequence=?",
+                params![run, sequence],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE activity_related SET run_id=? WHERE sequence=? AND issue_id=?",
+                params![run, sequence, peer.to_string()],
+            )?;
+        }
+        assert!(
+            super::project_graph::verify(&tx)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid integration issue graph audit")
+        );
+        tx.rollback()?;
+        super::project_graph::verify(&store.db)?;
+        drop(store);
+        let bundle = fixture.path().with_file_name("delegated-graph-backup");
+        let schema = schema_reference()?;
+        crate::backup::backup(&fixture.path(), &bundle, &schema)?;
+        crate::backup::verify(&bundle, &schema)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn replayed_duplicate_and_create_leave_expiry_to_the_next_real_write_or_tick() {
     let f = Fixture::new();
     let mut s = f.open();

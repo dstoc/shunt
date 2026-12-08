@@ -593,6 +593,8 @@ CREATE TABLE external_project_grants (
     read_workflows INTEGER NOT NULL DEFAULT 0 CHECK(read_workflows IN (0,1) AND (scope<>'revoked' OR NOT read_workflows)),
     manage_workflows INTEGER NOT NULL DEFAULT 0 CHECK(manage_workflows IN (0,1) AND (scope<>'revoked' OR NOT manage_workflows)),
     manage_routing_policy INTEGER NOT NULL DEFAULT 0 CHECK(manage_routing_policy IN (0,1) AND (scope<>'revoked' OR NOT manage_routing_policy)),
+    edit_issue_relations INTEGER NOT NULL DEFAULT 0 CHECK(edit_issue_relations IN (0,1) AND (scope<>'revoked' OR NOT edit_issue_relations)),
+    park_issue INTEGER NOT NULL DEFAULT 0 CHECK(park_issue IN (0,1) AND (scope<>'revoked' OR NOT park_issue)),
     PRIMARY KEY(integration_id,generation)
 ) STRICT;
 
@@ -621,6 +623,17 @@ CREATE TABLE external_issue_create_audit (
 
 -- A metadata edit uses a project capability, not a route. The activity
 -- records the credential; this binds it to the exact grant used by the edit.
+-- Store explicitly supplied endpoints separately from derived related activity.
+CREATE TABLE external_issue_graph_audit (
+    sequence INTEGER PRIMARY KEY REFERENCES activity(sequence),
+    grant_id TEXT NOT NULL REFERENCES external_project_grants(grant_id),
+    blocker_issue TEXT REFERENCES issues(id),
+    old_target TEXT REFERENCES issues(id),
+    new_target TEXT REFERENCES issues(id),
+    revoked_claim TEXT UNIQUE REFERENCES claims(id),
+    CHECK(old_target IS NULL OR new_target IS NULL OR old_target<>new_target)
+) STRICT;
+
 CREATE TABLE external_issue_metadata_audit (
     sequence INTEGER PRIMARY KEY REFERENCES activity(sequence),
     grant_id TEXT NOT NULL REFERENCES external_project_grants(grant_id)

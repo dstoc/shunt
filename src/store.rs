@@ -34,6 +34,7 @@ mod opaque_cursor;
 mod owner_project_tests;
 mod pending_cancel;
 pub(crate) mod project_archive;
+pub(crate) mod project_graph;
 pub(crate) mod project_maintenance;
 pub(crate) mod project_pause;
 mod project_registry;
@@ -108,7 +109,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 const RUNNER_ID: &str = "11111111-1111-4111-8111-111111111111";
-pub(crate) const SCHEMA_VERSION: u32 = 86;
+pub(crate) const SCHEMA_VERSION: u32 = 87;
 
 #[cfg(test)]
 enum RunAccess {

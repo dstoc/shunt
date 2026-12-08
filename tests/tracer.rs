@@ -40,6 +40,8 @@ mod integration_grant;
 mod integration_instance_config;
 #[path = "tracer/integration_issue_create.rs"]
 mod integration_issue_create;
+#[path = "tracer/integration_issue_graph.rs"]
+mod integration_issue_graph;
 #[path = "tracer/integration_issue_metadata.rs"]
 mod integration_issue_metadata;
 #[path = "tracer/integration_key.rs"]
