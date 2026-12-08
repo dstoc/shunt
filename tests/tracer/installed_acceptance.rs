@@ -370,6 +370,80 @@ impl NamedAcceptance {
     }
 }
 
+// Exercise the Starter project without adding a workflow, repository or state-pair setting.
+#[test]
+fn first_issue_requires_an_explicit_route_pair_and_completes_on_the_local_runner() {
+    use super::deployment::{NamedInstance, success};
+
+    let root = TempDir::new().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let runner_file = root.path().join("runner.key");
+    success(
+        instance
+            .cli()
+            .args(["runner", "register", "local", "--key-file"])
+            .arg(&runner_file),
+    );
+    let key = fs::read_to_string(runner_file).unwrap();
+
+    instance.set_policy(
+        1,
+        r#"package shunt.routing
+destination := {"kind":"agent"}"#,
+    );
+    let issue = instance.issue(&["create", "--title", "Try a local runner"]);
+    let id = issue["issue_id"].as_str().unwrap();
+    wait_until_named("bare agent route to be held", || {
+        instance.issue(&["show", id])["route"] == json!({"kind":"held","reason":"invalid"})
+    });
+    assert_no_offer(instance.availability(key.trim(), Duration::from_millis(250)));
+
+    instance.set_policy(
+        2,
+        r#"package shunt.routing
+destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]}"#,
+    );
+    let command = r#"
+        cat >/dev/null
+        candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)')
+        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+        actions=$("$SHUNT_AGENT_CLI" issue actions "$1")
+        "$SHUNT_AGENT_CLI" issue transition "$1" complete \
+          --base-version "$(printf '%s' "$actions" | jq -er .version)" \
+          --workflow-revision "$(printf '%s' "$actions" | jq -er .workflow_revision)"
+        "#;
+    let _runner = Process(
+        instance
+            .runner(&instance.origin)
+            .env("SHUNT_API_KEY", key.trim())
+            .args(["--", "/bin/sh", "-ec", command, "sh", id])
+            .spawn()
+            .unwrap(),
+    );
+    wait_until_named("first issue claim, settlement and verified stop", || {
+        let issue = instance.issue(&["show", id]);
+        let Some(run) = issue["recent_claims"][0]["run_id"].as_str() else {
+            return false;
+        };
+        let history = success(instance.instance_cli().args(["agent", "history", run]));
+        if history["phase"] != "settled" || history["stop_pending"] != false {
+            return false;
+        }
+        let settled_issue = instance.issue(&["show", id]);
+        assert_eq!(
+            settled_issue["workflow_state"],
+            WorkflowStateId::DONE.as_str()
+        );
+        assert_eq!(history["model"], "local-command");
+        assert_eq!(history["effort"], "fixed");
+        assert_eq!(history["claims"][0]["issue_id"], id);
+        assert_eq!(history["claims"][0]["outcome"], "transitioned");
+        assert_eq!(history["settlement"]["outcome"], "progress");
+        assert_eq!(history["settlement"]["process"]["code"], 0);
+        true
+    });
+}
+
 #[test]
 #[ignore = "operator release check using SHUNT_ACCEPTANCE_BIN"]
 fn installed_command_acceptance() {
