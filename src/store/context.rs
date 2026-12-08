@@ -298,15 +298,39 @@ pub(crate) fn get_context_item(
     item_id: Uuid,
     revision: Option<i64>,
 ) -> Result<ContextItemRecord> {
-    get_context_item_scoped(db, item_id, revision, None, true)
+    get_context_item_scoped(db, item_id, revision, None)
+}
+
+#[derive(Clone, Copy)]
+struct ReadScope<'a> {
+    project: Option<&'a str>,
+    include_shared: bool,
+}
+
+impl<'a> ReadScope<'a> {
+    const SHARED: Self = Self {
+        project: None,
+        include_shared: true,
+    };
+
+    fn project(project: &'a str, include_shared: bool) -> Self {
+        Self {
+            project: Some(project),
+            include_shared,
+        }
+    }
+
+    fn cursor_scope(self) -> &'a str {
+        // Cannot be a project ID.
+        self.project.unwrap_or("@shared")
+    }
 }
 
 fn get_context_item_scoped(
     db: &Connection,
     item_id: Uuid,
     revision: Option<i64>,
-    project: Option<&str>,
-    include_shared: bool,
+    scope: Option<ReadScope<'_>>,
 ) -> Result<ContextItemRecord> {
     validate_uuid(item_id, "invalid context item ID").map_err(Error::Invalid)?;
     if revision.is_some_and(|rev| rev < 1) {
@@ -330,8 +354,14 @@ fn get_context_item_scoped(
              JOIN context_item_versions v ON v.item_id = i.id
              WHERE i.id = ?1 AND v.revision = coalesce(?2, (
                  SELECT max(revision) FROM context_item_versions WHERE item_id=?1
-             )) AND (?3 IS NULL OR (v.project_id IS NULL AND ?4) OR v.project_id=?3)",
-            params![canonical_uuid(item_id), revision, project, include_shared],
+             )) AND (?5 OR (v.project_id IS NULL AND ?4) OR v.project_id=?3)",
+            params![
+                canonical_uuid(item_id),
+                revision,
+                scope.and_then(|s| s.project),
+                scope.is_some_and(|s| s.include_shared),
+                scope.is_none(),
+            ],
             |row| {
                 Ok(Row {
                     kind: row.get(0)?,

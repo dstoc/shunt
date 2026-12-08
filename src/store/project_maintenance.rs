@@ -1,7 +1,7 @@
 //! Authority for project context and journals, independent of issue routing.
 use super::*;
 use crate::integration_grant::Capability as IntegrationCapability;
-use external_project_grants::{GrantObservation, ProjectGrant};
+use external_project_grants::ProjectGrant;
 
 #[derive(Clone, Copy)]
 pub(super) enum Capability {
@@ -10,16 +10,93 @@ pub(super) enum Capability {
 }
 
 impl Capability {
-    fn granted(self, grant: &GrantObservation) -> bool {
+    fn manage(self) -> IntegrationCapability {
         match self {
-            Self::Context => grant
-                .capabilities
-                .contains(&IntegrationCapability::ManageContext),
-            Self::Journal => grant
-                .capabilities
-                .contains(&IntegrationCapability::ManageJournals),
+            Self::Context => IntegrationCapability::ManageContext,
+            Self::Journal => IntegrationCapability::ManageJournals,
         }
     }
+
+    fn read(self) -> IntegrationCapability {
+        match self {
+            Self::Context => IntegrationCapability::ReadContext,
+            Self::Journal => IntegrationCapability::ReadJournals,
+        }
+    }
+}
+
+enum ProjectAuthority {
+    Member(String),
+    Integration(ProjectGrant),
+}
+
+// This checks the credential and scope, not a capability. A caller must
+// finish its own read or write authority check in this same transaction.
+fn project_authority(
+    db: &Connection,
+    keys: &Keys,
+    key: &str,
+    project: Option<&str>,
+) -> Result<ProjectAuthority> {
+    match execution_access::direct_principal(db, keys, key) {
+        Ok(principal) => {
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",
+                [project.unwrap_or(agent_work::PROJECT)],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(Error::Missing);
+            }
+            return Ok(ProjectAuthority::Member(principal.id().into()));
+        }
+        Err(Error::Unauthorized) => {}
+        Err(error) => return Err(error),
+    }
+    let project = project.ok_or(Error::Unauthorized)?;
+    let principal = integration_keys::authorize(db, keys, integration_keys::Proof::Bearer(key))?;
+    let grant = external_project_grants::project_grant_for(db, principal, project)?
+        .ok_or(Error::Unauthorized)?;
+    Ok(ProjectAuthority::Integration(grant))
+}
+
+/// True for members, whose ordinary project context view also includes
+/// shared context. A project-scoped integration read never includes it.
+pub(super) fn authorize_project_read(
+    db: &Connection,
+    keys: &Keys,
+    key: &str,
+    project: Option<&str>,
+    capability: Capability,
+) -> Result<bool> {
+    match project_authority(db, keys, key, project)? {
+        ProjectAuthority::Member(_) => Ok(true),
+        ProjectAuthority::Integration(grant)
+            if grant.grant.capabilities.contains(&capability.manage())
+                || grant.grant.capabilities.contains(&capability.read()) =>
+        {
+            Ok(false)
+        }
+        ProjectAuthority::Integration(_) => Err(Error::Unauthorized),
+    }
+}
+
+pub(super) fn authorize_shared_context_read(
+    tx: &Transaction<'_>,
+    keys: &Keys,
+    key: &str,
+) -> Result<()> {
+    if crate::api_key::Kind::of(key) == Some(crate::api_key::Kind::Integration) {
+        external_project_grants::read_grant(
+            tx,
+            keys,
+            key,
+            IntegrationCapability::ReadSharedContext,
+        )?;
+    } else {
+        execution_access::direct_principal(tx, keys, key)?;
+    }
+    Ok(())
 }
 
 pub(super) struct Maintainer {
@@ -35,38 +112,21 @@ impl Maintainer {
         project: Option<&str>,
         capability: Capability,
     ) -> Result<Self> {
-        match execution_access::direct_principal(db, keys, key) {
-            Ok(principal) => {
-                let exists: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",
-                    [project.unwrap_or(agent_work::PROJECT)],
-                    |row| row.get(0),
-                )?;
-                if !exists {
-                    return Err(Error::Missing);
-                }
-                return Ok(Self {
-                    actor: principal.id().into(),
-                    grant: None,
-                });
+        match project_authority(db, keys, key, project)? {
+            ProjectAuthority::Member(actor) => Ok(Self { actor, grant: None }),
+            ProjectAuthority::Integration(grant)
+                if grant.grant.capabilities.contains(&capability.manage()) =>
+            {
+                let name = integration_keys::actor_name(db, grant.principal.integration)?;
+                Ok(Self {
+                    actor: format!("external:{name}"),
+                    grant: Some(grant),
+                })
             }
-            Err(Error::Unauthorized) => {}
-            Err(error) => return Err(error),
+            ProjectAuthority::Integration(_) => Err(Error::Unauthorized),
         }
-        let project = project.ok_or(Error::Unauthorized)?;
-        let principal =
-            integration_keys::authorize(db, keys, integration_keys::Proof::Bearer(key))?;
-        let grant = external_project_grants::project_grant_for(db, principal, project)?
-            .filter(|grant| capability.granted(&grant.grant))
-            .ok_or(Error::Unauthorized)?;
-        // Integration names identify a permanent registry row. Neither direct
-        // user IDs nor run UUIDs can contain this namespace separator.
-        let name = integration_keys::actor_name(db, principal.integration)?;
-        Ok(Self {
-            actor: format!("external:{name}"),
-            grant: Some(grant),
-        })
     }
+
     pub(super) fn actor(&self) -> &str {
         &self.actor
     }
