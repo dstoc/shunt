@@ -46,11 +46,15 @@ An integration with a current project grant can follow its routed issues with Se
 
 Start without a resume ID to receive a snapshot. Apply the whole snapshot before saving its event ID. On reconnect, send the saved opaque ID as `Last-Event-ID`. Apply each subsequent frame before advancing that position. A large snapshot can be refused rather than truncated. Reconnect from a fresh snapshot after a grant replacement or restore. Withdrawal or a restore hold closes the stream; a frame already in transit may still arrive. Queue membership does not authorize a transition by itself; inspect the [current actions and evidence](issues-and-workflows.md#inspect-and-take-a-workflow-action).
 
-For the instance’s `default` project, integrations can also use this CLI feed:
+## Use the CLI as an integration
 
 ```sh
-shunt --instance work issue watch --queue --snapshot
-shunt --instance work issue watch "$issue_uuid" --snapshot
+shunt --project work/ops issue watch --queue --snapshot
+shunt issue watch work/ops/42 --snapshot
 ```
 
-This feed uses numeric checkpoints and can filter by workflow state UUID. Starting from a snapshot, apply each `entered` or `updated` event and remove an issue on `exited`. Save the queue and its checkpoint together. Replay without a snapshot includes only history visible to the current credential and grant; it may omit issues already in the queue when the grant began. A queue event ID is the combination of sequence and issue UUID.
+Select one granted project per watch. To watch by UUID or bare issue number, select the project with `--project INSTANCE/PROJECT` or `SHUNT_PROJECT`. A single-issue watch opens only while the issue is routed to the integration and closes if it loses that route or project access. Use the queue watch to see issues enter or leave.
+
+The first line is a `snapshot` with `issues` for a queue or `issue` for a single issue. Later lines are `page` objects with an `events` list. Add or update an issue on `entered` or `updated`; remove it on `exited`. After applying a whole line, save its opaque `through` token together with local state. Resume with `--after TOKEN` and the same project and target. Start without `--after` for a fresh snapshot after a grant change, key rotation, or restore. Loss of access closes the watch quietly. If the stream fails while reading, resume from the last processed token.
+
+The integration watch does not accept state, kind, or time filters, or numeric checkpoints. To narrow a feed, apply your own filters after processing each complete page, or follow one currently routed issue instead of the whole queue.

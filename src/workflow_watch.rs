@@ -1,17 +1,19 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 
+use crate::store::actor_activity::{
+    QUALIFIED_RESUME_TOKEN_LEN, QualifiedActorEvent, QualifiedActorIssue,
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::Args;
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde::Serialize;
 use serde_json::Value;
-use shunt::activity::ACTOR_SNAPSHOT_LIMIT_CONFLICT;
 use uuid::Uuid;
 
 use crate::{
     client::Api,
-    issue_reference::{ConfiguredProject, IssueReference, RunIssueScope},
+    issue_reference::{self, ConfiguredProject, IssueReference, RunIssueScope},
 };
 
 // The server sends one JSON object per SSE frame. Bound the read even if a
@@ -20,12 +22,35 @@ const MAX_LINE: u64 = 64 * 1024;
 // Two 8 KiB text fields can expand sixfold when JSON escapes control bytes.
 const MAX_RUN_LINE: u64 = 128 * 1024;
 
+const MAX_QUALIFIED_LINE: u64 = 256 * 1024;
+
+#[allow(dead_code)] // Help describes the integration stream copied to stdout.
+#[derive(Serialize, ts_rs::TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum IntegrationWatchFrame {
+    #[serde(rename = "snapshot")]
+    QueueSnapshot {
+        issues: Vec<QualifiedActorIssue>,
+        through: String,
+    },
+    #[serde(rename = "snapshot")]
+    IssueSnapshot {
+        issue: QualifiedActorIssue,
+        through: String,
+    },
+    Page {
+        events: Vec<QualifiedActorEvent>,
+        more: bool,
+        through: String,
+    },
+}
+
 #[derive(Args)]
 pub(crate) struct IssueWatch {
     /// Issue UUID, instance/project/number, or bare number in scope.
     #[arg(required_unless_present = "queue", conflicts_with = "queue")]
     issue: Option<IssueReference>,
-    /// Follow the external actor’s assigned states in the default project.
+    /// Follow issues routed to this integration in the selected project.
     #[arg(long)]
     queue: bool,
     /// Print the current issue before following changes.
@@ -89,7 +114,6 @@ impl IssueWatch {
                         after: self.after.as_deref(),
                     }),
             ),
-            false,
             MAX_RUN_LINE,
         )
     }
@@ -118,16 +142,49 @@ impl IssueWatch {
         self.open_instance_watch(api, key, &path)
     }
 
-    pub(crate) fn run_for_integration(&self, api: &Api, key: &str) -> Result<()> {
+    pub(crate) fn run_for_integration(
+        &self,
+        api: &Api,
+        key: &str,
+        selected: Option<&str>,
+    ) -> Result<()> {
+        ensure!(
+            self.filters == IssueFilters::default(),
+            "state, kind, and time filters are not supported on integration watches"
+        );
+        ensure!(
+            !self.snapshot || self.after.is_none(),
+            "resume with --after TOKEN without --snapshot"
+        );
+        ensure!(
+            self.after.as_deref() != Some("0"),
+            "use a fresh snapshot or resume with an opaque checkpoint"
+        );
         let path = if self.queue {
-            "/v1/activity".to_owned()
+            let project = issue_reference::selected_project(selected)?;
+            issue_reference::project_path(&project, |project| {
+                format!("/v1/projects/{project}/activity")
+            })?
         } else {
-            let IssueReference::Id(id) = self.single_issue()? else {
-                anyhow::bail!("integration issue watch requires an issue UUID");
-            };
-            format!("/v1/issues/{id}/activity")
+            let (issue, project) =
+                issue_reference::selected_issue_project(self.single_issue()?, selected)?;
+            issue_reference::project_path(&project, |project| {
+                format!("/v1/projects/{project}/issues/{issue}/activity")
+            })?
         };
-        self.open_instance_watch(api, key, &path)
+        let mut request = api.get(&path, key);
+        if let Some(token) = &self.after {
+            request = request.header("last-event-id", token);
+        }
+        let response = stream_response(request).map_err(|error| {
+            error.context("Open without --after for a fresh snapshot; resume with a checkpoint from the same project and watch target")
+        })?;
+        copy_watch_frames(
+            BufReader::new(response),
+            io::stdout().lock(),
+            MAX_QUALIFIED_LINE,
+            true,
+        )
     }
 
     fn single_issue(&self) -> Result<&IssueReference> {
@@ -150,30 +207,47 @@ impl IssueWatch {
                     after,
                 })
                 .query(&self.filters),
-            self.queue && self.snapshot,
             MAX_LINE,
         )
     }
 }
 
-fn open_watch(
+fn open_watch(request: reqwest::blocking::RequestBuilder, line_limit: u64) -> Result<()> {
+    copy_frames(
+        BufReader::new(stream_response(request)?),
+        io::stdout().lock(),
+        line_limit,
+    )
+}
+
+fn stream_response(
     request: reqwest::blocking::RequestBuilder,
-    queue_snapshot: bool,
-    line_limit: u64,
-) -> Result<()> {
+) -> Result<reqwest::blocking::Response> {
     let response = request
         .header(ACCEPT, "text/event-stream")
         .send()
         .map_err(|_| anyhow::anyhow!("could not open activity stream"))?;
     let status = response.status();
     if !status.is_success() {
-        let rejection = anyhow!("Shunt activity request rejected (HTTP {})", status.as_u16());
-        if queue_snapshot && status == StatusCode::CONFLICT && is_actor_snapshot_limit(response) {
-            return Err(rejection.context(
-                "The actor queue exceeds the snapshot limit. Retry with `--snapshot --state STATE_UUID` to establish a smaller queue. `shunt --instance INSTANCE issue watch --queue --after 0` replays only visible history and may omit already-routed issues.",
-            ));
+        let status_code = status.as_u16();
+        if status == StatusCode::CONFLICT {
+            // The qualified queue refuses large snapshots rather than truncating.
+            let mut reason = String::new();
+            let _ = response.take(256).read_to_string(&mut reason);
+            if matches!(
+                reason.as_str(),
+                "qualified actor snapshot exceeds 8192 project and grant route candidates"
+                    | "qualified actor snapshot exceeds 1024 matching issues"
+                    | "qualified activity frame exceeds its byte limit"
+            ) {
+                return Err(anyhow!(
+                    "Shunt activity request rejected (HTTP {status_code}): queue snapshot exceeds its limit"
+                ));
+            }
         }
-        return Err(rejection);
+        return Err(anyhow!(
+            "Shunt activity request rejected (HTTP {status_code})"
+        ));
     }
     ensure!(
         response
@@ -183,20 +257,20 @@ fn open_watch(
             .is_some_and(|value| value.split(';').next() == Some("text/event-stream")),
         "expected a Shunt activity stream"
     );
-    copy_frames(BufReader::new(response), io::stdout().lock(), line_limit)
+    Ok(response)
 }
 
-fn is_actor_snapshot_limit(body: impl Read) -> bool {
-    let expected = ACTOR_SNAPSHOT_LIMIT_CONFLICT.as_bytes();
-    let mut bytes = Vec::new();
-    // Read one extra byte to reject responses that only share the known prefix.
-    body.take((expected.len() + 1) as u64)
-        .read_to_end(&mut bytes)
-        .is_ok()
-        && bytes == expected
+fn copy_frames(input: impl BufRead, output: impl Write, line_limit: u64) -> Result<()> {
+    copy_watch_frames(input, output, line_limit, false)
 }
 
-fn copy_frames(mut input: impl BufRead, mut output: impl Write, line_limit: u64) -> Result<()> {
+fn copy_watch_frames(
+    mut input: impl BufRead,
+    mut output: impl Write,
+    line_limit: u64,
+    qualified: bool,
+) -> Result<()> {
+    let mut token = None;
     let mut line = String::new();
     let mut pending = None;
     loop {
@@ -207,7 +281,10 @@ fn copy_frames(mut input: impl BufRead, mut output: impl Write, line_limit: u64)
             .read_line(&mut line)
             .context("activity stream interrupted")?;
         if count == 0 {
-            ensure!(pending.is_none(), "incomplete activity frame");
+            ensure!(
+                pending.is_none() && token.is_none(),
+                "incomplete activity frame"
+            );
             return Ok(());
         }
         ensure!(
@@ -222,12 +299,32 @@ fn copy_frames(mut input: impl BufRead, mut output: impl Write, line_limit: u64)
                 .map_err(|_| anyhow::anyhow!("invalid activity frame JSON"))?;
             ensure!(message.is_object(), "expected an activity object");
             pending = Some(message);
-        } else if line.is_empty()
-            && let Some(message) = pending.take()
-        {
-            serde_json::to_writer(&mut output, &message)?;
-            output.write_all(b"\n")?;
-            output.flush()?;
+        } else if qualified && let Some(id) = line.strip_prefix("id:") {
+            let id = id.strip_prefix(' ').unwrap_or(id);
+            ensure!(
+                id.len() == QUALIFIED_RESUME_TOKEN_LEN
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    && token.is_none(),
+                "invalid activity checkpoint"
+            );
+            token = Some(id.to_owned());
+        } else if line.is_empty() {
+            if let Some(mut message) = pending.take() {
+                if qualified {
+                    let checkpoint = token.take().context("missing activity checkpoint")?;
+                    message
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("through".into(), Value::String(checkpoint));
+                }
+                serde_json::to_writer(&mut output, &message)?;
+                output.write_all(b"\n")?;
+                output.flush()?;
+            } else {
+                ensure!(token.is_none(), "missing activity frame");
+            }
         }
     }
 }
@@ -237,13 +334,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snapshot_limit_matches_only_the_exact_bounded_conflict() {
-        let reason = ACTOR_SNAPSHOT_LIMIT_CONFLICT.as_bytes();
-        assert!(is_actor_snapshot_limit(reason));
-        assert!(!is_actor_snapshot_limit(&b"unrecognized conflict"[..]));
-        assert!(!is_actor_snapshot_limit(
-            reason.chain(std::io::repeat(b'x'))
-        ));
+    fn qualified_checkpoint_is_emitted_only_with_a_complete_frame() {
+        let token = "x".repeat(QUALIFIED_RESUME_TOKEN_LEN);
+        let data = format!(
+            r#"{{"type":"snapshot","issues":["{}"]}}"#,
+            "x".repeat(70 * 1024)
+        );
+        for (frame, expected) in [
+            (format!("id: {token}\ndata: {data}\n\n"), true),
+            (format!("id: {token}\ndata: {data}\n"), false),
+            (format!("data: {data}\n\n"), false),
+        ] {
+            let mut output = Vec::new();
+            assert_eq!(
+                copy_watch_frames(frame.as_bytes(), &mut output, MAX_QUALIFIED_LINE, true).is_ok(),
+                expected
+            );
+            if expected {
+                let decoded: Value = serde_json::from_slice(&output).unwrap();
+                assert_eq!(decoded["through"], token);
+            } else {
+                assert!(output.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_qualified_page_leaves_the_previous_checkpoint_reusable() {
+        let old = "x".repeat(QUALIFIED_RESUME_TOKEN_LEN);
+        let new = "y".repeat(QUALIFIED_RESUME_TOKEN_LEN);
+        let previous = format!("id: {old}\ndata: {{\"type\":\"snapshot\",\"issues\":[]}}\n\n");
+        let partial = format!("id: {new}\ndata: {{\"type\":\"page\",\"events\":[]}}\n");
+        let interrupted = std::io::BufReader::new(
+            previous
+                .as_bytes()
+                .chain(partial.as_bytes())
+                .chain(ErrorReader),
+        );
+        let mut stdout = Vec::new();
+        assert!(copy_watch_frames(interrupted, &mut stdout, MAX_QUALIFIED_LINE, true).is_err());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout).unwrap(),
+            serde_json::json!({"type":"snapshot","issues":[],"through":old})
+        );
+    }
+
+    struct ErrorReader;
+    impl std::io::Read for ErrorReader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("transport lost"))
+        }
     }
 
     #[test]

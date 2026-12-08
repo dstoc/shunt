@@ -28,6 +28,7 @@ pub(crate) struct QualifiedActorPosition {
     grant_id: Uuid,
     principal: integration_keys::Principal,
     snapshot: i64,
+    issue: Option<Uuid>,
     last: Option<QualifiedEventKey>,
 }
 
@@ -43,7 +44,7 @@ pub(crate) struct QualifiedActorPage {
     pub more: bool,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 pub(crate) struct QualifiedActorEvent {
     pub issue_id: Uuid,
     pub membership: Membership,
@@ -52,7 +53,7 @@ pub(crate) struct QualifiedActorEvent {
     pub issue_version: i64,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 pub(crate) struct QualifiedActorIssue {
     pub issue_id: Uuid,
     pub workflow_revision: u32,
@@ -182,6 +183,30 @@ const QUALIFIED_PAGE_SQL: &str = "
     LEFT JOIN activity a ON NOT k.related AND a.sequence=k.sequence
     LEFT JOIN activity_related r ON k.related AND (r.issue_id,r.sequence)=(k.issue_id,k.sequence)
     ORDER BY k.sequence,k.related,k.issue_id";
+
+// One subject already protected by the live grant and current route. Seek
+// its projected rows directly rather than scanning another issue's events.
+const QUALIFIED_ISSUE_PAGE_SQL: &str = "
+    WITH candidates AS MATERIALIZED (
+        SELECT x.sequence, x.related, x.issue_id
+          FROM actor_route_activity x INDEXED BY actor_route_activity_subject
+          LEFT JOIN activity a ON x.related=0 AND a.sequence=x.sequence
+         WHERE x.issue_id=?1 AND x.sequence>=?2
+           AND (x.sequence,x.related)>(?2,?3)
+           AND x.project_id=?4 AND x.grant_id=?5
+           AND (x.related=1 OR a.kind<>'issue_transitioned')
+         ORDER BY x.sequence,x.related LIMIT ?6
+    )
+    SELECT k.sequence,k.related,k.issue_id,
+           CASE a.kind WHEN 'route_entered' THEN 1 WHEN 'route_exited' THEN 2 ELSE 0 END,
+           coalesce(a.definition_revision,r.definition_revision),
+           CASE WHEN octet_length(coalesce(a.workflow_state,r.workflow_state))=36
+                THEN coalesce(a.workflow_state,r.workflow_state) END,
+           coalesce(a.issue_version,r.issue_version)
+    FROM candidates k
+    LEFT JOIN activity a ON NOT k.related AND (a.issue_id,a.sequence)=(k.issue_id,k.sequence)
+    LEFT JOIN activity_related r ON k.related AND (r.issue_id,r.sequence)=(k.issue_id,k.sequence)
+    ORDER BY k.sequence,k.related";
 
 fn qualified_uuid(row: &rusqlite::Row<'_>, index: usize) -> Result<Uuid> {
     row.get::<_, Option<String>>(index)?
@@ -325,10 +350,76 @@ impl Store {
                 grant_id,
                 principal: scope.principal,
                 snapshot: high_water,
+                issue: None,
                 last: None,
             },
             issues,
         })
+    }
+
+    pub(crate) fn qualified_actor_issue_snapshot(
+        &mut self,
+        key: &str,
+        actor: &str,
+        project: &str,
+        issue: Uuid,
+    ) -> Result<(QualifiedActorPosition, QualifiedActorIssue)> {
+        let tx = self.db.transaction()?;
+        let scope = external_project_grants::explicit_grant(&tx, &self.keys, key, actor, project)?
+            .ok_or(Error::Unauthorized)?;
+        let grant_id = scope.grant.grant_id;
+        let id = issue.to_string();
+        transitions::current_integration_route(&tx, issue, project, actor, grant_id)?;
+        let (workflow_revision, state, state_entry_version, version) = tx.query_row(
+            "SELECT revision,workflow_state,state_entry_version,version
+               FROM actor_route_projection WHERE issue_id=?1 AND grant_id=?2 AND project_id=?3",
+            params![id, grant_id.to_string(), project],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                ))
+            },
+        )?;
+        let workflow_state =
+            shunt::context::parse_canonical_uuid(&state).ok_or(Error::InvalidActivity)?;
+        let snapshot = activity::high_water(&tx)?;
+        tx.commit()?;
+        Ok((
+            QualifiedActorPosition {
+                project: project.to_owned(),
+                grant_id,
+                principal: scope.principal,
+                snapshot,
+                issue: Some(issue),
+                last: None,
+            },
+            QualifiedActorIssue {
+                issue_id: issue,
+                workflow_revision,
+                workflow_state,
+                state_entry_version,
+                version,
+            },
+        ))
+    }
+
+    pub(crate) fn resolve_qualified_actor_issue_watch(
+        &mut self,
+        key: &str,
+        actor: &str,
+        project: &str,
+        reference: &str,
+    ) -> Result<Uuid> {
+        let tx = self.db.transaction()?;
+        let scope = external_project_grants::explicit_grant(&tx, &self.keys, key, actor, project)?
+            .ok_or(Error::Unauthorized)?;
+        let issue = transitions::resolve_integration_issue(&tx, project, reference)?;
+        transitions::current_integration_route(&tx, issue, project, actor, scope.grant.grant_id)?;
+        tx.commit()?;
+        Ok(issue)
     }
 
     pub(crate) fn qualified_actor_replay(
@@ -355,6 +446,15 @@ impl Store {
             return Err(Error::InvalidActivity);
         }
 
+        if let Some(issue) = position.issue {
+            transitions::current_integration_route(
+                &tx,
+                issue,
+                project,
+                actor,
+                scope.grant.grant_id,
+            )?;
+        }
         let mut page = QualifiedActorPage {
             events: Vec::with_capacity(PAGE_LIMIT),
             position: position.clone(),
@@ -374,18 +474,31 @@ impl Store {
             .map(|last| last.sequence)
             .or_else(|| position.snapshot.checked_add(1))
         {
-            let mut query = tx.prepare(QUALIFIED_PAGE_SQL)?;
-            let mut rows = query.query(params![
-                project,
-                position.grant_id.to_string(),
-                primary_sequence,
-                related_sequence,
-                related_after
-                    .map(|issue| issue.to_string())
-                    .unwrap_or_default(),
-                related_after.is_some(),
-                PAGE_LIMIT + 1,
-            ])?;
+            let mut query;
+            let mut rows = if let Some(issue) = position.issue {
+                query = tx.prepare(QUALIFIED_ISSUE_PAGE_SQL)?;
+                query.query(params![
+                    issue.to_string(),
+                    primary_sequence,
+                    position.last.is_none() || related_after.is_some(),
+                    project,
+                    position.grant_id.to_string(),
+                    PAGE_LIMIT + 1,
+                ])?
+            } else {
+                query = tx.prepare(QUALIFIED_PAGE_SQL)?;
+                query.query(params![
+                    project,
+                    position.grant_id.to_string(),
+                    primary_sequence,
+                    related_sequence,
+                    related_after
+                        .map(|issue| issue.to_string())
+                        .unwrap_or_default(),
+                    related_after.is_some(),
+                    PAGE_LIMIT + 1,
+                ])?
+            };
             while let Some(row) = rows.next()? {
                 if page.events.len() == PAGE_LIMIT {
                     page.more = true;

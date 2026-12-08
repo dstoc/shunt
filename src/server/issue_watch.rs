@@ -1,4 +1,4 @@
-//! One project-qualified issue route for direct readers and admitted runs.
+//! One project-qualified issue route for members, integrations, and admitted runs.
 
 use super::*;
 use crate::store::{
@@ -18,6 +18,7 @@ const IDLE_CHECK: Duration = Duration::from_millis(250);
 struct Slots {
     run: Arc<Semaphore>,
     direct: Arc<Semaphore>,
+    integration: Arc<Semaphore>,
 }
 
 pub(super) fn routes() -> Router<App> {
@@ -26,6 +27,7 @@ pub(super) fn routes() -> Router<App> {
         get(subscribe).layer(Extension(Slots {
             run: Arc::new(Semaphore::new(STREAM_LIMIT)),
             direct: Arc::new(Semaphore::new(STREAM_LIMIT)),
+            integration: Arc::new(Semaphore::new(STREAM_LIMIT)),
         })),
     )
 }
@@ -92,22 +94,39 @@ async fn subscribe(
     uri: Uri,
 ) -> Result<Response, ApiError> {
     let key = bearer(&headers);
+    if let Ok(key) = &key
+        && crate::api_key::Kind::of(key) == Some(crate::api_key::Kind::Integration)
+    {
+        let Ok(permit) = slots.integration.try_acquire_owned() else {
+            return Ok((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "integration issue watch limit reached",
+            )
+                .into_response());
+        };
+        return super::qualified_activity::subscribe_issue(
+            app,
+            key.clone(),
+            project,
+            issue,
+            uri,
+            headers,
+            permit,
+        )
+        .await;
+    }
     let Query(options) = match Query::<Options>::try_from_uri(&uri) {
         Ok(run) => run,
         Err(run_error) => {
             // Credential shape only preserves the original parser for run,
-            // runner and integration requests. The store authenticates
-            // direct readers before resolving a project or issue.
+            // and runner requests. The store authenticates all callers
+            // before resolving a project or issue.
             let Ok(key) = key else {
                 return Ok(run_error.into_response());
             };
             if matches!(
                 crate::api_key::Kind::of(&key),
-                Some(
-                    crate::api_key::Kind::Run
-                        | crate::api_key::Kind::Runner
-                        | crate::api_key::Kind::Integration
-                )
+                Some(crate::api_key::Kind::Run | crate::api_key::Kind::Runner)
             ) {
                 return Ok(run_error.into_response());
             }

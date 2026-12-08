@@ -1456,7 +1456,7 @@ fn nested_help_describes_operands_without_key_instructions() {
         (
             "she",
             &["issue", "watch"],
-            &["NDJSON Output", "type WatchFrame"],
+            &["NDJSON Output", "type IntegrationWatchFrame"],
         ),
         (
             "shn",
@@ -1912,32 +1912,28 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         for text in [
             "NDJSON Output",
             "Each stdout line is one frame.",
-            "ISSUE emits IssueActivity events.",
-            "--queue emits ActorEvent events for the selected instance’s default project.",
-            "type WatchFrame =",
-            "issue: WorkflowView",
-            "issues: Array<ActorIssue>",
-            "type WatchEvent = IssueActivity | ActorEvent;",
-            r#"{ "membership": "exited", sequence: number, issue_id: string, }"#,
-            r#"{ "type": "checkpoint", phase: Phase, through: number, }"#,
+            "Select a project for --queue",
+            "type IntegrationWatchFrame =",
+            "issue: QualifiedActorIssue",
+            "issues: Array<QualifiedActorIssue>",
+            "events: Array<QualifiedActorEvent>",
+            "through: string",
         ] {
             assert!(watch.contains(text), "{text} in {watch}");
         }
-        assert_workflow_declarations(
-            &watch,
-            "WatchFrame",
-            &[
-                "ActorChange",
-                "ActorEvent",
-                "ActorIssue",
-                "IssueActivity",
-                "Membership",
-                "Phase",
-                "WatchEvent",
-                "WorkflowView",
-            ],
-        );
-        assert!(!watch.contains("grant_id") && !watch.contains("route_decision"));
+        for hidden in [
+            "--state",
+            "--kind",
+            "--since",
+            "--until",
+            "--history-through",
+            "sequence:",
+            "high_water:",
+            "grant_id",
+            "route_decision",
+        ] {
+            assert!(!watch.contains(hidden), "{hidden} in {watch}");
+        }
     }
     let short = help(bounded_output(render(integration, &["issue", "watch", "-h"])).await);
     assert!(!short.contains("NDJSON Output"));
@@ -3734,20 +3730,6 @@ async fn direct_issue_watch_opens_only_one_scoped_request() {
     let conflict = bounded_output(run(&["--project", "wrong"], "lab/ops/42")).await;
     assert!(!conflict.status.success());
     assert!(received.try_recv().is_err());
-    for operand in [ISSUE, "--queue"] {
-        let mut cmd = cli();
-        cmd.env("SHUNT_API_KEY", "sk-she-fixture")
-            .env("SHUNT_SERVER", &origin)
-            .env("SHUNT_PROJECT", "lab/ops")
-            .args(["issue", "watch", operand]);
-        let output = bounded_output(cmd).await;
-        assert!(!output.status.success(), "{output:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("select an instance with --instance"),
-            "{output:?}"
-        );
-        assert!(received.try_recv().is_err());
-    }
     for prefix in ["shu", "shr"] {
         let mut cmd = cli();
         cmd.env("SHUNT_API_KEY", format!("sk-{prefix}-fixture"))
@@ -3761,6 +3743,113 @@ async fn direct_issue_watch_opens_only_one_scoped_request() {
             String::from_utf8_lossy(&output.stderr).contains("watch an individual issue"),
             "{output:?}"
         );
+        assert!(received.try_recv().is_err());
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn integration_watch_uses_one_qualified_open_request() {
+    const KEY: &str = "sk-she-fixture";
+    const TOKEN: &str = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
+    const ISSUE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+            let requests = requests.clone();
+            async move {
+                assert_eq!(headers["authorization"], "Bearer sk-she-fixture");
+                assert_eq!(headers["accept"], "text/event-stream");
+                assert_eq!(headers["last-event-id"], TOKEN);
+                requests.send((method, uri)).unwrap();
+                (
+                    [("content-type", "text/event-stream")],
+                    format!(
+                        "id: {TOKEN}\ndata: {{\"type\":\"page\",\"events\":[],\"more\":false}}\n\n"
+                    ),
+                )
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let run = |args: &[&str], env: Option<&str>| {
+        let mut cli = cli();
+        cli.env("SHUNT_API_KEY", KEY).env("SHUNT_SERVER", &origin);
+        if let Some(project) = env {
+            cli.env("SHUNT_PROJECT", project);
+        }
+        cli.args(args);
+        cli
+    };
+    for (args, env, path) in [
+        (
+            &["--project", "lab/ops", "issue", "watch", "--queue"][..],
+            Some("other/other"),
+            "/instances/lab/v1/projects/ops/activity",
+        ),
+        (
+            &["issue", "watch", "--queue"][..],
+            Some("lab/ops"),
+            "/instances/lab/v1/projects/ops/activity",
+        ),
+        (
+            &["issue", "watch", "lab/ops/42"][..],
+            Some("other/other"),
+            "/instances/lab/v1/projects/ops/issues/42/activity",
+        ),
+        (
+            &["issue", "watch", "42"][..],
+            Some("lab/ops"),
+            "/instances/lab/v1/projects/ops/issues/42/activity",
+        ),
+        (
+            &["--project", "lab/ops", "issue", "watch", ISSUE][..],
+            None,
+            "/instances/lab/v1/projects/ops/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/activity",
+        ),
+    ] {
+        let mut command = run(args, env);
+        command.args(["--after", TOKEN]);
+        assert_eq!(
+            parse_report(bounded_output(command).await),
+            json!({"type":"page","events":[],"more":false,"through":TOKEN})
+        );
+        let (method, uri) = received.try_recv().unwrap();
+        assert_eq!(method, Method::GET);
+        assert_eq!(uri.path(), path);
+        assert!(uri.query().is_none());
+        assert!(received.try_recv().is_err());
+    }
+    for args in [
+        &["issue", "watch", "--queue"][..],
+        &["--instance", "lab", "issue", "watch", ISSUE][..],
+        &["issue", "watch", "42"][..],
+        &["--project", "lab/wrong", "issue", "watch", "lab/ops/42"][..],
+        &[
+            "--project",
+            "lab/ops",
+            "issue",
+            "watch",
+            "--queue",
+            "--state",
+            ISSUE,
+        ][..],
+        &["issue", "watch", "lab/ops/42", "--after", "0"][..],
+        &[
+            "issue",
+            "watch",
+            "lab/ops/42",
+            "--after",
+            TOKEN,
+            "--snapshot",
+        ][..],
+    ] {
+        let output = bounded_output(run(args, None)).await;
+        assert!(!output.status.success(), "{output:?}");
         assert!(received.try_recv().is_err());
     }
     server.abort();

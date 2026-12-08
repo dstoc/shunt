@@ -32,10 +32,10 @@ impl Store {
         {
             return Err(Error::Unauthorized);
         }
-        validate_position(&tx, &scope, position)?;
+        validate_position(&tx, &scope, actor, position)?;
         let token = seal(
             &self.keys,
-            associated_data(&scope, project, actor)?,
+            watch_associated_data(&scope, project, actor, position.issue)?,
             record(position),
         )?;
         tx.commit()?;
@@ -47,6 +47,17 @@ impl Store {
         key: &str,
         actor: &str,
         project: &str,
+        token: &str,
+    ) -> Result<QualifiedActorPosition> {
+        self.open_qualified_actor_resume_scoped(key, actor, project, None, token)
+    }
+
+    pub(crate) fn open_qualified_actor_resume_scoped(
+        &mut self,
+        key: &str,
+        actor: &str,
+        project: &str,
+        issue: Option<Uuid>,
         token: &str,
     ) -> Result<QualifiedActorPosition> {
         let tx = self.db.transaction()?;
@@ -64,12 +75,18 @@ impl Store {
         let plaintext = cipher
             .open_in_place(
                 nonce,
-                associated_data(&scope, project, actor)?,
+                watch_associated_data(&scope, project, actor, issue)?,
                 &mut envelope[HEADER_LEN..],
             )
             .map_err(|_| INVALID)?;
-        let position = decode_record(plaintext, project, scope.grant.grant_id, scope.principal)?;
-        validate_position(&tx, &scope, &position)?;
+        let position = decode_record(
+            plaintext,
+            project,
+            scope.grant.grant_id,
+            scope.principal,
+            issue,
+        )?;
+        validate_position(&tx, &scope, actor, &position)?;
         tx.commit()?;
         Ok(position)
     }
@@ -97,6 +114,22 @@ fn associated_data(scope: &ProjectGrant, project: &str, actor: &str) -> Result<A
         data.push(u8::try_from(field.len()).map_err(|_| INVALID)?);
         data.extend_from_slice(field.as_bytes());
     }
+    Ok(Aad::from(data))
+}
+
+fn watch_associated_data(
+    scope: &ProjectGrant,
+    project: &str,
+    actor: &str,
+    issue: Option<Uuid>,
+) -> Result<Aad<Vec<u8>>> {
+    let queue = associated_data(scope, project, actor)?;
+    let Some(issue) = issue else {
+        return Ok(queue);
+    };
+    let mut data = queue.as_ref().to_vec();
+    data.extend_from_slice(b"/issue/");
+    data.extend_from_slice(issue.as_bytes());
     Ok(Aad::from(data))
 }
 
@@ -141,6 +174,7 @@ fn decode_record(
     project: &str,
     grant_id: Uuid,
     principal: integration_keys::Principal,
+    watch_issue: Option<Uuid>,
 ) -> Result<QualifiedActorPosition> {
     let bytes: &[u8; RECORD_LEN] = bytes.try_into().map_err(|_| INVALID)?;
     let snapshot = i64::from_be_bytes(bytes[..8].try_into().map_err(|_| INVALID)?);
@@ -163,15 +197,26 @@ fn decode_record(
         grant_id,
         principal,
         snapshot,
+        issue: watch_issue,
         last,
     })
 }
 
 fn validate_position(
-    db: &Connection,
+    db: &Transaction<'_>,
     scope: &ProjectGrant,
+    actor: &str,
     position: &QualifiedActorPosition,
 ) -> Result<()> {
+    if let Some(issue) = position.issue {
+        transitions::current_integration_route(
+            db,
+            issue,
+            &position.project,
+            actor,
+            position.grant_id,
+        )?;
+    }
     let high_water = activity::high_water(db)?;
     if position.snapshot < scope.replay_floor || position.snapshot > high_water {
         return Err(INVALID);
@@ -184,6 +229,9 @@ fn validate_position(
     }
     let grant_id = position.grant_id.to_string();
     let exists: bool = if let Some(issue) = last.related_issue {
+        if position.issue.is_some_and(|watch| watch != issue) {
+            return Err(INVALID);
+        }
         db.query_row(
             "SELECT EXISTS(SELECT 1 FROM actor_route_activity a JOIN activity_related r
                  ON (r.issue_id,r.sequence)=(a.issue_id,a.sequence)
@@ -195,8 +243,14 @@ fn validate_position(
         db.query_row(
             "SELECT EXISTS(SELECT 1 FROM actor_route_activity a JOIN activity e
                  ON (e.issue_id,e.sequence)=(a.issue_id,a.sequence)
-                 WHERE (a.sequence,a.project_id,a.grant_id)=(?1,?2,?3) AND a.related=0)",
-            params![last.sequence, position.project, grant_id],
+                 WHERE (a.sequence,a.project_id,a.grant_id)=(?1,?2,?3) AND a.related=0
+                 AND (?4 IS NULL OR a.issue_id=?4))",
+            params![
+                last.sequence,
+                position.project,
+                grant_id,
+                position.issue.map(|issue| issue.to_string())
+            ],
             |row| row.get(0),
         )?
     };

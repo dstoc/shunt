@@ -268,9 +268,10 @@ fn watch_command(url: &str, id: &str, key: &str) -> Command {
 }
 
 fn named_watch_command(named: &deployment::NamedInstance, actor: &str, id: &str) -> Command {
-    let mut command = named.instance_cli();
+    let mut command = named.cli();
     command
         .env("SHUNT_API_KEY", actor)
+        .env("SHUNT_PROJECT", "work/default")
         .args(["issue", "watch", id])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -341,26 +342,20 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
     activation::named_observation(&named, &actor, &other);
     let (mut follower, frames) = named_watch(
         &named,
-        &actor,
+        &named.owner,
         &issue,
         &["--snapshot", "--state", WorkflowStateId::IMPLEMENT.as_str()],
     );
     let mut sse = stream_as(
         &format!(
-            "{url}/v1/issues/{issue}/activity?snapshot=true&state={}",
+            "{url}/v1/projects/default/issues/{issue}/activity?snapshot=true&state={}",
             WorkflowStateId::IMPLEMENT.as_str()
         ),
-        &actor,
+        &named.owner,
     );
     let first = next(&frames);
     assert_eq!(first, frame(&mut sse));
     assert_eq!(first["type"], "snapshot");
-    let mut expected_issue = activation::named_observation(&named, &actor, &issue);
-    expected_issue
-        .as_object_mut()
-        .unwrap()
-        .remove("route_decision");
-    assert_eq!(first["issue"], expected_issue);
     assert_eq!(
         first["issue"]["workflow_state"],
         WorkflowStateId::IMPLEMENT.as_str()
@@ -388,7 +383,7 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
     let resume = before_restart["through"].as_i64().unwrap().to_string();
     let (_client, frames) = named_watch(
         &named,
-        &actor,
+        &named.owner,
         &issue,
         &[
             "--snapshot",
@@ -408,10 +403,10 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
     );
     let mut sse = stream_as(
         &format!(
-            "{url}/v1/issues/{issue}/activity?snapshot=true&state={}&kind=run_assigned&after={resume}&since=-2&until=0&history_through={resume}",
+            "{url}/v1/projects/default/issues/{issue}/activity?snapshot=true&state={}&kind=run_assigned&after={resume}&since=-2&until=0&history_through={resume}",
             WorkflowStateId::IMPLEMENT.as_str()
         ),
-        &actor,
+        &named.owner,
     );
     let snapshot = next(&frames);
     assert_eq!(
@@ -438,7 +433,7 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
 
     let (resumed, frames) = named_watch(
         &named,
-        &actor,
+        &named.owner,
         &issue,
         &[
             "--after",
@@ -462,19 +457,19 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
     let high_water = exit_sequence + 1;
     let ahead = (high_water + 1).to_string();
     let response = read(
-        &format!("{url}/v1/issues/{issue}/activity?snapshot=true&after={ahead}"),
-        &actor,
+        &format!("{url}/v1/projects/default/issues/{issue}/activity?snapshot=true&after={ahead}"),
+        &named.owner,
     );
     assert_eq!(response.status(), 409);
     assert_eq!(
         response.text().unwrap(),
         "activity cursor ahead of log; request a fresh snapshot"
     );
-    let mut rejected = named_watch_command(&named, &actor, &issue);
+    let mut rejected = named_watch_command(&named, &named.owner, &issue);
     rejected.args(["--after", &ahead, "--snapshot"]);
-    assert_refused(rejected, "HTTP 409", &actor);
+    assert_refused(rejected, "HTTP 409", &named.owner);
 
-    let (_client, frames) = named_watch(&named, &actor, &issue, &["--snapshot"]);
+    let (_client, frames) = named_watch(&named, &named.owner, &issue, &["--snapshot"]);
     let snapshot = next(&frames);
     assert_eq!(snapshot["type"], "snapshot");
     assert_eq!(snapshot["high_water"], high_water);
@@ -500,6 +495,211 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
     // A later unrelated change must advance the checkpoint without repeating the update.
     super::blockers::named_new_issue(&named, "after resuming");
     assert_eq!(next(&frames), checkpoint("tail", through + 1));
+}
+
+#[test]
+fn integration_watches_routed_issues_only_in_the_selected_project() {
+    use super::integration_key::grant_actor_projects_with;
+
+    let root = TempDir::new().unwrap();
+    let (_server, named) = deployment::NamedInstance::start(root.path(), "work");
+    let url = &named.url;
+    let actor = activation::named_actor(&named, root.path());
+    for project in ["ops", "peer", "denied"] {
+        write(
+            &format!("{url}/v1/projects"),
+            &named.owner,
+            json!({
+                "id":project,"name":project,
+                "workflow_id":"66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d",
+                "workflow_revision":shunt::workflow::WORKFLOW_REVISION
+            }),
+        )
+        .error_for_status()
+        .unwrap();
+    }
+    grant_actor_projects_with(url, &named.owner, "tracer", &["ops", "peer"]);
+    named.set_policy(
+        1,
+        r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task != "unrouted"
+"#,
+    );
+    let create = |project, title| {
+        let view: Value = write(
+            &format!("{url}/v1/projects/{project}/issues"),
+            &named.owner,
+            json!({"title":title,"request_id":Uuid::new_v4()}),
+        )
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+        view["issue_id"].as_str().unwrap().to_owned()
+    };
+    let assert_routed = |project, issue: &str| {
+        wait_until(|| {
+            read(
+                &format!("{url}/v1/integration/projects/{project}/issues/{issue}/workflow"),
+                &actor,
+            )
+            .status()
+                == 200
+        });
+    };
+    let ops = create("ops", "ops issue one");
+    let peer = create("peer", "peer issue one");
+    let hidden = create("denied", "ungranted project");
+    let unrouted = create("ops", "unrouted");
+    assert_routed("ops", &ops);
+    assert_routed("peer", &peer);
+
+    let watch = |args: &[&str]| {
+        let mut command = named.cli();
+        command.env("SHUNT_API_KEY", &actor).args(args);
+        watch_frames(command)
+    };
+    let (queue, frames) = watch(&[
+        "--project",
+        "work/ops",
+        "issue",
+        "watch",
+        "--queue",
+        "--snapshot",
+    ]);
+    let snapshot = queue_frame(&frames);
+    assert_eq!(snapshot["issues"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshot["issues"][0]["issue_id"], ops);
+    assert!(snapshot.get("high_water").is_none());
+    let before = snapshot["through"].as_str().unwrap().to_owned();
+    drop(queue);
+
+    let (mut single, one_issue) = watch(&["issue", "watch", "work/ops/1", "--snapshot"]);
+    let one = queue_frame(&one_issue);
+    assert_eq!(one["issue"]["issue_id"], ops);
+    let single_token = one["through"].as_str().unwrap();
+    let (peer_watch, peer_frames) = watch(&["issue", "watch", "work/peer/1"]);
+    assert_eq!(queue_frame(&peer_frames)["issue"]["issue_id"], peer);
+    drop(peer_watch);
+    for path in [
+        "projects/denied/activity".to_owned(),
+        format!("projects/denied/issues/{hidden}/activity"),
+        format!("projects/ops/issues/{peer}/activity"),
+        format!("projects/ops/issues/{unrouted}/activity"),
+    ] {
+        assert_eq!(
+            read(&format!("{url}/v1/{path}"), &actor).status(),
+            403,
+            "{path}"
+        );
+    }
+    let resume_http = |path, token: &str| {
+        http()
+            .get(format!("{url}/v1/{path}"))
+            .bearer_auth(&actor)
+            .header("last-event-id", token)
+            .send()
+            .unwrap()
+    };
+    assert_eq!(resume_http("projects/peer/activity", &before).status(), 422);
+    assert_eq!(
+        resume_http("projects/ops/activity", single_token).status(),
+        422
+    );
+    assert_eq!(
+        resume_http("projects/ops/issues/1/activity", &before).status(),
+        422
+    );
+    assert_eq!(
+        read(
+            &format!("{url}/v1/projects/ops/issues/1/activity?state=anything"),
+            &actor
+        )
+        .status(),
+        422
+    );
+
+    let later_peer = create("peer", "peer issue two");
+    assert_routed("peer", &later_peer);
+    let later_ops = create("ops", "ops issue two");
+    assert_routed("ops", &later_ops);
+    assert_eq!(
+        resume_http("projects/ops/issues/3/activity", single_token).status(),
+        422
+    );
+    let (resume, frames) = watch(&[
+        "--project",
+        "work/ops",
+        "issue",
+        "watch",
+        "--queue",
+        "--after",
+        &before,
+    ]);
+    let page = queue_frame(&frames);
+    let events = page["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["issue_id"], later_ops);
+    assert_eq!(events[0]["membership"], "entered");
+    assert!(events[0].get("sequence").is_none());
+    assert!(page.get("high_water").is_none());
+    assert!(!page.to_string().contains(&later_peer));
+
+    let route = |id| format!("{url}/v1/integration/projects/ops/issues/{id}");
+    let view: Value = read(&format!("{}/workflow", route(&later_ops)), &actor)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    write(
+        &format!("{}/transition/complete", route(&later_ops)),
+        &actor,
+        action_body(&view),
+    )
+    .error_for_status()
+    .unwrap();
+    let exit = queue_frame(&frames);
+    let events = exit["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["issue_id"], later_ops);
+    assert_eq!(events[0]["membership"], "exited");
+    assert_eq!(exit["more"], false);
+    drop(resume);
+
+    write(
+        &format!("{url}/v1/projects/ops/issues/{ops}/comments"),
+        &named.owner,
+        json!({"request_id":Uuid::new_v4(),"base_version":1,"body":"do not expose comment text"}),
+    )
+    .error_for_status()
+    .unwrap();
+    let update = queue_frame(&one_issue);
+    assert_eq!(update["events"][0]["issue_id"], ops);
+    assert_eq!(update["events"][0]["membership"], "updated");
+    assert!(!update.to_string().contains("do not expose comment text"));
+    let (resumed_issue, issue_frames) = watch(&[
+        "--project",
+        "work/ops",
+        "issue",
+        "watch",
+        &ops,
+        "--after",
+        single_token,
+    ]);
+    assert_eq!(queue_frame(&issue_frames)["events"], update["events"]);
+    drop(resumed_issue);
+
+    grant_actor_projects_with(url, &named.owner, "tracer", &["peer"]);
+    assert!(single.wait_for_exit().success());
+    assert_eq!(resume_http("projects/ops/activity", &before).status(), 403);
+    assert_eq!(
+        resume_http("projects/ops/issues/1/activity", single_token).status(),
+        403
+    );
+    assert_eq!(
+        read(&format!("{url}/v1/projects/peer/activity"), &actor).status(),
+        200
+    );
 }
 
 #[test]
@@ -776,10 +976,33 @@ pub(super) fn stop_activity_server(mut process: Process) {
     assert!(process.wait_for_exit().success());
 }
 
-fn read_queue_page(frames: &mpsc::Receiver<Value>, phase: &str, through: i64) -> Vec<Value> {
+fn legacy_queue(
+    named: &deployment::NamedInstance,
+    key: &str,
+    options: &[&str],
+) -> BufReader<Response> {
+    let mut url = reqwest::Url::parse(&format!("{}/v1/activity", named.url)).unwrap();
+    let mut params = url.query_pairs_mut();
+    let mut options = options.iter();
+    while let Some(flag) = options.next() {
+        match *flag {
+            "--snapshot" => {
+                params.append_pair("snapshot", "true");
+            }
+            "--after" => {
+                params.append_pair("after", options.next().unwrap());
+            }
+            other => panic!("unknown legacy queue fixture flag {other}"),
+        }
+    }
+    drop(params);
+    stream_as(url.as_str(), key)
+}
+
+fn read_queue_page(frames: &mut BufReader<Response>, phase: &str, through: i64) -> Vec<Value> {
     let mut events = Vec::new();
     loop {
-        let packet = queue_frame(frames);
+        let packet = frame(frames);
         if packet["type"] == "checkpoint" {
             assert_eq!(packet["phase"], phase);
             if packet["through"].as_i64().unwrap() >= through {
@@ -833,8 +1056,8 @@ destination := {"kind":"external_actor","actor":"other"} if {
     let issue = super::blockers::named_new_issue(&named, "commented queue issue");
     wait_until(|| workflow_view_as(url, &actor, &issue)["route_decision"].is_string());
     let before = workflow_view_as(url, &actor, &issue);
-    let (_client, frames) = named_watch(&named, &actor, "--queue", &["--snapshot"]);
-    let snapshot = queue_frame(&frames);
+    let mut frames = legacy_queue(&named, &actor, &["--snapshot"]);
+    let snapshot = frame(&mut frames);
     assert_eq!(snapshot["issues"][0]["issue_id"], issue);
     let after = snapshot["high_water"].as_i64().unwrap();
 
@@ -855,7 +1078,7 @@ destination := {"kind":"external_actor","actor":"other"} if {
     assert_eq!(append(), receipt);
     wait_until(|| workflow_view_as(url, &actor, &issue)["route_decision"].is_string());
     let through = named_queue_high_water(&named, &actor);
-    let events = read_queue_page(&frames, "tail", through);
+    let events = read_queue_page(&mut frames, "tail", through);
     assert_eq!(
         events.len(),
         1,
@@ -884,10 +1107,9 @@ destination := {"kind":"external_actor","actor":"other"} if {
 
     let (_server, named) = named.reopen();
     let url = &named.url;
-    let (_client, frames) =
-        named_watch(&named, &actor, "--queue", &["--after", &after.to_string()]);
-    assert_eq!(queue_frame(&frames)["high_water"], through);
-    assert_eq!(read_queue_page(&frames, "replay", through), events);
+    let mut frames = legacy_queue(&named, &actor, &["--after", &after.to_string()]);
+    assert_eq!(frame(&mut frames)["high_water"], through);
+    assert_eq!(read_queue_page(&mut frames, "replay", through), events);
 
     let edit_task = |task: &str, base: i64| {
         let output = named
@@ -917,7 +1139,7 @@ destination := {"kind":"external_actor","actor":"other"} if {
         owner["version"] == version + 1 && owner["hold_reason"].is_null()
     });
     let end = named_queue_high_water(&named, &actor);
-    let tail = read_queue_page(&frames, "tail", end);
+    let tail = read_queue_page(&mut frames, "tail", end);
     assert_eq!(tail.len(), 1);
     assert_eq!(tail[0]["membership"], "exited");
     assert_eq!(tail[0]["issue_id"], issue);
@@ -928,7 +1150,7 @@ destination := {"kind":"external_actor","actor":"other"} if {
         let view = workflow_view_as(url, &actor, &issue);
         view["version"] == version + 2 && view["route_decision"].is_string()
     });
-    let entered = read_queue_page(&frames, "tail", named_queue_high_water(&named, &actor));
+    let entered = read_queue_page(&mut frames, "tail", named_queue_high_water(&named, &actor));
     assert_eq!(entered.len(), 1);
     assert_eq!(entered[0]["kind"], "route_entered");
     assert_eq!(entered[0]["membership"], "entered");
@@ -963,9 +1185,9 @@ fn actor_queue_replays_route_withdrawal_at_the_same_issue_version() {
     let issue = super::blockers::named_new_issue(&named, "previous route");
     wait_until(|| workflow_view_as(url, &actor, &issue)["route_decision"].is_string());
     let view = workflow_view_as(url, &actor, &issue);
-    let (_client, frames) = named_watch(&named, &actor, "--queue", &["--snapshot"]);
+    let mut frames = legacy_queue(&named, &actor, &["--snapshot"]);
     let mut sse = stream_as(&format!("{url}/v1/activity?snapshot=true"), &actor);
-    let snapshot = queue_frame(&frames);
+    let snapshot = frame(&mut frames);
     assert_eq!(snapshot, frame(&mut sse));
     assert_eq!(
         snapshot["issues"],
@@ -980,10 +1202,10 @@ fn actor_queue_replays_route_withdrawal_at_the_same_issue_version() {
     named.set_policy(2, "");
     let end = named_queue_high_water(&named, &actor);
     let exit = json!({"sequence":end,"issue_id":issue,"membership":"exited"});
-    let packet = queue_frame(&frames);
+    let packet = frame(&mut frames);
     assert_eq!(packet, json!({"type":"tail","event":exit}));
     assert_eq!(packet, frame(&mut sse));
-    let through = queue_frame(&frames);
+    let through = frame(&mut frames);
     assert_eq!(through, checkpoint("tail", end));
     assert_eq!(through, frame(&mut sse));
     drop(sse);
@@ -1029,14 +1251,14 @@ fn actor_queue_replays_route_withdrawal_at_the_same_issue_version() {
         workflow_view_as(url, &actor, &issue)["workflow_revision"],
         new["revision"]
     );
-    let (_client, frames) = named_watch(&named, &actor, "--queue", &["--snapshot", "--after", "0"]);
+    let mut frames = legacy_queue(&named, &actor, &["--snapshot", "--after", "0"]);
     let mut sse = stream_as(&format!("{url}/v1/activity?snapshot=true&after=0"), &actor);
-    let snapshot = queue_frame(&frames);
+    let snapshot = frame(&mut frames);
     assert_eq!(snapshot["issues"], json!([]));
     assert_eq!(snapshot, frame(&mut sse));
     let published = snapshot["high_water"].as_i64().unwrap();
     assert!(published > end);
-    let events = read_queue_page(&frames, "replay", published);
+    let events = read_queue_page(&mut frames, "replay", published);
     for event in &events {
         assert_eq!(frame(&mut sse), json!({"type":"replay","event":event}));
     }
@@ -1078,8 +1300,8 @@ destination := {"kind":"external_actor","actor":"other"} if {
     let hidden = child("unrelated actor");
     wait_until(|| workflow_view_as(url, &actor, &blocker)["route_decision"].is_string());
     assert!(workflow_view_as(url, &actor, &visible)["route_decision"].is_null());
-    let (_client, frames) = named_watch(&named, &actor, "--queue", &["--snapshot"]);
-    assert_eq!(queue_frame(&frames)["issues"].as_array().unwrap().len(), 1);
+    let mut frames = legacy_queue(&named, &actor, &["--snapshot"]);
+    assert_eq!(frame(&mut frames)["issues"].as_array().unwrap().len(), 1);
     super::blockers::named_complete(&named, &actor, &blocker);
     wait_until(|| {
         [&visible, &hidden].into_iter().all(|issue| {
@@ -1090,7 +1312,7 @@ destination := {"kind":"external_actor","actor":"other"} if {
         })
     });
     let end = named_queue_high_water(&named, &actor);
-    let events = read_queue_page(&frames, "tail", end);
+    let events = read_queue_page(&mut frames, "tail", end);
     assert_eq!(events.len(), 2, "{events:?}");
     assert_eq!(events[0]["issue_id"], blocker);
     assert_eq!(events[0]["membership"], "exited");
@@ -1134,7 +1356,7 @@ pub(super) fn queue_definition() -> Value {
 }
 
 #[test]
-fn actor_queue_explains_how_to_replay_an_oversized_same_state_snapshot() {
+fn legacy_actor_queue_replays_after_an_oversized_snapshot() {
     let root = TempDir::new().unwrap();
     let (_server, named) = deployment::NamedInstance::start(root.path(), "work");
     let url = &named.url;
@@ -1172,44 +1394,31 @@ destination := {{"kind":"any_actor"}} if input.state.id == "{QUEUE_INITIAL}"
     });
     assert_eq!(expected.len(), 129);
 
-    let reject = |options: &[&str]| {
-        let mut cli = Process(
-            named_watch_command(&named, &actor, "--queue")
-                .args(options)
-                .spawn()
-                .unwrap(),
-        );
-        assert_eq!(cli.wait_for_exit().code(), Some(1));
-        assert!(
-            std::io::read_to_string(cli.0.stdout.take().unwrap())
-                .unwrap()
-                .is_empty()
-        );
-        std::io::read_to_string(cli.0.stderr.take().unwrap()).unwrap()
-    };
-    let limit = reject(&["--snapshot"]);
-    assert!(limit.contains("HTTP 409") && limit.contains("issue watch --queue --after 0"));
-    assert!(!limit.contains("actor activity snapshot exceeds 128 issues"));
-    assert!(!limit.contains(actor.as_str()));
+    let limit = read(&format!("{url}/v1/activity?snapshot=true"), &actor);
+    assert_eq!(limit.status(), 409);
     assert_eq!(
-        reject(&[
-            "--snapshot",
-            "--state",
-            WorkflowStateId::DONE.as_str(),
-            "--after",
-            "9999"
-        ])
-        .trim(),
-        "Error: Shunt activity request rejected (HTTP 409)"
+        limit.text().unwrap(),
+        shunt::activity::ACTOR_SNAPSHOT_LIMIT_CONFLICT
+    );
+    assert_eq!(
+        read(
+            &format!(
+                "{url}/v1/activity?snapshot=true&state={}&after=9999",
+                WorkflowStateId::DONE.as_str()
+            ),
+            &actor,
+        )
+        .status(),
+        409
     );
 
-    let (_client, frames) = named_watch(&named, &actor, "--queue", &["--after", "0"]);
-    let opened = queue_frame(&frames);
+    let mut frames = legacy_queue(&named, &actor, &["--after", "0"]);
+    let opened = frame(&mut frames);
     assert_eq!(opened["type"], "opened");
     let high_water = opened["high_water"].as_i64().unwrap();
     let mut members = std::collections::BTreeSet::new();
     loop {
-        let packet = queue_frame(&frames);
+        let packet = frame(&mut frames);
         if packet["type"] == "checkpoint" {
             assert_eq!(packet["phase"], "replay");
             if packet["through"] == high_water {
@@ -1302,19 +1511,14 @@ fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
         read(&format!("{url}/v1/activity?snapshot=true"), actor.as_str()).status(),
         409
     );
-    let (_client, frames) = named_watch(
-        &named,
-        &actor,
-        "--queue",
-        &["--after", &(sequence - 1).to_string()],
-    );
+    let mut frames = legacy_queue(&named, &actor, &["--after", &(sequence - 1).to_string()]);
     assert_eq!(
-        queue_frame(&frames),
+        frame(&mut frames),
         json!({"type":"opened","high_water":sequence})
     );
     let mut received = std::collections::BTreeSet::new();
     for _ in 0..130 {
-        let frame = queue_frame(&frames);
+        let frame = frame(&mut frames);
         assert_eq!(frame["type"], "replay");
         assert_eq!(frame["event"]["sequence"], sequence);
         assert_eq!(frame["event"]["membership"], "updated");
@@ -1322,7 +1526,7 @@ fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
     }
     assert!(received.contains(&issue));
     assert!(!received.contains(hidden));
-    assert_eq!(queue_frame(&frames), checkpoint("replay", sequence));
+    assert_eq!(frame(&mut frames), checkpoint("replay", sequence));
 }
 
 #[test]
@@ -1388,8 +1592,8 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
 
     let (server, named) = named.reopen();
     let url = &named.url;
-    let (client, frames) = named_watch(&named, &actor, "--queue", &["--snapshot"]);
-    let snapshot = queue_frame(&frames);
+    let mut frames = legacy_queue(&named, &actor, &["--snapshot"]);
+    let snapshot = frame(&mut frames);
     let after = snapshot["high_water"].as_i64().unwrap();
     let ids: Vec<_> = snapshot["issues"]
         .as_array()
@@ -1410,7 +1614,7 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
     .unwrap()
     .json()
     .unwrap();
-    let updates = read_queue_page(&frames, "tail", receipt["sequence"].as_i64().unwrap());
+    let updates = read_queue_page(&mut frames, "tail", receipt["sequence"].as_i64().unwrap());
     assert_eq!(updates.len(), 2);
     for (event, issue, kind) in [
         (&updates[0], &primary, "comment_added"),
@@ -1425,7 +1629,7 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
 
     named.set_policy(2, "");
     let end = named_queue_high_water(&named, &actor);
-    let exits = read_queue_page(&frames, "tail", end);
+    let exits = read_queue_page(&mut frames, "tail", end);
     assert_eq!(exits.len(), 2);
     let mut exited = std::collections::BTreeSet::new();
     for event in &exits {
@@ -1443,19 +1647,18 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
     for id in [&foreign, &backlog, &terminal] {
         assert!(!json!([&updates, &exits]).to_string().contains(id));
     }
-    drop(client);
+    drop(frames);
     stop_activity_server(server);
 
     let (_server, named) = named.reopen();
-    let (_client, frames) = named_watch(
+    let mut frames = legacy_queue(
         &named,
         &actor,
-        "--queue",
         &["--snapshot", "--after", &after.to_string()],
     );
-    assert_eq!(queue_frame(&frames)["issues"], json!([]));
+    assert_eq!(frame(&mut frames)["issues"], json!([]));
     assert_eq!(
-        read_queue_page(&frames, "replay", end),
+        read_queue_page(&mut frames, "replay", end),
         [updates, exits].concat()
     );
 }

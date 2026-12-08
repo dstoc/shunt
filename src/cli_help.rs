@@ -487,16 +487,15 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             json_types::<WatchFrame<'static>>(None),
         )),
         ("watch", Integration) => command
-            .mut_arg("issue", |arg| arg.help("Issue UUID to follow."))
+            .mut_args(|arg| {
+                let filtered = matches!(arg.get_id().as_str(), "state" | "kind" | "since" | "until" | "history_through");
+                arg.hide(filtered)
+            })
+            .mut_arg("after", |arg| arg.help("Resume from an opaque checkpoint."))
+            .mut_arg("snapshot", |arg| arg.help("Begin with the current routed work (default)."))
             .after_long_help(format!(
-                concat!(
-                    "NDJSON Output\n",
-                    "Each stdout line is one frame.\n",
-                    "ISSUE emits IssueActivity events. With --snapshot, issue is null when it does not match.\n",
-                    "--queue emits ActorEvent events for the selected instance’s default project. With --snapshot, issues is a list.\n",
-                    "Save the checkpoint's through value for --after.\n\n{}"
-                ),
-                json_types::<WatchFrame<'static>>(None),
+                "NDJSON Output\nEach stdout line is one frame. Select a project for --queue or a currently routed issue to follow. Save through after processing the whole frame, then use it with --after and the same target.\n\n{}",
+                json_types::<crate::workflow_watch::IntegrationWatchFrame>(None),
             )),
         ("watch", Run) => command.mut_args(|arg| {
             let filtered = matches!(arg.get_id().as_str(), "queue" | "state" | "kind" | "since" | "until" | "history_through");
