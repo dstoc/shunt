@@ -1,6 +1,6 @@
 # Lessons from the Tines baselines
 
-The [Shunt proposal](proposal.md) pins both repositories. The examples below guide implementation and testing. They describe behavior observed in the baseline source.
+The [Shunt proposal](../proposal.md) pins both repositories. The examples below guide implementation and testing. They describe behavior observed in the baseline source.
 
 ## Keep decisions independent of HTTP and prove writes in SQLite
 

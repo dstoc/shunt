@@ -63,11 +63,11 @@ shunt runner --config runner.toml
 
 Restart the daemon to load a changed TOML file. For a single command with one
 slot and the `local-command/fixed` pair, see the
-[quickstart](installed-server.md#run-one-issue).
+[quickstart](quickstart.md#5-run-the-issue-and-inspect-the-result).
 
 ## Choose model and effort pairs
 
-The [instance routing policy](../policy/README.md#destination-routing) lists
+The [instance routing policy](routing.md) lists
 acceptable pairs for each issue routed to an agent. Use project and state IDs
 in the rule if different queues should use different pairs. To stop new agent
 pickup for a queue, stop routing those issues to agents. Existing claims can

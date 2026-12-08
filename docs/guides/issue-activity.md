@@ -42,7 +42,7 @@ An admitted run can watch an issue it can read, without claiming it. A bare numb
 
 ## Follow an integration queue
 
-An integration with a current project grant can follow its routed issues with Server-Sent Events at `GET /instances/{instance}/v1/projects/{project}/activity`. Send its credential on each connection. This endpoint takes no query parameters.
+An integration with a current project grant can follow its routed issues with Server-Sent Events at `GET /instances/{instance}/v1/projects/{project}/activity`. Send its credential on each connection. This endpoint takes no query parameters. See [Integrations](integrations.md) for key registration, grants, and capabilities.
 
 Start without a resume ID to receive a snapshot. Apply the whole snapshot before saving its event ID. On reconnect, send the saved opaque ID as `Last-Event-ID`. Apply each subsequent frame before advancing that position. A large snapshot can be refused rather than truncated. Reconnect from a fresh snapshot after a grant replacement or restore. Withdrawal or a restore hold closes the stream; a frame already in transit may still arrive. Queue membership does not authorize a transition by itself; inspect the [current actions and evidence](issues-and-workflows.md#inspect-and-take-a-workflow-action).
 

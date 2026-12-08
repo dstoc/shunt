@@ -1,0 +1,132 @@
+# Integrations
+
+An **integration** is an automated external participant—such as a CI watcher, PR bot, or supervisor service—that connects to Shunt under a named actor identity (for example, `ci` or `supervisor`).
+
+Integrations act within strict boundaries:
+- They can only access projects explicitly included in their **grant**.
+- They cannot claim work as an agent.
+- Ordinary workflow actions require **both** a current project grant and a matching [routing destination](routing.md) (`external_actor` or `any_actor`).
+- Additional powers (creating issues, direct moves, managing context or journals, reviewing quarantined proposals) must be granted explicitly as capabilities.
+
+## 1. Register an integration key
+
+Only the instance owner can manage integration credentials. Run these commands with your direct-user key and an explicit `--instance` (or `SHUNT_INSTANCE`):
+
+```sh
+umask 077
+shunt --instance work integration key register ci --key-out ./ci.key
+```
+
+The CLI creates a private `0600` file containing the bearer key and prints only public key metadata to stdout. Give `ci.key` only to the integration service, which sets it in `SHUNT_API_KEY`.
+
+### Inspect, rotate, or revoke a key
+
+Read the current key `version` before rotating or revoking:
+
+```sh
+shunt --instance work integration key show ci
+shunt --instance work integration key rotate ci --base-version "$key_version" --key-out ./ci-new.key
+shunt --instance work integration key revoke ci --base-version "$key_version"
+```
+
+- **Rotation** writes a new private file, invalidates the old key and its stream cursors, and preserves the actor's project grant.
+- **Revocation** ends access immediately and retires the actor's grant. Re-registering that actor later does not restore its old grant.
+
+## 2. Grant project access and capabilities
+
+A newly registered integration has no project access until the instance owner sets a grant. Read the opaque `version` token with `integration grant show` before changing or revoking it:
+
+```sh
+grant_version=$(shunt --instance work integration grant show ci | jq -er .version)
+
+# Grant access to specific project IDs with chosen capabilities
+shunt --instance work integration grant set ci default ops \
+  --capability create-issue \
+  --base-version "$grant_version"
+```
+
+Pass `--all` instead of project IDs to grant access to every project in the instance, including projects created later:
+
+```sh
+shunt --instance work integration grant set ci --all \
+  --capability review-proposals \
+  --base-version "$grant_version"
+```
+
+To remove all project access without revoking the key:
+
+```sh
+shunt --instance work integration grant revoke ci --base-version "$grant_version"
+```
+
+> Each `integration grant set` replaces **both** the project selection and the capability set. Grant only the minimum capabilities an integration needs.
+
+### Available capabilities
+
+| Capability | What it allows within granted projects |
+| --- | --- |
+| `create-issue` | Create new issues (`issue create`). |
+| `direct-move` | Move an issue between active states or workflows without taking a configured transition (`issue move`). |
+| `manage-context` | Read and write project-scoped launch context items (`context`). Excludes instance-wide shared items. |
+| `manage-journals` | Read, append, and rewrite project state journals (`journal`). |
+| `review-proposals` | Approve or reject quarantined issues created by agents (`issue approve`, `issue reject`). |
+
+## 3. Follow routed work
+
+### Project-scoped SSE queue (recommended)
+
+An integration with a current project grant can stream its routed issues via Server-Sent Events:
+
+```text
+GET /instances/{instance}/v1/projects/{project}/activity
+Authorization: Bearer <integration-key>
+```
+
+This endpoint takes no query parameters:
+
+1. Connect without `Last-Event-ID` to receive one complete **snapshot** frame. Apply the entire snapshot before saving its SSE event ID.
+2. On reconnect, send the saved opaque ID in the `Last-Event-ID` header. Apply each subsequent frame before advancing your saved position.
+3. Reconnect from a fresh snapshot after a grant replacement, key rotation, or server restore.
+4. A grant withdrawal or restore hold closes the stream (a frame already in transit may still arrive).
+
+### Default-project CLI feed
+
+For an instance's `default` project, integrations can also watch their queue from the CLI:
+
+```sh
+shunt --instance work workflow watch --queue --snapshot
+shunt --instance work workflow watch "$issue_uuid" --snapshot
+```
+
+This feed emits newline-delimited JSON with numeric checkpoints (`--after`) and optional workflow state UUID filtering. Starting from a snapshot, apply each `entered` or `updated` event and remove an issue on `exited`. Save the queue state and checkpoint together.
+
+## 4. Inspect and act on issues
+
+Queue membership does not authorize a transition by itself—an issue's state, route, or workflow may change before you act. Always inspect `issue actions` first with the integration key and an explicit project (or `INSTANCE/PROJECT/NUMBER` reference):
+
+```sh
+export SHUNT_API_KEY="$(cat ./ci.key)"
+
+actions=$(shunt --project work/default issue actions 1)
+shunt --project work/default issue transition 1 accept \
+  --base-version "$(printf '%s' "$actions" | jq -er .version)" \
+  --workflow-revision "$(printf '%s' "$actions" | jq -er .workflow_revision)"
+```
+
+If the transition requires evidence, read `artifact_gates` from `issue actions` and pass one `--evidence-version UUID` per satisfied gate in definition order. If Shunt returns HTTP 409, inspect the issue again before retrying.
+
+With the corresponding capability granted, integrations can also:
+- Create issues (`shunt --project work/default issue create ...`)
+- Approve or reject quarantined agent issues (`shunt issue approve work/default/2 --base-version "$v"`)
+- Directly move issues (`shunt issue move work/default/2 --state "$state_id" --base-version "$v"`)
+- Manage project-scoped [context and journals](context-and-journals.md)
+
+## Restore behavior
+
+Restoring a deployment backup **retires all integration credentials and withdraws all integration grants** from the snapshot. After [activating a restored instance](backup-and-restore.md#reconcile-and-resume), re-register any integration that still needs access (passing `--base-version` from `integration key show ACTOR` when reusing an existing actor name) and issue a fresh grant.
+
+## Next steps
+
+- [Routing policies](routing.md) — Route ready issues to `external_actor` or `any_actor`.
+- [Issues and workflows](issues-and-workflows.md) — Full details on actions, artifact gates, and direct moves.
+- [Issue activity](issue-activity.md) — Member and agent-run issue watch streams.

@@ -1,0 +1,82 @@
+# CLI and environment reference
+
+The `shunt` binary is both the human CLI and the server, runner daemon, and executor entry point.
+
+## Built-in contextual help
+
+Run `shunt --help` or `shunt <command> --help` for exact flags and JSON schemas:
+
+- **Key-aware help**: When `SHUNT_API_KEY` is set, `--help` adapts to that key's type (direct-user, integration, runner, or agent run) and shows the commands relevant to that caller.
+- **Typed JSON output**: Commands that emit JSON document their exact output shape in `--help` using TypeScript-style type definitions.
+- **Offline client check**: Run `shunt config` (or `shunt config --json`) to inspect the active `SHUNT_SERVER` origin and whether `SHUNT_API_KEY` is set—without making any network request.
+
+## Reference formats
+
+Shunt always uses **IDs**, never display names, as selectors:
+
+| Reference | Format | Example |
+| --- | --- | --- |
+| Instance | `INSTANCE` | `work` |
+| Project | `INSTANCE/PROJECT` | `work/default`, `work/ops` |
+| Qualified issue | `INSTANCE/PROJECT/NUMBER` | `work/ops/42` |
+| Project-scoped issue | `NUMBER` or `UUID` (with `--project` or `SHUNT_PROJECT`) | `42` |
+
+In an agent run, the temporary run key already identifies the run's instance and project, so bare issue numbers work without setting `SHUNT_PROJECT`. A qualified reference passed inside a run must match its admitted project.
+
+## Instance and project scoping
+
+- **Project-scoped commands** (`issue`, `artifact`, `context`, `journal`, `project show/pause/resume/archive/unarchive/set-default-workflow`, `usage export`): pass `--project INSTANCE/PROJECT`, set `SHUNT_PROJECT=INSTANCE/PROJECT`, or supply a qualified `INSTANCE/PROJECT/NUMBER` issue reference.
+- **Run journal reads**: with a run key, use `shunt journal show` without a project, state, or version selector.
+- **Read-oriented instance commands** (`project list`, `workflow definition show`, `agent list`, `agent history`, `member list`, `integration key show`, `integration grant show`): resolve the instance in order from `--instance`, then `SHUNT_INSTANCE`, then the instance prefix of `SHUNT_PROJECT`. If none is set, the command fails locally without making a request.
+- **Mutating / administrative instance commands** (member grants/revocations, `agent cancel`, `workflow definition create/edit/retire`, `integration key/grant` writes, `restore status/activate`): require an explicit `--instance` flag or `SHUNT_INSTANCE`. They do not infer the instance from `SHUNT_PROJECT`.
+- **Deployment-level commands** (`instance list`, `member keys`, `runner list/show/register/pause/resume/rotate-key/revoke-key/activity`): talk to the deployment origin directly without an instance selector.
+
+## Environment variables
+
+### Client and server
+
+| Variable | Used by | Purpose |
+| --- | --- | --- |
+| `SHUNT_SERVER` | CLI, runner | Loopback HTTP origin of the Shunt server (for example, `http://127.0.0.1:3000`). |
+| `SHUNT_API_KEY` | CLI, runner, executor | Typed bearer credential (direct-user, integration, runner, or agent run key). |
+| `SHUNT_INSTANCE` | CLI | Default instance ID (overridden by `--instance`). |
+| `SHUNT_PROJECT` | CLI | Default project as `INSTANCE/PROJECT` (overridden by `--project` or a qualified issue reference). |
+| `SHUNT_SERVER_SEED` | `serve`, `instance init/create/backup/verify/restore` | Private hex seed authenticating deployment digests and cursors. Keep identical across restarts. |
+
+### Runner wrapper and harness environment
+
+Set automatically by Shunt when launching an executor wrapper or harness command:
+
+| Variable | Available in | Purpose |
+| --- | --- | --- |
+| `SHUNT_API_KEY` | Wrapper, harness | Temporary agent run key (not the long-lived runner key). |
+| `SHUNT_SERVER` | Wrapper, harness | Server origin for run API calls. |
+| `SHUNT_PROJECT` | Wrapper | Qualified `INSTANCE/PROJECT` ID of the run. |
+| `SHUNT_WORKFLOW` | Wrapper | Exact workflow name. |
+| `SHUNT_STATE` | Wrapper | Exact workflow state name. |
+| `SHUNT_AGENT_CLI` | Harness | Absolute path to the `shunt` executable for in-run issue commands. |
+| `SHUNT_AGENT_RUN` | Harness | Current agent run UUID. |
+| `SHUNT_AGENT_EXECUTION` | Harness | Current execution attempt UUID. |
+| `SHUNT_USAGE_FILE` | Harness | Optional output path where the harness can write a JSON usage report. |
+
+> `SHUNT_*` variable names are reserved and cannot be set through `env` context items.
+
+## Command groups
+
+| Command | Summary | Guide |
+| --- | --- | --- |
+| `shunt serve` | Start the local HTTP server for a deployment directory. | [Quickstart](../guides/quickstart.md), [Deployments](../guides/deployments.md) |
+| `shunt instance` | List accessible instances (`list`) or run local operator commands (`init`, `create`, `backup`, `verify`, `restore`). | [Deployments](../guides/deployments.md), [Backup and restore](../guides/backup-and-restore.md) |
+| `shunt project` | List, create, inspect, pause/resume, archive/unarchive projects, and set default workflows. | [Deployments](../guides/deployments.md), [Runner activity](../guides/runner-activity.md) |
+| `shunt issue` | Create, list, show, edit, comment, label, block/unblock, duplicate, park/resume, consent, watch, actions, transition, move, approve/reject, revoke, handoff, usage. | [Issues and workflows](../guides/issues-and-workflows.md), [Issue activity](../guides/issue-activity.md) |
+| `shunt artifact` | Attach, list, show, download (`get`), inspect current version, and reaffirm issue evidence. | [Issues and workflows](../guides/issues-and-workflows.md#attach-and-use-evidence) |
+| `shunt workflow` | Show, create, edit, or retire shared workflow definitions (`definition`), or follow the default-project activity feed (`watch`). | [Issues and workflows](../guides/issues-and-workflows.md#manage-workflow-definitions), [Integrations](../guides/integrations.md) |
+| `shunt context` | Put, list, show, and delete scoped launch context items. | [Context and journals](../guides/context-and-journals.md) |
+| `shunt journal` | Manage live project state journals. An admitted run can use `journal show` to read its own journal. | [Context and journals](../guides/context-and-journals.md) |
+| `shunt runner` | Run a local runner daemon, or register, list, show, pause/resume, rotate/revoke keys, and read private runner activity. | [Runners](../guides/runners.md), [Runner activity](../guides/runner-activity.md) |
+| `shunt agent` | List active runs, inspect settled/active run history, and cancel runs in an instance. | [Runner activity](../guides/runner-activity.md) |
+| `shunt member` | Generate member keys (`key`), manage your own keys (`keys`), and list/grant/revoke instance membership. | [Deployments](../guides/deployments.md) |
+| `shunt integration` | Register/show/rotate/revoke integration keys and show/set/revoke project grants. | [Integrations](../guides/integrations.md) |
+| `shunt usage export` | Export settled run usage records for a project and Unix time window (`--since`, `--until`, `--cursor`). | [Runner activity](../guides/runner-activity.md#export-run-usage) |
+| `shunt restore` | Inspect a restored instance's dispatch hold (`status`) and release it after fencing (`activate`). | [Backup and restore](../guides/backup-and-restore.md) |
+| `shunt config` | Print local client configuration (`SHUNT_SERVER` and `SHUNT_API_KEY` status) offline. | This page |

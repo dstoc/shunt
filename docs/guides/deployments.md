@@ -6,8 +6,7 @@ The deployment registry manages user accounts, memberships, registrations, and
 runner slots. Keep the registry and instance stores together in a private
 directory on a reliable local filesystem.
 
-Follow [Install Shunt and run your first issue](installed-server.md) to start a
-deployment. Reuse its server seed and deployment directory when you restart
+Follow [Quickstart](quickstart.md) to start a deployment. Reuse its server seed and deployment directory when you restart
 it. The server accepts HTTP on loopback. `/healthz` checks liveness; `/readyz`
 checks that the registry and all instance stores are readable. A dispatch hold
 doesn't make the server unready.
@@ -43,7 +42,20 @@ or set `SHUNT_PROJECT=work/ops` for the shell session. Issue numbers are local
 to a project. A qualified issue reference supplies the instance and project;
 project display names are never selectors. Shunt doesn't guess an instance
 for user or integration requests. A run key already identifies its instance
-and project.
+and project. See the [CLI reference](../reference/cli.md#instance-and-project-scoping) for exact scoping rules.
+
+## Manage projects
+
+Each instance starts with a `default` project. Members can list projects and create additional projects backed by any shared workflow in the instance:
+
+```sh
+shunt --instance work project list
+shunt project create work/ops --name "Operations" \
+  --workflow-id "$workflow_id" --workflow-revision "$workflow_revision"
+shunt --project work/ops project show
+```
+
+Get `workflow_id` and its current `revision` from `shunt --project work/default project show` or `shunt --instance work workflow definition show WORKFLOW_ID`. Each project maintains its own issue numbers, pickup pause/archive state, and journals.
 
 ## Share an instance
 
@@ -104,5 +116,5 @@ shunt instance restore deployment.backup deployment.restored
 A restored deployment starts with dispatch held separately in each instance.
 Before resuming work, make sure the original deployment cannot still dispatch
 and settle outstanding stops. One instance's activation doesn't release
-another's hold. See [offline deployment maintenance](offline-backup.md) for how
+another's hold. See [Backup and restore](backup-and-restore.md) for how
 to start, verify, and activate the restored deployment.

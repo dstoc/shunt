@@ -1,6 +1,6 @@
 # Issues and workflows
 
-An issue belongs to a project and follows a workflow. A workflow defines the states an issue can enter, the actions that connect them, and the evidence required by each action. The routing policy decides who can act on ready work. The examples below use a member's key and the `work/default` project from [server setup](installed-server.md). Replace those IDs with yours.
+An issue belongs to a project and follows a workflow. A workflow defines the states an issue can enter, the actions that connect them, and the evidence required by each action. The [routing policy](routing.md) decides who can act on ready work. See [Core concepts](concepts.md) for the mental model, and [Quickstart](quickstart.md) for the `work/default` setup used in the examples below. Replace those IDs with yours.
 
 ## Find and create issues
 
@@ -117,4 +117,4 @@ shunt --instance work integration grant set ci default \
     --capability create-issue --base-version "$grant_version"
 ```
 
-A grant replaces both the project selection and the capability set. Add only capabilities the integration needs. A project grant does not give it unrestricted workflow access. An integration cannot claim work as an agent. See [activity streams](issue-activity.md#follow-an-integration-queue) for how to follow routed work and [context and journals](guidance-and-journals.md) for scoped access to those resources.
+A grant replaces both the project selection and the capability set. Add only capabilities the integration needs. A project grant does not give it unrestricted workflow access. An integration cannot claim work as an agent. See [Integrations](integrations.md) for all capabilities and stream setup, [activity streams](issue-activity.md#follow-an-integration-queue) for how to follow routed work, and [context and journals](context-and-journals.md) for scoped access to those resources.

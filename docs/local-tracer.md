@@ -4,7 +4,7 @@ Create an issue, execute a command in a fresh Git checkout, and read its result 
 
 Run the blocks in order through [Reopen the result](#reopen-the-result) in a fresh Bash shell. Start in the Shunt repository root for a source build, or set `SHUNT_TRACER_BIN` to the absolute path of an installed binary matching this guide. Use a fresh database initialized by that binary; the setup below creates one in a disposable directory. Run the daemon on Linux with procfs mounted at `/proc` and kernel support for `pidfd_open`, `pidfd_send_signal`, and `waitid(P_PIDFD)`. Start it under a separate init process and with no inherited children. The daemon refuses to run as PID 1. The fixture needs Git, OpenSSL, curl, and jq. A source build also needs the pinned Rust toolchain. The fixture uses a temporary directory and an automatically assigned port.
 
-To install a binary and operate it outside the checkout, see [Run an installed server](installed-server.md).
+To install a binary and operate it outside the checkout, see [Quickstart](guides/quickstart.md).
 
 The fixture selects `work/default`. Further examples use `work/ops` for the project with ID `ops` in that instance. Use `instance/project` for human project selection. HTTP paths below are relative to `/instances/{instance}` except deployment health, runner registry and availability, and run-key requests, which use the server origin.
 
@@ -193,7 +193,7 @@ wait "$server_pid" 2>/dev/null || true
 server_pid=
 ```
 
-A silent, successful `cmp` confirms the new server returned the same record. The temporary directory contains the fixture and deployment for inspection. Use [offline deployment maintenance](offline-backup.md) to back up, verify, or restore it. A missing repository source does not prevent startup or settled history reads. If an agent tries to start with that declaration, admission fails and issue detail shows the repository hold. Restore the source or update the declaration before attempting a fresh launch.
+A silent, successful `cmp` confirms the new server returned the same record. The temporary directory contains the fixture and deployment for inspection. Use [offline deployment maintenance](guides/backup-and-restore.md) to back up, verify, or restore it. A missing repository source does not prevent startup or settled history reads. If an agent tries to start with that declaration, admission fails and issue detail shows the repository hold. Restore the source or update the declaration before attempting a fresh launch.
 
 ## Find issues
 
@@ -439,7 +439,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `shunt --instance work agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-For older databases and backups, keep their matching binaries. See [Offline deployment maintenance](offline-backup.md).
+For older databases and backups, keep their matching binaries. See [Offline deployment maintenance](guides/backup-and-restore.md).
 
 ## Pause runner pickup
 

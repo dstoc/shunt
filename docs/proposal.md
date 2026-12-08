@@ -6,7 +6,7 @@ Shunt is a self-hosted work orchestrator written in Rust. An issue carries work 
 
 Consider an engineer breaking an issue into three prerequisites. A supervisor can approve the proposed issues before agents pick them up. Two Implement agents can choose different prerequisites, or one can claim related work and handle it together. Their parent can wait for them, and a GitHub integration can advance a child when CI passes. The engineer can reconstruct the work from the CLI after the agent and its workspace are gone.
 
-Shunt is a greenfield project. This proposal defines first-release acceptance and the broader product requirements. Use Shunt’s goals to resolve open questions. The pinned Tines sources provide engineering examples. Early Shunt contracts, schemas, and commands can change when a better design serves these goals. Update their callers, tests, and documentation together and remove superseded paths. Before 1.0.0, initialize the current database schema and require that schema for backup and restore. Do not migrate older databases. [Lessons from Tines](https://github.com/dstoc/shunt/blob/main/docs/tines-lessons.md)
+Shunt is a greenfield project. This proposal defines first-release acceptance and the broader product requirements. Use Shunt’s goals to resolve open questions. The pinned Tines sources provide engineering examples. Early Shunt contracts, schemas, and commands can change when a better design serves these goals. Update their callers, tests, and documentation together and remove superseded paths. Before 1.0.0, initialize the current database schema and require that schema for backup and restore. Do not migrate older databases. [Lessons from Tines](https://github.com/dstoc/shunt/blob/main/docs/contributing/tines-lessons.md)
 
 The current scope includes ordinary issue creation and authorized workflow actions by people and external actors. [Bulk transfer and cutover tooling](#bulk-transfer-and-cutover-tooling) is deferred.
 
@@ -532,7 +532,7 @@ Run one server against a local data volume with an exclusive application lock. U
 
 Provide an offline backup operation that captures the instance database and all referenced immutable blobs consistently. As the registry and multiple instance databases are introduced, include them in the consistent backup. Write a manifest of versions and hashes.
 
-Restore in isolation with a persistent dispatch hold. Across restarts, the hold blocks new agent launches, claims, and agent-authored issue mutations. Accept exact recovery reports for known runs. Verify references, instance access, cursors, and artifact bytes. Before releasing the hold, reconcile active agent runs and claims, revoke old agent credentials, and require the owner to confirm the original deployment is fenced. See [offline database maintenance](https://github.com/dstoc/shunt/blob/main/docs/offline-backup.md).
+Restore in isolation with a persistent dispatch hold. Across restarts, the hold blocks new agent launches, claims, and agent-authored issue mutations. Accept exact recovery reports for known runs. Verify references, instance access, cursors, and artifact bytes. Before releasing the hold, reconcile active agent runs and claims, revoke old agent credentials, and require the owner to confirm the original deployment is fenced. See [Backup and restore](https://github.com/dstoc/shunt/blob/main/docs/guides/backup-and-restore.md).
 
 ## Deferred design
 
