@@ -76,7 +76,9 @@ fn start(instance: &NamedInstance, root: &Path, key: &str) -> (Process, String) 
 fn mcp_entry_point_uses_current_integration_reads_and_routed_comments() {
     let root = tempfile::tempdir().unwrap();
     let (_server, instance) = NamedInstance::start(root.path(), "work");
-    instance.install_default_workflow(queue_definition());
+    let mut definition = queue_definition();
+    definition["transitions"][0]["actors"][0]["name"] = json!("ci");
+    instance.install_default_workflow(definition);
     let (_, key) = register_actor_with(
         instance.instance_cli(),
         &instance.url,
@@ -105,7 +107,7 @@ fn mcp_entry_point_uses_current_integration_reads_and_routed_comments() {
             .as_array()
             .unwrap()
             .len(),
-        7
+        10
     );
     assert_eq!(
         rpc(&url, 2, "events/list", json!({}))["result"]["events"][0]["name"],
@@ -185,6 +187,52 @@ fn mcp_entry_point_uses_current_integration_reads_and_routed_comments() {
         "{history}"
     );
     grant(&instance, false);
+    wait_until(|| call(&url, "list_routed_issue_actions", select.clone())["isError"] == false);
+    let queue = call(&url, "list_routed_issues", json!({"project":"default"}));
+    let queued = &queue["structuredContent"]["issues"][0];
+    assert!(queued["issue_id"].is_string(), "{queue}");
+    assert!(queue["structuredContent"].get("through").is_none());
+    assert_eq!(
+        call(&url, "list_routed_issues", json!({"project":"outside"}))["isError"],
+        true
+    );
+    let actions = call(&url, "list_routed_issue_actions", select.clone());
+    assert_eq!(
+        actions["structuredContent"]["available_actions"],
+        json!(["activate"]),
+        "{actions}"
+    );
+    let mut take = json!({
+        "project": "default", "issue": "1", "action": "activate", "base_version": version,
+        "workflow_revision": actions["structuredContent"]["workflow_revision"]
+    });
+    let stale = call(&url, "take_routed_issue_action", take.clone());
+    assert!(
+        stale["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 409"),
+        "{stale}"
+    );
+    take["base_version"] = actions["structuredContent"]["version"].clone();
+    let action = call(&url, "take_routed_issue_action", take.clone());
+    assert_eq!(action["isError"], false, "{action}");
+    assert_eq!(
+        action["structuredContent"]["version"],
+        take["base_version"].as_i64().unwrap() + 1
+    );
+    assert_eq!(
+        call(&url, "take_routed_issue_action", take)["isError"],
+        true
+    );
+    assert_eq!(
+        call(
+            &url,
+            "list_routed_issue_actions",
+            json!({"project":"outside","issue":"1"})
+        )["isError"],
+        true
+    );
     assert_eq!(
         call(&url, "list_issue_comments", select.clone())["isError"],
         true

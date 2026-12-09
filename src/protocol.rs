@@ -166,14 +166,7 @@ pub struct TakeAction {
     pub base_version: i64,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TakeClaimAction {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub evidence_versions: Vec<Uuid>,
-    pub base_version: i64,
-    pub workflow_revision: u32,
-}
+pub use shunt_api::routed::{PullRequestEvidence, TakeClaimAction};
 
 /// Conflict detail shared by the server and the CLI's bounded allowlist.
 pub const STALE_ISSUE_MOVE: &str =
@@ -211,12 +204,6 @@ pub struct QualifiedActorWorkflow {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[ts(optional = nullable)]
     pub pull_requests: Vec<PullRequestEvidence>,
-}
-
-#[derive(Serialize, ts_rs::TS)]
-pub struct PullRequestEvidence {
-    pub version_id: Uuid,
-    pub url: String,
 }
 
 #[derive(Serialize, ts_rs::TS)]

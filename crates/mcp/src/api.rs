@@ -11,7 +11,12 @@ use shunt_api::issues::{
     validate_comment_body,
 };
 use shunt_api::projects::{ProjectPage, ProjectView};
-use shunt_api::references::{explicit_project_id, positive_issue_number, valid_instance_id};
+use shunt_api::references::{
+    explicit_project_id, positive_issue_number, valid_id, valid_instance_id,
+};
+use shunt_api::routed::{MAX_REQUIREMENTS, PullRequestEvidence, TakeClaimAction};
+
+mod routed;
 use std::{net::IpAddr, time::Duration};
 use uuid::Uuid;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -69,6 +74,33 @@ struct List {
 struct Show {
     project: String,
     issue: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transition {
+    project: String,
+    issue: String,
+    action: String,
+    base_version: i64,
+    workflow_revision: u32,
+    #[serde(default)]
+    evidence_versions: Vec<Uuid>,
+}
+
+// The action views also carry dynamically scoped gate and entry details.
+// Validate the fields needed by the next transition without dropping the rest.
+#[derive(Deserialize)]
+struct RoutedActionView {
+    #[serde(rename = "issue_id")]
+    _issue_id: Uuid,
+    #[serde(rename = "version")]
+    _version: i64,
+    #[serde(rename = "workflow_revision")]
+    _workflow_revision: u32,
+    #[serde(rename = "available_actions")]
+    _available_actions: Vec<String>,
+    #[serde(default, rename = "pull_requests")]
+    _pull_requests: Vec<PullRequestEvidence>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -142,6 +174,15 @@ impl Api {
         );
         Ok(format!("{}/{issue}", self.issues(project)?))
     }
+    fn routed_issue(&self, project: &str, issue: &str) -> Result<String> {
+        let prefix = self
+            .root
+            .strip_suffix("/projects")
+            .expect("API projects root");
+        let root = self.issue(project, issue)?;
+        let scoped = root.strip_prefix(prefix).expect("qualified issue root");
+        Ok(format!("{prefix}/integration{scoped}"))
+    }
     fn request(&self, method: Method, url: String) -> reqwest::RequestBuilder {
         self.client.request(method, url).bearer_auth(&self.key)
     }
@@ -163,6 +204,73 @@ impl Api {
     }
     pub(crate) async fn call(&self, name: &str, arguments: Value) -> Result<Value> {
         match name {
+            "list_routed_issues" => {
+                let ShowProject { project } = parse(arguments)?;
+                let url = format!("{}/activity", self.project(&project)?);
+                let response = self
+                    .request(Method::GET, url)
+                    .header(reqwest::header::ACCEPT, "text/event-stream")
+                    .send()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("Shunt queue is unavailable"))?;
+                ensure!(
+                    response.status().is_success(),
+                    "Shunt rejected the queue request (HTTP {})",
+                    response.status().as_u16()
+                );
+                routed::opening_snapshot(response).await
+            }
+            "list_routed_issue_actions" => {
+                let Show { project, issue } = parse(arguments)?;
+                let url = format!("{}/workflow", self.routed_issue(&project, &issue)?);
+                self.send::<RoutedActionView>(self.request(Method::GET, url), false)
+                    .await
+            }
+            "take_routed_issue_action" => {
+                let Transition {
+                    project,
+                    issue,
+                    action,
+                    base_version,
+                    workflow_revision,
+                    evidence_versions,
+                } = parse(arguments)?;
+                ensure!(valid_id(&action), "invalid workflow action ID");
+                ensure!(
+                    base_version > 0 && workflow_revision > 0,
+                    "expected positive issue and workflow versions"
+                );
+                ensure!(
+                    evidence_versions.len() <= MAX_REQUIREMENTS,
+                    "too many evidence versions"
+                );
+                let url = format!(
+                    "{}/transition/{action}",
+                    self.routed_issue(&project, &issue)?
+                );
+                let response = self.request(Method::POST, url).json(&TakeClaimAction {
+                    base_version, workflow_revision, evidence_versions,
+                }).send().await.map_err(|_| anyhow::anyhow!("Shunt transition outcome is uncertain. Inspect the current issue before deciding whether to try again."))?;
+                if response.status().as_u16() == 409 {
+                    bail!(
+                        "Shunt rejected the transition (HTTP 409). Inspect the current permitted actions and versions before making a new decision."
+                    );
+                }
+                if response.status().is_server_error() {
+                    bail!(
+                        "Shunt returned HTTP {}. Inspect the current issue before deciding whether to try again.",
+                        response.status().as_u16()
+                    );
+                }
+                ensure!(
+                    response.status().is_success(),
+                    "Shunt rejected the transition (HTTP {})",
+                    response.status().as_u16()
+                );
+                bounded_json::<RoutedActionView>(response).await.context(
+                    "Shunt transition outcome is uncertain. Inspect the current issue before deciding whether to try again.",
+                )
+            }
             "list_projects" => {
                 let ListProjects { after } = parse(arguments)?;
                 ensure!(
@@ -348,7 +456,26 @@ pub(crate) fn catalog() -> Value {
         json!({"type":"string","description":"Project ID within this connection's instance."});
     let issue = json!({"type":"string","description":"Issue number as a string, or issue UUID."});
     let after_version = json!({"type":"integer","minimum":0,"description":"Continue with the previous page's next_after."});
+    let mut routed_transition = tool(
+        "take_routed_issue_action",
+        "Take a permitted action using the versions and evidence from list_routed_issue_actions. If the outcome is uncertain or the versions changed, inspect current state before deciding what to do.",
+        schema(
+            json!({"project":project,"issue":issue,"action":{"type":"string","description":"Action ID from available_actions."},"base_version":{"type":"integer","minimum":1,"description":"Observed issue version."},"workflow_revision":{"type":"integer","minimum":1,"description":"Observed workflow revision."},"evidence_versions":{"type":"array","maxItems":MAX_REQUIREMENTS,"items":{"type":"string","format":"uuid"},"description":"Exact evidence version UUIDs required for the selected action."}}),
+            &[
+                "project",
+                "issue",
+                "action",
+                "base_version",
+                "workflow_revision",
+            ],
+        ),
+        false,
+    );
+    routed_transition["annotations"]["idempotentHint"] = json!(false);
     json!({"tools":[
+        tool("list_routed_issues","Read a complete snapshot of issues currently routed to this integration in a granted project. This does not watch for changes.",schema(json!({"project":project}),&["project"]),true),
+        tool("list_routed_issue_actions","Read permitted actions and current artifact gate and pull request evidence for an issue routed to this integration.",schema(json!({"project":project,"issue":issue}),&["project","issue"]),true),
+        routed_transition,
         tool("list_projects","List granted projects in stable ID order; requires read-projects.",schema(json!({"after":{"type":"string","description":"Continue with the previous page's next_after project ID."}}),&[]),true),
         tool("show_project","Read a granted project's default workflow, pickup and archive settings; requires read-projects.",schema(json!({"project":project}),&["project"]),true),
         tool("list_issue_comments","List current comment bodies on an issue; requires read-issues.",schema(json!({"project":project,"issue":issue,"after":after_version}),&["project","issue"]),true),

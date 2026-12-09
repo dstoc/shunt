@@ -136,6 +136,9 @@ async fn handle(
                     | "list_issue_comments"
                     | "list_comment_revisions"
                     | "append_issue_comment"
+                    | "list_routed_issues"
+                    | "list_routed_issue_actions"
+                    | "take_routed_issue_action"
             ) {
                 return rpc_error(id.clone(), -32602, "Unknown tool");
             }
