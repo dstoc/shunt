@@ -3,6 +3,8 @@
 mod artifacts;
 #[path = "private_mcp/config.rs"]
 mod config;
+#[path = "private_mcp/knowledge.rs"]
+mod knowledge;
 #[path = "private_mcp/runs.rs"]
 mod runs;
 use super::activity::queue_definition;

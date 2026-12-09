@@ -19,6 +19,7 @@ use shunt_api::routed::{MAX_REQUIREMENTS, PullRequestEvidence, TakeClaimAction};
 pub(crate) mod artifacts;
 pub(crate) mod config;
 pub(crate) mod feed;
+pub(crate) mod knowledge;
 mod routed;
 pub(crate) mod runs;
 mod sse;
@@ -383,6 +384,7 @@ impl Api {
                 self.send::<CommentReceipt>(request, true).await
             }
             _ if artifacts::recognized(name) => self.artifact_read(name, arguments).await,
+            _ if knowledge::recognized(name) => self.knowledge_call(name, arguments).await,
             _ if runs::recognized(name) => self.run_read(name, arguments).await,
             _ => self.config_call(name, arguments).await,
         }
@@ -513,7 +515,8 @@ pub(crate) fn catalog() -> Value {
         config::tools()
             .into_iter()
             .chain(runs::tools())
-            .chain(artifacts::tools()),
+            .chain(artifacts::tools())
+            .chain(knowledge::tools()),
     );
     catalog
 }
