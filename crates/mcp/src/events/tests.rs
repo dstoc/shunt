@@ -12,7 +12,7 @@ const SUB: &str = "events/subscribe";
 const UNSUB: &str = "events/unsubscribe";
 struct Auth(Arc<AtomicBool>);
 impl Authority for Auth {
-    async fn feed(&self, _: &str, _: Option<&str>) -> Result<Read> {
+    async fn feed(&self, _: &str, _: Option<Uuid>, _: Option<&str>) -> Result<Read> {
         panic!("synthetic event must not read feed")
     }
     async fn current(&self, _: &str, _: Uuid) -> Result<bool> {
@@ -277,3 +277,5 @@ async fn subscription_capacity_and_mutex_wait_are_bounded() {
 }
 
 mod routed;
+
+mod changed;

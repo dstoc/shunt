@@ -117,10 +117,33 @@ fn mcp_entry_point_uses_current_integration_reads_and_routed_comments() {
     assert!(events.iter().any(|event| event["name"] == "shunt.test"));
     let routed = events.iter().find(|e| e["name"] == "issue.routed").unwrap();
     assert_eq!(routed["inputSchema"]["required"], json!(["project"]));
+    let changed = events
+        .iter()
+        .find(|e| e["name"] == "issue.changed")
+        .unwrap();
+    assert_eq!(
+        changed["inputSchema"]["required"],
+        json!(["project", "issue"])
+    );
     let select = json!({"project":"default","issue":"1"});
     assert_eq!(call(&url, "show_issue", select.clone())["isError"], true);
     assert_eq!(call(&url, "list_projects", json!({}))["isError"], true);
     grant(&instance, true);
+    // This grant includes read-issues but not read-activity. The adapter
+    // must not start a verification callback for this unauthorized issue feed.
+    let subscription = rpc(
+        &url,
+        2,
+        "events/subscribe",
+        json!({
+            "name":"issue.changed","arguments":{"project":"default","issue":issue["issue_id"]},
+            "delivery":{
+                "mode":"webhook","url":"https://receiver.example/changed",
+                "secret":"whsec_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            }
+        }),
+    );
+    assert_eq!(subscription["error"]["code"], -32602, "{subscription}");
     let projects = call(&url, "list_projects", json!({}));
     assert_eq!(projects["isError"], false, "{projects}");
     assert_eq!(projects["structuredContent"]["items"][0]["id"], "default");
