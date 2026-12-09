@@ -46,7 +46,11 @@ fn route_agent(instance: &NamedInstance, condition: &str) {
         .unwrap();
 }
 
-fn accepted(instance: &NamedInstance, task: &str, usage: Value) -> (String, String, String, Value) {
+pub(super) fn accepted(
+    instance: &NamedInstance,
+    task: &str,
+    usage: Value,
+) -> (String, String, String, Value) {
     let issue = named_new_issue(instance, task);
     route_agent(instance, &format!(r#"input.issue.id == "{issue}""#));
     let agent = Agent::admit(&instance.origin, instance.launch_default_agent());
