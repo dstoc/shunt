@@ -268,7 +268,7 @@ mod tests {
     use super::*;
     use crate::artifacts::folder::{CheckedFolder, Publish};
     use crate::artifacts::{ListNames, ShowVersions};
-    use crate::artifacts::{Reaffirm, Upload};
+    use crate::artifacts::{CheckUpload, Reaffirm, Upload};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use ring::digest::{SHA256, digest};
 

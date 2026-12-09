@@ -65,6 +65,23 @@ Metadata includes the version number, its immutable UUID, issue version, kind,
 and content type when available. The tools do not return artifact contents,
 link URLs, or folder manifests and cannot attach or remove anything.
 
+### Attach inline evidence
+
+`attach_issue_artifact` requires `attach-artifacts` **and** an actionable issue
+currently routed to this integration, not `read-artifacts`. Supply the project,
+issue, exact name, observed issue version, request UUID, and an `artifact`:
+`{"kind":"text","text":"..."}`, `{"kind":"link","url":"https://..."}`, or
+`{"kind":"pull_request","url":"https://..."}`. Text can specify a concrete
+`content_type` (default `text/plain`). Links accept HTTP or HTTPS; pull requests
+require HTTPS. Neither accepts credentials in its URL. No URL is fetched.
+
+One call adds an immutable version and advances the issue version, without
+transitioning it. The receipt returns only `version_id`, `version`, and
+`issue_version`. After an uncertain result, repeat the exact arguments and
+request UUID only; an authorized replay returns the original receipt. Do not
+automatically retry a conflict with a newer version. File and folder transfer
+are not supported by this tool.
+
 ## Run history and usage
 
 Run history and usage use separate grants. Neither requires the issue to be
@@ -148,6 +165,7 @@ any project. The server checks the integration grant on every request.
 
 Ordinary MCP requests retain their 32 KiB limit. These writes have larger,
 operation-specific JSON-RPC limits:
+- Inline artifact attachment allows 64 KiB of exact UTF-8 content plus JSON escaping and bounded envelope overhead.
 - Workflow create and replace allow the compact workflow JSON limit plus 1 KiB.
 - Routing policy replacement and journal append or replacement allow the
   maximum JSON-escaped source or text plus 1 KiB. The decoded limits are

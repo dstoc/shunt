@@ -10,6 +10,8 @@ description = "HTTP wire types and references shared by Shunt and its clients"
 typescript = ["dep:ts-rs"]
 
 [dependencies]
+mime = "0.3"
+url = "2"
 serde = { version = "1", features = ["derive"] }
 uuid = { version = "1", features = ["serde"] }
 ts-rs = { version = "12.0.1", optional = true, features = ["uuid-impl", "no-serde-warnings"] }

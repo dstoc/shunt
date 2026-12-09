@@ -1227,7 +1227,7 @@ fn expiry_and_stop_are_independent_and_wrong_execution_cannot_release_capacity()
 
 #[test]
 fn artifact_upload_replay_is_bound_to_the_original_live_claim() {
-    use crate::artifacts::Upload;
+    use crate::artifacts::{CheckUpload, Upload};
     use ring::digest::{SHA256, digest};
 
     let fixture = Fixture::new();

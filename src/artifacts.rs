@@ -1,7 +1,6 @@
 //! Blob-backed evidence. Names are labels and are never used as filesystem paths.
 pub(crate) mod folder;
 
-use std::cell::Cell;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,26 +16,8 @@ use crate::issue_reference::{ConfiguredProject, IssueReference, RunIssueScope};
 
 use crate::{client, store::Error};
 
-pub const LIMIT: usize = 64 * 1024;
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Upload {
-    pub name: String,
-    pub request_id: Uuid,
-    pub base_version: i64,
-    pub sha256: String,
-    #[serde(default = "file_kind")]
-    pub kind: ArtifactKind,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content_type: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
-}
-
-const fn file_kind() -> ArtifactKind {
-    ArtifactKind::File
-}
+pub use shunt_api::artifacts::{LIMIT, Upload, Receipt};
+use shunt_api::artifacts::valid_url;
 
 pub struct Checked {
     pub(crate) upload: Upload,
@@ -44,8 +25,11 @@ pub struct Checked {
     pub(crate) bytes: Bytes,
 }
 
-impl Upload {
-    pub fn check(mut self, bytes: Bytes) -> std::result::Result<Checked, Error> {
+pub(crate) trait CheckUpload {
+    fn check(self, bytes: Bytes) -> std::result::Result<Checked, Error>;
+}
+impl CheckUpload for Upload {
+    fn check(mut self, bytes: Bytes) -> std::result::Result<Checked, Error> {
         check_name(&self.name)?;
         if bytes.len() > LIMIT || self.base_version < 1 {
             return Err(Error::Invalid("invalid artifact size or base version"));
@@ -74,14 +58,7 @@ pub(crate) fn validate_content_type(
     match (kind, content_type) {
         (ArtifactKind::Text, None) => Err(Error::Invalid("text artifacts require a content type")),
         (ArtifactKind::Text | ArtifactKind::File, Some(media))
-            if media == media.trim()
-                && media.len() <= 128
-                && media.bytes().all(|b| matches!(b, b' '..=b'~'))
-                && media.parse::<mime::Mime>().is_ok_and(|parsed| {
-                    !parsed.type_().as_str().contains('*')
-                        && !parsed.subtype().as_str().is_empty()
-                        && !parsed.subtype().as_str().contains('*')
-                }) =>
+            if shunt_api::artifacts::valid_media_type(media) =>
         {
             Ok(())
         }
@@ -116,26 +93,6 @@ pub(crate) fn validate_payload(kind: ArtifactKind, bytes: &[u8]) -> std::result:
     }
 }
 
-fn valid_url(raw: &str, https_only: bool) -> bool {
-    // The URL parser repairs some malformed special URLs. Require the input
-    // to have an explicit scheme and authority and to need no such repair.
-    let Some((scheme, rest)) = raw.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let has_violation = Cell::new(false);
-    !authority.is_empty()
-        && !authority.contains('@')
-        && !raw.contains('\\')
-        && !raw.chars().any(|c| c.is_whitespace() || c.is_control())
-        && (scheme.eq_ignore_ascii_case("https")
-            || !https_only && scheme.eq_ignore_ascii_case("http"))
-        && reqwest::Url::options()
-            .syntax_violation_callback(Some(&|_| has_violation.set(true)))
-            .parse(raw)
-            .is_ok_and(|url| url.has_host() && !has_violation.get())
-}
-
 pub(crate) fn check_name(name: &str) -> std::result::Result<(), Error> {
     if !shunt::workflow::valid_artifact_name(name) {
         return Err(Error::Invalid(
@@ -152,13 +109,6 @@ pub(crate) struct Reaffirm {
     pub source_version: Uuid,
     pub base_version: i64,
     pub request_id: Uuid,
-}
-
-#[derive(Deserialize, Serialize, ts_rs::TS)]
-pub struct Receipt {
-    pub version_id: String,
-    pub version: i64,
-    pub issue_version: i64,
 }
 
 #[derive(Deserialize, Serialize)]
