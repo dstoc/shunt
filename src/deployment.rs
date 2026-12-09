@@ -619,7 +619,7 @@ fn provision_instance(
 impl Command {
     pub(crate) fn run<'a>(self, server: impl FnOnce() -> Result<&'a str>) -> Result<()> {
         let local_keys = || -> Result<_> {
-            let seed = crate::secret("SHUNT_SERVER_SEED")?;
+            let seed = crate::credentials::server_seed()?;
             let keys = crate::auth::Keys::deployment(&seed)?;
             Ok((seed, keys))
         };

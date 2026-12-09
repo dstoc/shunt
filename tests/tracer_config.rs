@@ -65,6 +65,9 @@ async fn instance_list_makes_one_request_to_the_deployment_origin() {
         });
         axum::serve(listener, app).await.unwrap();
     });
+    let key_dir = tempfile::tempdir().unwrap();
+    let key_file = key_dir.path().join("owner.key");
+    std::fs::write(&key_file, "sk-shu-fixture\r\n").unwrap();
     for (selected, args) in [
         (None, vec!["instance", "list"]),
         (Some("not-a-member"), vec!["instance", "list"]),
@@ -74,11 +77,13 @@ async fn instance_list_makes_one_request_to_the_deployment_origin() {
         ),
     ] {
         let mut command = cli();
-        command
-            .env("SHUNT_SERVER", &origin)
-            .env("SHUNT_API_KEY", "sk-shu-fixture");
+        command.env("SHUNT_SERVER", &origin);
         if let Some(id) = selected {
-            command.env("SHUNT_INSTANCE", id);
+            command
+                .env("SHUNT_INSTANCE", id)
+                .env("SHUNT_API_KEY", "sk-shu-fixture");
+        } else {
+            command.env("SHUNT_API_KEY_FILE", &key_file);
         }
         command.args(args);
         assert_eq!(
@@ -1313,6 +1318,49 @@ async fn config_reports_key_presence_without_contacting_the_api() {
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+}
+
+#[tokio::test]
+async fn file_credentials_report_the_source_and_reject_conflicting_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("synthetic-path");
+    std::fs::write(&file, "sk-she-synthetic-file-key\n").unwrap();
+    let output = cli()
+        .env("SHUNT_API_KEY_FILE", &file)
+        .args(["config", "--json"])
+        .output()
+        .unwrap();
+    assert_no_marker(&output);
+    assert_eq!(
+        parse_report(output)["key"],
+        json!({"name":"SHUNT_API_KEY","present":true,"source":"file","kind":"integration"})
+    );
+
+    for (name, file_name, args) in [
+        (
+            "SHUNT_API_KEY",
+            "SHUNT_API_KEY_FILE",
+            &["instance", "list"][..],
+        ),
+        (
+            "SHUNT_SERVER_SEED",
+            "SHUNT_SERVER_SEED_FILE",
+            &["serve", "--deployment", "."][..],
+        ),
+    ] {
+        let mut command = cli();
+        command
+            .env(name, "synthetic-literal")
+            .env(file_name, &file)
+            .args(args);
+        let output = bounded_output(command).await;
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert_no_marker(&output);
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("set only one of {name} and {file_name}"))
+        );
+    }
 }
 
 fn assert_no_marker(output: &Output) {

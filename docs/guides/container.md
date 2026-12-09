@@ -9,41 +9,55 @@ the data volume in your user namespace.
 
 ## Initialize once
 
-Choose a new secrets directory and a new volume for each deployment. This
-block stops if either name already exists. Back up the seed and owner key
-separately from the data volume; do not generate a new seed on restart.
+Set `owner_user` and `instance` to the IDs you want. These are local shell
+variables used only for initialization. In this example, the owner is `owner`
+and the first instance is `work`.
+
+Use a new secrets directory, a new Podman volume, and a new Podman secret
+name for each deployment. The commands stop rather than overwrite any of
+them. Start with `SHUNT_SERVER_SEED` and `SHUNT_API_KEY` unset.
 
 ```bash
 (
   set -euo pipefail
+  owner_user=owner
+  instance=work
   umask 077
   image=$(cat image.txt)
   podman pull --platform linux/amd64 "$image"
   mkdir -m 700 shunt-secrets
   podman volume create shunt-data
   openssl rand -hex 32 > shunt-secrets/server.seed
+  podman secret create shunt-server-seed shunt-secrets/server.seed
   fingerprint=$(shunt member key --key-file shunt-secrets/owner.key | jq -er .fingerprint)
 
-  SHUNT_SERVER_SEED="$(cat shunt-secrets/server.seed)" \
-    podman run --rm --network none --env SHUNT_SERVER_SEED \
+  podman run --rm --network none \
+    --secret shunt-server-seed,type=mount,uid=10001,gid=10001,mode=0400 \
+    --env SHUNT_SERVER_SEED_FILE=/run/secrets/shunt-server-seed \
     --volume shunt-data:/var/lib/shunt "$image" instance init \
-    --deployment /var/lib/shunt/deployment --user owner \
-    --fingerprint "$fingerprint" --initial-instance work
+    --deployment /var/lib/shunt/deployment --user "$owner_user" \
+    --fingerprint "$fingerprint" --initial-instance "$instance"
 )
 ```
 
-Only the fingerprint is needed for initialization. The owner key stays on
-the host. Supply the same seed whenever you open the deployment. Podman
-users with access to this container can inspect its configured environment.
+Podman mounts the seed as a file readable by the server’s UID. The container
+receives the path, not the seed value, in its environment. The owner key stays
+on the host; initialization uses only its fingerprint.
+
+Keep a private backup of `shunt-secrets/server.seed` and `shunt-secrets/owner.key`
+separate from the data volume. Restart or restore with the **original seed**.
+If you restore on another host, create the Podman secret from that backed-up
+seed instead of generating a new one.
 
 ## Start and connect
 
 ```bash
-SHUNT_SERVER_SEED="$(cat shunt-secrets/server.seed)" \
-  podman run -d --name shunt-server --network host --env SHUNT_SERVER_SEED \
+podman run -d --name shunt-server --network host \
+  --secret shunt-server-seed,type=mount,uid=10001,gid=10001,mode=0400 \
+  --env SHUNT_SERVER_SEED_FILE=/run/secrets/shunt-server-seed \
   --volume shunt-data:/var/lib/shunt "$(cat image.txt)"
-curl --fail http://127.0.0.1:3000/readyz
-SHUNT_SERVER=http://127.0.0.1:3000 SHUNT_API_KEY="$(cat shunt-secrets/owner.key)" \
+curl --fail --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:3000/readyz
+SHUNT_SERVER=http://127.0.0.1:3000 SHUNT_API_KEY_FILE="$PWD/shunt-secrets/owner.key" \
   shunt instance list
 ```
 

@@ -37,11 +37,11 @@ impl Options {
             server: Server { origin, source },
             key: {
                 let name = crate::api_key::ENV;
-                let present = std::env::var_os(name).is_some();
+                let setting = crate::api_key::configured()?;
                 KeySetting {
                     name,
-                    present,
-                    source: present.then_some("environment"),
+                    present: setting.is_some(),
+                    source: setting.map(|s| s.source),
                     kind: crate::api_key::Kind::from_env(),
                 }
             },
@@ -53,12 +53,10 @@ impl Options {
                 "API origin {} ({})",
                 report.server.origin, report.server.source
             );
-            let status = if report.key.present {
-                "set (environment)"
-            } else {
-                "unset"
-            };
-            println!("{} {status}", report.key.name);
+            match report.key.source {
+                Some(source) => println!("{} set ({source})", report.key.name),
+                None => println!("{} unset", report.key.name),
+            }
         }
         Ok(())
     }
