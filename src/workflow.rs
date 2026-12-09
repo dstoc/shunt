@@ -33,10 +33,7 @@ pub enum Actor {
     User,
 }
 
-pub fn valid_artifact_name(name: &str) -> bool {
-    !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
-}
-
+pub use shunt_api::artifacts::valid_artifact_name;
 pub use shunt_api::references::valid_id;
 
 /// The entry version stays fixed for the duration of this visit to the state.
