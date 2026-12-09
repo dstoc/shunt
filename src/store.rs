@@ -415,9 +415,10 @@ impl Store {
             // SQLite may need to roll back a hot journal before reading the schema.
             Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?
         };
-        db.execute_batch(
-            "PRAGMA foreign_keys=ON; PRAGMA locking_mode=EXCLUSIVE; PRAGMA synchronous=FULL;",
-        )?;
+        let sync_mode = if cfg!(test) { "OFF" } else { "FULL" };
+        db.execute_batch(&format!(
+            "PRAGMA foreign_keys=ON; PRAGMA locking_mode=EXCLUSIVE; PRAGMA synchronous={sync_mode};"
+        ))?;
         if let Some(boundary) = boundary {
             boundary.attach(&db)?;
         } else if !fresh {
