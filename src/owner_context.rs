@@ -3,7 +3,8 @@ use std::{fs::File, io::Read, path::PathBuf};
 use anyhow::{Result, ensure};
 use reqwest::{Method, header::CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
-use shunt::context::{ContextPayload, ContextScope, SKILL_MAX_TOTAL_BYTES};
+use shunt::context::{ContextPayload, ContextScope};
+pub(crate) use shunt_api::context::PUT_LIMIT;
 use uuid::Uuid;
 
 use crate::{
@@ -14,10 +15,6 @@ use crate::{
 
 pub(crate) const ITEMS: &str = "/v1/context/items";
 pub(crate) const SHARED_ITEMS: &str = "/v1/context/shared/items";
-// JSON can encode one decoded byte as six bytes. The skill limit includes
-// paths and contents. The remaining 32 KiB covers bounded metadata, the
-// request envelope, and at most 16 file objects. Other context kinds are smaller.
-pub(crate) const PUT_LIMIT: usize = 6 * SKILL_MAX_TOTAL_BYTES + 32 * 1024;
 const FILE_LIMIT: u64 = 2 * 1024 * 1024;
 const RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
 
@@ -30,12 +27,7 @@ pub(crate) struct Item {
     pub payload: ContextPayload,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Put {
-    pub base_revision: i64,
-    pub item: Item,
-}
+pub(crate) type Put = shunt_api::context::Put<Item>;
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {

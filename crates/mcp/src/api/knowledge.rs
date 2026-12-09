@@ -9,6 +9,9 @@ use shunt_api::journals::{
 };
 use uuid::Uuid;
 
+mod context_write;
+pub(crate) use context_write::MAX_CONTEXT_FRAME;
+
 const LIST_CONTEXT: &str = "list_project_context";
 const SHOW_CONTEXT: &str = "show_project_context";
 const LIST_SHARED: &str = "list_shared_context";
@@ -22,23 +25,24 @@ pub(crate) fn large_frame_limit(name: &str) -> Option<usize> {
     match name {
         APPEND => Some(JOURNAL_ENTRY_LIMIT * 6 + 1024),
         REPLACE => Some(MAX_JOURNAL_FRAME),
-        _ => None,
+        _ => context_write::large_frame_limit(name),
     }
 }
 const MAX_CURSOR: usize = 4096;
 
 pub(crate) fn recognized(name: &str) -> bool {
-    matches!(
-        name,
-        LIST_CONTEXT
-            | SHOW_CONTEXT
-            | LIST_SHARED
-            | SHOW_SHARED
-            | SHOW_JOURNAL
-            | LIST_VERSIONS
-            | APPEND
-            | REPLACE
-    )
+    context_write::recognized(name)
+        || matches!(
+            name,
+            LIST_CONTEXT
+                | SHOW_CONTEXT
+                | LIST_SHARED
+                | SHOW_SHARED
+                | SHOW_JOURNAL
+                | LIST_VERSIONS
+                | APPEND
+                | REPLACE
+        )
 }
 
 #[derive(Deserialize)]
@@ -135,7 +139,7 @@ struct ContextRecord {
     payload: Option<Payload>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
     Prompt,
@@ -249,6 +253,9 @@ impl Api {
                 .expect("API projects root");
             format!("{base}/context/shared/items")
         };
+        if context_write::recognized(name) {
+            return self.context_write(name, args).await;
+        }
         match name {
             LIST_CONTEXT | LIST_SHARED => {
                 let (url, token) = if name == LIST_CONTEXT {
@@ -391,7 +398,7 @@ impl Api {
     }
 }
 
-pub(super) fn tools() -> [Value; 8] {
+pub(super) fn tools() -> impl Iterator<Item = Value> {
     let project =
         json!({"type":"string","description":"Project ID within this connection's instance."});
     let item = json!({"type":"string","format":"uuid","description":"Context item UUID."});
@@ -467,5 +474,5 @@ pub(super) fn tools() -> [Value; 8] {
             ),
             true,
         ),
-    ]
+    ].into_iter().chain(context_write::tools())
 }

@@ -87,6 +87,20 @@ provider reports, or billing.
 - `list_shared_context` and `show_shared_context` require
   `read-shared-context`. They include only instance and shared-state items
   and work with a no-projects grant. They do not accept a project.
+- `create_project_context`, `replace_project_context`, and
+  `delete_project_context` require `manage-context` in the selected project.
+  Create takes a fresh item UUID. Replace and delete take the observed revision.
+  Create and replace take a complete item: position, name, and a typed prompt,
+  skill, repository, or environment payload. Specify a workflow state UUID for
+  state-specific context, or omit it for the entire project. Replacement does
+  not change an item's kind. Deletion tombstones the item without purging its
+  retained revisions and cannot be undone.
+- Context writes can change instructions, skill files, repository checkouts,
+  and non-secret environment settings for future launches. The adapter stores
+  the supplied text; it does not run it or fetch repositories. Do not put
+  credentials in context. After a failed or uncertain write, read the current
+  item before deciding what to do. The adapter does not retry or refresh the
+  revision.
 - `show_journal` and `list_journal_versions` require `read-journals` or
   `manage-journals` in the named project. Supply a known workflow state UUID.
   Omit `version` for the current journal. The version list contains metadata,

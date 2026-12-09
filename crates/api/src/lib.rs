@@ -2,6 +2,7 @@
 pub mod artifacts;
 pub mod comments;
 pub mod config;
+pub mod context;
 pub mod issues;
 pub mod journals;
 pub mod projects;
