@@ -53,14 +53,7 @@ pub(crate) struct QualifiedActorEvent {
     pub issue_version: i64,
 }
 
-#[derive(serde::Serialize, ts_rs::TS)]
-pub(crate) struct QualifiedActorIssue {
-    pub issue_id: Uuid,
-    pub workflow_revision: u32,
-    pub workflow_state: Uuid,
-    pub state_entry_version: i64,
-    pub version: i64,
-}
+pub(crate) use shunt_api::routed::QualifiedActorIssue;
 
 pub(crate) struct ActorActivity {
     pub(crate) principal: integration_keys::Principal,

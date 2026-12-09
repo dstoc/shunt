@@ -9,7 +9,7 @@ use std::io;
 use tokio::sync::OwnedSemaphorePermit;
 
 const STREAM_LIMIT: usize = 4;
-const SNAPSHOT_BYTES: usize = 256 * 1024;
+use shunt_api::routed::MAX_QUEUE_SNAPSHOT_BYTES as SNAPSHOT_BYTES;
 const PAGE_BYTES: usize = 16 * 1024;
 const IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 

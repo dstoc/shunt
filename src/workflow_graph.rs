@@ -12,7 +12,7 @@ pub const MAX_DEFINITION_BYTES: usize = 64 * 1024;
 const MAX_STATES: usize = 64;
 const MAX_TRANSITIONS: usize = 256;
 const MAX_ACTORS: usize = 16;
-pub const MAX_REQUIREMENTS: usize = 16;
+pub use shunt_api::routed::MAX_REQUIREMENTS;
 const MAX_DESCRIPTION_BYTES: usize = 4096;
 
 // A startup file can spell UUIDs without hyphens and use a one-digit revision.

@@ -3,6 +3,7 @@ pub mod comments;
 pub mod issues;
 pub mod projects;
 pub mod references;
+pub mod routed;
 
 #[cfg(test)]
 mod tests;
