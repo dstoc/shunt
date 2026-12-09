@@ -1,4 +1,6 @@
 //! Disposable named Shunt instance and real `shunt mcp` entry point. No tunnel or callback.
+#[path = "private_mcp/artifacts.rs"]
+mod artifacts;
 #[path = "private_mcp/config.rs"]
 mod config;
 #[path = "private_mcp/knowledge.rs"]

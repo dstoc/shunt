@@ -163,6 +163,7 @@ async fn handle(State(s): State<Service>, headers: HeaderMap, request: Request) 
                     | "take_routed_issue_action"
             ) && !api::config::recognized(name)
                 && !api::runs::recognized(name)
+                && !api::artifacts::recognized(name)
                 && !api::knowledge::recognized(name)
             {
                 return rpc_error(id.clone(), -32602, "Unknown tool");

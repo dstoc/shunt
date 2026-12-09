@@ -37,6 +37,22 @@ Project and issue tools take a project ID in the configured instance, except for
 
 A routed transition has no replay receipt or automatic retry. After a conflict or uncertain result, inspect current state before deciding whether to take a new action. Routed tools do not require `read-issues` or grant general artifact access.
 
+## Artifact metadata
+
+These tools require `read-artifacts` on the named project. They do not require
+the issue to be routed to the integration or grant access to the issue itself.
+
+- `list_issue_artifacts`: List artifact names and current version metadata.
+  Pass `next_after` as `after` to continue on the same issue.
+- `show_issue_artifact`: Read metadata for a named artifact. Omit `version`
+  for the current version, or set it to an exact numbered version.
+- `list_issue_artifact_versions`: Read current and older version metadata.
+  Pass `next_before` as `before` with the same issue and name to continue.
+
+Metadata includes the version number, its immutable UUID, issue version, kind,
+and content type when available. The tools do not return artifact contents,
+link URLs, or folder manifests and cannot attach or remove anything.
+
 ## Run history and usage
 
 Run history and usage use separate grants. Neither requires the issue to be
