@@ -68,6 +68,9 @@ fn single_header(h: &HeaderMap, k: &str, matches: impl FnOnce(&str) -> bool) -> 
         .is_some_and(matches)
         && values.next().is_none()
 }
+fn rejected_frame(status: StatusCode) -> Response {
+    (status, Json(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Expected a JSON request"}}))).into_response()
+}
 async fn handle(State(s): State<Service>, headers: HeaderMap, request: Request) -> Response {
     if !headers
         .get_all(header::ACCEPT)
@@ -78,14 +81,19 @@ async fn handle(State(s): State<Service>, headers: HeaderMap, request: Request) 
     {
         return StatusCode::NOT_ACCEPTABLE.into_response();
     }
-    // Determine the actual envelope size, including for chunked bodies, while
-    // retaining Axum's JSON MIME and parse error handling.
+    // Determine the real envelope size even with chunked transfer. Retain
+    // Axum's usual JSON MIME and syntax checks.
     let (parts, body) = request.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, api::config::MAX_FRAME).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let bytes = match axum::body::to_bytes(body, api::config::MAX_FRAME).await {
+        Ok(bytes) => bytes,
+        Err(_) => return rejected_frame(StatusCode::PAYLOAD_TOO_LARGE),
     };
     let size = bytes.len();
-    let frame=match Json::<Value>::from_request(Request::from_parts(parts, axum::body::Body::from(bytes)), &s).await {Ok(Json(v))=>v,Err(e)=>return (e.status(),Json(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Expected a JSON request"}}))).into_response()};
+    let request = Request::from_parts(parts, axum::body::Body::from(bytes));
+    let frame = match Json::<Value>::from_request(request, &s).await {
+        Ok(Json(frame)) => frame,
+        Err(err) => return rejected_frame(err.status()),
+    };
     let limit = if frame["method"] == "tools/call" {
         frame["params"]["name"]
             .as_str()
@@ -95,7 +103,7 @@ async fn handle(State(s): State<Service>, headers: HeaderMap, request: Request) 
     }
     .unwrap_or(32 * 1024);
     if size > limit {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        return rejected_frame(StatusCode::PAYLOAD_TOO_LARGE);
     }
     if frame["jsonrpc"] != "2.0" || !frame.is_object() {
         return rpc_error(Value::Null, -32600, "Invalid JSON-RPC request");

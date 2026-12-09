@@ -46,3 +46,25 @@ The adapter checks Shunt authority before starting each send. It cannot recall a
 ## Before enabling a real connection
 
 Automated tests exercise the Shunt entry point with a disposable server and rehearse callback verification, retry, restart, key rotation and revocation with a mock receiver. They do not establish account isolation on ChatGPT. Before granting a real integration access, verify two distinct users in the same ChatGPT workspace cannot list, invoke, refresh or receive each other's private connection; then disconnect/revoke one and verify the other still works. Start with synthetic data only.
+
+### Instance configuration
+
+A dedicated administration connection can manage configuration without access to
+any project. The server checks the integration grant on every request.
+
+- With `read-workflows` or `manage-workflows`, use `list_workflows` (pass
+  `next_after` back as `after`) and `show_workflow` (optionally at a saved
+  revision). With `manage-workflows`, use `create_workflow` with a complete
+  new definition and no revision; use `replace_workflow` with the complete
+  edited definition, retaining its ID and observed revision. Retire an unused
+  workflow with `retire_workflow` and its observed revision.
+- With `manage-routing-policy`, use `show_routing_policy` and
+  `replace_routing_policy`. Supply the complete Rego source (up to 16 KiB UTF-8)
+  and the observed `base_revision`. No workflow permission is implied.
+- Conflicts are reported without retrying. Read the current configuration after
+  a conflict or uncertain write before deciding whether to make another change.
+  Instance configuration tools do not accept a project, instance override, or key.
+
+Ordinary MCP requests retain their 32 KiB limit. Only a complete workflow
+or policy write may use a larger JSON-RPC envelope: the compact workflow JSON
+limit or the maximum JSON-escaped policy source, plus 1 KiB for the frame.

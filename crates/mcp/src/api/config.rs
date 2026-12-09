@@ -57,10 +57,15 @@ struct Retire {
 struct Empty {}
 
 async fn response(request: reqwest::RequestBuilder, write: bool) -> Result<Response> {
-    let response = request.send().await.map_err(|_| {
-        if write {anyhow::anyhow!("Configuration write outcome unknown. Read the current configuration before deciding what to do.")}
-        else {anyhow::anyhow!("Shunt is unavailable")}
-    })?;
+    let on_failure = if write {
+        "Configuration write outcome unknown. Read the current configuration before deciding what to do."
+    } else {
+        "Shunt is unavailable"
+    };
+    let response = request
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!(on_failure))?;
     if write && response.status() == StatusCode::CONFLICT {
         bail!(
             "Shunt rejected the configuration change (HTTP 409). Read the current configuration and reconsider the change; no retry was made."
@@ -110,16 +115,18 @@ impl Api {
                 bounded_json::<WorkflowDefinition>(response(r, false).await?).await
             }
             "create_workflow" | "replace_workflow" => {
+                if name == "create_workflow" {
+                    ensure!(
+                        args["definition"].get("revision").is_none(),
+                        "omit the revision for a new workflow"
+                    );
+                }
                 let Save { definition } = parse(args)?;
                 ensure!(
                     !definition.id.is_nil() && !definition.initial_state_id.is_nil(),
                     "expected workflow and initial state UUIDs"
                 );
                 let (method, url) = if name == "create_workflow" {
-                    ensure!(
-                        definition.revision == 0,
-                        "omit the revision for a new workflow"
-                    );
                     (Method::POST, workflows)
                 } else {
                     ensure!(
