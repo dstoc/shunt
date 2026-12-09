@@ -37,7 +37,14 @@ A routed transition has no replay receipt or automatic retry. After a conflict o
 
 ## Verify event delivery
 
-The adapter advertises one [OpenAI MCP event](https://developers.openai.com/plugins/build/mcp-events): `shunt.test`. It requires `read-issues` on the subscribed project. Each new subscription creates **one synthetic occurrence**, containing only the project ID. Refreshing it does not create another. It does not stream real issue activity or offer source replay; its protocol cursor is always null.
+Both [MCP events](https://developers.openai.com/plugins/build/mcp-events) require an explicit project ID in the connection's instance:
+
+- `shunt.test` checks delivery. It requires `read-issues` and sends one synthetic occurrence per new subscription. A refresh does not send another.
+- `issue.routed` reports entries into the integration's queue. A project grant is sufficient; `read-issues` is not required. The callback's `data` is `{"project":"ops","issue":"<issue UUID>"}`. Read the current permitted actions before deciding what to do. Initial queue contents, updates, and exits do not notify.
+
+The adapter stores the Shunt checkpoint privately, in the same transaction as pending events. It resumes after a restart. If Shunt rejects the checkpoint, it takes a new quiet snapshot; entries missed across that gap are not reconstructed. Use `list_routed_issues` to reconcile the current queue. Caller-supplied replay cursors are not supported.
+
+The adapter reads up to one source page (64 occurrences) per subscription at a time and waits for that page's deliveries to settle before advancing. An idle source read yields to other subscriptions after two seconds. Callback retries use the same event ID. If an issue is no longer routed here, the adapter drops its pending occurrence without sending it.
 
 Callback verification and delivery use HTTPS, signed requests and the approved origin. The private outbox retains the event ID, occurrence timestamp and body across restart. A retry has a fresh signature timestamp, so receivers must deduplicate by event ID. A subscription may live for up to 24 hours. Each adapter admits at most 64 subscriptions and attempts a delivery at most eight times. Unsubscribe, expiration or loss of project access suppresses subsequent sends; a receiver's HTTP 410 removes the subscription, and 413 ends delivery of that event.
 

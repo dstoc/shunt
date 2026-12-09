@@ -16,7 +16,9 @@ use shunt_api::references::{
 };
 use shunt_api::routed::{MAX_REQUIREMENTS, PullRequestEvidence, TakeClaimAction};
 
+pub(crate) mod feed;
 mod routed;
+mod sse;
 use std::{net::IpAddr, time::Duration};
 use uuid::Uuid;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
