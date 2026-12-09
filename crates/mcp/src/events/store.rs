@@ -150,6 +150,12 @@ impl Store {
             .execute("DELETE FROM subscription WHERE id=?1", [id])?;
         Ok(())
     }
+    // Lack of read-issues invalidates synthetic subscriptions for the project,
+    // but it says nothing about authority to receive routed work there.
+    pub fn forget_synthetic_project(&self, project: &str) -> Result<()> {
+        self.db.execute("DELETE FROM subscription WHERE project=?1 AND NOT EXISTS(SELECT 1 FROM routed_feed f WHERE f.subscription=subscription.id)",[project])?;
+        Ok(())
+    }
     pub fn available(&self, id: &str) -> Result<bool> {
         Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM subscription WHERE id=?1) OR (SELECT count(*) FROM subscription) < ?2",params![id,MAX_SUBSCRIPTIONS],|r|r.get(0))?)
     }

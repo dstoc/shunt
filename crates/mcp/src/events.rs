@@ -227,7 +227,7 @@ impl<A: Authority, R: Receiver> Engine<A, R> {
             }
         } else {
             if !self.api.allows(&project).await? {
-                store.remove(&id)?;
+                store.forget_synthetic_project(&project)?;
                 anyhow::bail!("project access denied")
             }
             None
@@ -305,7 +305,7 @@ impl<A: Authority, R: Receiver> Engine<A, R> {
                 if job.issue.is_some() {
                     store.settle(&job, "no_longer_routed")?
                 } else {
-                    store.remove(&job.subscription)?
+                    store.forget_synthetic_project(&job.project)?
                 }
                 return Ok(());
             }
