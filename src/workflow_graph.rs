@@ -3,136 +3,19 @@
 
 use std::collections::HashSet;
 
-use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use uuid::Uuid;
 
 use crate::workflow::{valid_artifact_name, valid_id};
 
-pub const MAX_DEFINITION_BYTES: usize = 64 * 1024;
-const MAX_STATES: usize = 64;
-const MAX_TRANSITIONS: usize = 256;
-const MAX_ACTORS: usize = 16;
+pub use shunt_api::config::{
+    ActionActor, ArtifactKind, ArtifactRequirement, MAX_DEFINITION_BYTES, MAX_WORKFLOW_EDIT_BYTES,
+    State, StateCategory, Transition, WorkflowDefinition, WorkflowPage, WorkflowSummary,
+};
+use shunt_api::config::{MAX_STATES, MAX_TRANSITIONS};
 pub use shunt_api::routed::MAX_REQUIREMENTS;
+const MAX_ACTORS: usize = 16;
 const MAX_DESCRIPTION_BYTES: usize = 4096;
-
-// A startup file can spell UUIDs without hyphens and use a one-digit revision.
-// Budget the extra bytes needed by its compact, canonical editor response.
-pub const MAX_WORKFLOW_EDIT_BYTES: usize =
-    MAX_DEFINITION_BYTES + 4 * (2 + MAX_STATES + 3 * MAX_TRANSITIONS) + 9;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
-pub struct WorkflowSummary {
-    pub id: Uuid,
-    pub name: String,
-    pub revision: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
-pub struct WorkflowPage {
-    pub items: Vec<WorkflowSummary>,
-    pub next_after: Option<Uuid>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
-#[serde(deny_unknown_fields)]
-pub struct WorkflowDefinition {
-    pub id: Uuid,
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub revision: u32,
-    pub initial_state_id: Uuid,
-    pub states: Vec<State>,
-    pub transitions: Vec<Transition>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
-#[serde(deny_unknown_fields)]
-pub struct State {
-    pub id: Uuid,
-    pub name: String,
-    pub position: u32,
-    pub category: StateCategory,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
-#[serde(rename_all = "snake_case")]
-pub enum StateCategory {
-    Backlog,
-    Active,
-    Terminal,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
-#[serde(deny_unknown_fields)]
-pub struct Transition {
-    pub id: Uuid,
-    pub action: String,
-    pub source_state_id: Uuid,
-    pub destination_state_id: Uuid,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub actors: Option<Vec<ActionActor>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub requirements: Vec<ArtifactRequirement>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, ts_rs::TS)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ActionActor {
-    User,
-    Agent,
-    External { name: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
-#[serde(deny_unknown_fields)]
-pub struct ArtifactRequirement {
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub kind: Option<ArtifactKind>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub content_type_prefix: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
-#[serde(rename_all = "snake_case")]
-pub enum ArtifactKind {
-    Text,
-    Link,
-    PullRequest,
-    File,
-    Folder,
-}
-
-impl ArtifactKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Text => "text",
-            Self::Link => "link",
-            Self::PullRequest => "pull_request",
-            Self::File => "file",
-            Self::Folder => "folder",
-        }
-    }
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "text" => Some(Self::Text),
-            "link" => Some(Self::Link),
-            "pull_request" => Some(Self::PullRequest),
-            "file" => Some(Self::File),
-            "folder" => Some(Self::Folder),
-            _ => None,
-        }
-    }
-    pub const fn is_blob(self) -> bool {
-        !matches!(self, Self::Folder)
-    }
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum DefinitionError {
@@ -144,8 +27,13 @@ pub enum DefinitionError {
     Invalid(&'static str),
 }
 
-impl WorkflowDefinition {
-    pub fn parse_json(bytes: &[u8]) -> Result<Self, DefinitionError> {
+pub trait WorkflowDefinitionExt: Sized {
+    fn parse_json(bytes: &[u8]) -> Result<Self, DefinitionError>;
+    fn validate(&self) -> Result<(), DefinitionError>;
+}
+
+impl WorkflowDefinitionExt for WorkflowDefinition {
+    fn parse_json(bytes: &[u8]) -> Result<Self, DefinitionError> {
         if bytes.len() > MAX_DEFINITION_BYTES {
             return Err(DefinitionError::TooLarge);
         }
@@ -154,7 +42,7 @@ impl WorkflowDefinition {
         Ok(definition)
     }
 
-    pub fn validate(&self) -> Result<(), DefinitionError> {
+    fn validate(&self) -> Result<(), DefinitionError> {
         use DefinitionError::Invalid;
         if self.id.is_nil() || self.revision == 0 || !valid_name(&self.name) {
             return Err(Invalid("invalid workflow identity, revision, or name"));
@@ -219,49 +107,46 @@ impl WorkflowDefinition {
                     "invalid or ambiguous action name at this source state",
                 ));
             }
-            transition.validate_requirements()?;
+            validate_requirements(transition)?;
         }
         Ok(())
     }
 }
 
-impl Transition {
-    fn validate_requirements(&self) -> Result<(), DefinitionError> {
-        use DefinitionError::Invalid;
-        if let Some(actors) = &self.actors {
-            let mut seen = HashSet::new();
-            if actors.is_empty()
-                || actors.len() > MAX_ACTORS
-                || actors.iter().any(|actor| {
-                    matches!(actor, ActionActor::External { name } if !valid_id(name))
-                        || !seen.insert(actor)
-                })
-            {
-                return Err(Invalid("invalid or duplicate action actor restriction"));
-            }
+fn validate_requirements(transition: &Transition) -> Result<(), DefinitionError> {
+    use DefinitionError::Invalid;
+    if let Some(actors) = &transition.actors {
+        let mut seen = HashSet::new();
+        if actors.is_empty()
+            || actors.len() > MAX_ACTORS
+            || actors.iter().any(|actor| {
+                matches!(actor, ActionActor::External { name } if !valid_id(name))
+                    || !seen.insert(actor)
+            })
+        {
+            return Err(Invalid("invalid or duplicate action actor restriction"));
         }
-        if self.requirements.len() > MAX_REQUIREMENTS {
-            return Err(Invalid("too many artifact requirements"));
-        }
-        let mut names = HashSet::new();
-        for requirement in &self.requirements {
-            if !valid_artifact_name(&requirement.name) || !names.insert(requirement.name.as_str()) {
-                return Err(Invalid("invalid or duplicate required artifact name"));
-            }
-            if let Some(prefix) = &requirement.content_type_prefix {
-                let has_content_type = matches!(
-                    requirement.kind,
-                    None | Some(ArtifactKind::Text | ArtifactKind::File)
-                );
-                if !has_content_type || !valid_content_type_prefix(prefix) {
-                    return Err(Invalid("invalid content-type prefix for required artifact"));
-                }
-            }
-        }
-        Ok(())
     }
+    if transition.requirements.len() > MAX_REQUIREMENTS {
+        return Err(Invalid("too many artifact requirements"));
+    }
+    let mut names = HashSet::new();
+    for requirement in &transition.requirements {
+        if !valid_artifact_name(&requirement.name) || !names.insert(requirement.name.as_str()) {
+            return Err(Invalid("invalid or duplicate required artifact name"));
+        }
+        if let Some(prefix) = &requirement.content_type_prefix {
+            let has_content_type = matches!(
+                requirement.kind,
+                None | Some(ArtifactKind::Text | ArtifactKind::File)
+            );
+            if !has_content_type || !valid_content_type_prefix(prefix) {
+                return Err(Invalid("invalid content-type prefix for required artifact"));
+            }
+        }
+    }
+    Ok(())
 }
-
 /// Validate each workflow and enforce instance-wide IDs within each record kind.
 pub fn validate_instance_definitions(
     workflows: &[WorkflowDefinition],

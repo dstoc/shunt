@@ -15,19 +15,7 @@ pub const FIXED_CHOICE: crate::routing::ModelEffort<'static> = crate::routing::M
 pub const LOG_LIMIT: usize = 64 * 1024;
 pub const USAGE_LIMIT: usize = 16 * 1024;
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
-pub struct Policy {
-    #[ts(type = "number")]
-    pub revision: i64,
-    pub source: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReplacePolicy {
-    pub base_revision: i64,
-    pub source: String,
-}
+pub use shunt_api::config::{Policy, ReplacePolicy};
 
 /// Maximum UTF-8 bytes in an issue description.
 pub const ISSUE_DESCRIPTION_LIMIT: usize = 8192;
