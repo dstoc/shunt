@@ -1,5 +1,6 @@
-//! Explicit metadata allowlist. Never return manifests, paths or artifact bytes.
+//! Explicit metadata allowlist; content is returned only by the dedicated read tool.
 mod attach;
+pub(crate) mod content;
 use super::{Api, Method, Result, Value, ensure, json, parse, schema, tool};
 pub(crate) use attach::large_frame_limit;
 use serde::{Deserialize, Serialize};
@@ -10,7 +11,7 @@ const SHOW: &str = "show_issue_artifact";
 const HISTORY: &str = "list_issue_artifact_versions";
 
 pub(crate) fn recognized(name: &str) -> bool {
-    matches!(name, LIST | SHOW | HISTORY | attach::TOOL)
+    matches!(name, LIST | SHOW | HISTORY | attach::TOOL | content::TOOL)
 }
 
 #[derive(Deserialize)]
@@ -111,13 +112,14 @@ impl Api {
     }
 }
 
-pub(super) fn tools() -> [Value; 4] {
+pub(super) fn tools() -> [Value; 5] {
     let project =
         json!({"type":"string","description":"Project ID in this connection's instance."});
     let issue = json!({"type":"string","description":"Issue number as a string, or issue UUID."});
     let name = json!({"type":"string","description":"Exact, case-sensitive artifact name.","minLength":1,"maxLength":128});
     [
         attach::tool_definition(),
+        content::tool_definition(),
         tool(
             LIST,
             "List attached artifact names and current version metadata. Requires read-artifacts.",

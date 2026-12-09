@@ -15,18 +15,11 @@ use uuid::Uuid;
 
 use crate::store::Error;
 
-pub(crate) const MAX_FILES: usize = 16;
-const MAX_CONTENT: usize = 256 * 1024;
+use shunt_api::artifacts::{
+    FOLDER_MAX_CONTENT as MAX_CONTENT, FOLDER_MAX_PATH as MAX_PATH, valid_folder_path,
+};
+pub(crate) use shunt_api::artifacts::{FOLDER_MAX_FILES as MAX_FILES, FolderEntry as Entry};
 pub(crate) const MAX_PAYLOAD: usize = 512 * 1024;
-const MAX_PATH: usize = 240;
-
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, ts_rs::TS)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Entry {
-    pub path: String,
-    pub bytes: usize,
-    pub sha256: String,
-}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -75,7 +68,7 @@ impl CheckedFolder {
                     "folder member content exceeds its declared length"
                 );
                 let content = STANDARD.decode(file.content_base64)?;
-                let digest = file.entry.verify(&content)?;
+                let digest = verify_member(&file.entry, &content)?;
                 Ok(CheckedFile {
                     entry: file.entry,
                     digest,
@@ -114,16 +107,17 @@ impl CheckedFolder {
     }
 }
 
-impl Entry {
-    pub(crate) fn verify(&self, content: &[u8]) -> Result<[u8; 32]> {
-        ensure!(content.len() == self.bytes, "folder member length mismatch");
-        let hash = digest(&SHA256, content);
-        ensure!(
-            hex::encode(hash) == self.sha256,
-            "folder member SHA-256 mismatch"
-        );
-        Ok(hash.as_ref().try_into().unwrap())
-    }
+fn verify_member(entry: &Entry, content: &[u8]) -> Result<[u8; 32]> {
+    ensure!(
+        content.len() == entry.bytes,
+        "folder member length mismatch"
+    );
+    let hash = digest(&SHA256, content);
+    ensure!(
+        hex::encode(hash) == entry.sha256,
+        "folder member SHA-256 mismatch"
+    );
+    Ok(hash.as_ref().try_into().unwrap())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -193,18 +187,8 @@ pub(super) fn validate_manifest<'a>(
 }
 
 fn validate_path(path: &str) -> Result<()> {
-    ensure!(
-        path.len() <= MAX_PATH && path.split('/').all(valid_component),
-        "invalid folder member path"
-    );
+    ensure!(valid_folder_path(path), "invalid folder member path");
     Ok(())
-}
-
-fn valid_component(component: &str) -> bool {
-    !matches!(component, "" | "." | "..")
-        && component
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 #[cfg(test)]

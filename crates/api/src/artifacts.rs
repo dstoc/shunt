@@ -1,4 +1,4 @@
-//! Artifact upload wire types, inline input validation and bounded metadata views.
+//! Artifact wire types, bounds, and validation shared by clients and the server.
 use crate::config::ArtifactKind;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
@@ -34,6 +34,29 @@ pub fn valid_artifact_name(name: &str) -> bool {
 }
 
 pub const LIMIT: usize = 64 * 1024;
+pub const FOLDER_MAX_FILES: usize = 16;
+pub const FOLDER_MAX_CONTENT: usize = 256 * 1024;
+pub const FOLDER_MAX_PATH: usize = 240;
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "typescript", ts(rename = "Entry"))]
+pub struct FolderEntry {
+    pub path: String,
+    pub bytes: usize,
+    pub sha256: String,
+}
+
+pub fn valid_folder_path(path: &str) -> bool {
+    path.len() <= FOLDER_MAX_PATH
+        && path.split('/').all(|component| {
+            !matches!(component, "" | "." | "..")
+                && component
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        })
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

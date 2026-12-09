@@ -12,7 +12,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use rustix::fs::{Mode, OFlags, RenameFlags, open, renameat_with};
 use tempfile::TempDir;
 
-use super::{Entry, Publish, source, validate_manifest};
+use super::{Entry, Publish, source, validate_manifest, verify_member};
 use crate::client;
 use crate::issue_reference::{ConfiguredProject, IssueReference};
 
@@ -91,8 +91,7 @@ pub(crate) fn download(project: &ConfiguredProject<'_>, route: &str, out: &Path)
             .query(&[("path", &entry.path)]);
         let content = client::request_bounded(request, entry.bytes as u64)
             .with_context(|| format!("download folder member {:?}", entry.path))?;
-        entry
-            .verify(&content)
+        verify_member(&entry, &content)
             .with_context(|| format!("verify folder member {:?}", entry.path))?;
         let path = staged.path().join(&entry.path);
         fs::create_dir_all(path.parent().expect("validated member path has a parent"))?;

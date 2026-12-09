@@ -200,9 +200,16 @@ async fn handle(State(s): State<Service>, headers: HeaderMap, request: Request) 
             } else {
                 None
             };
-            match s.api.call(name, args).await {
-                Ok(v) => {
-                    json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":false})
+            let outcome = if name == api::artifacts::content::TOOL {
+                s.api.read_artifact_content(args).await
+            } else {
+                s.api.call(name, args).await.map(|details| (details, None))
+            };
+            match outcome {
+                Ok((details, embedded)) => {
+                    let mut content = vec![json!({"type":"text","text":details.to_string()})];
+                    content.extend(embedded);
+                    json!({"content":content,"structuredContent":details,"isError":false})
                 }
                 Err(e) if let Some(id) = generated => json!({
                     "content":[{"type":"text","text":format!("{e} (request_id: {id})")}],

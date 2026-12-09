@@ -455,11 +455,16 @@ async fn bounded_json<R: DeserializeOwned>(response: Response) -> Result<Value> 
     R::deserialize(&value).map_err(|_| anyhow::anyhow!("invalid Shunt response"))?;
     Ok(value)
 }
-async fn read_json(mut response: Response) -> Result<Value> {
+async fn read_json(response: Response) -> Result<Value> {
+    let bytes = read_bounded(response, MAX_RESPONSE_BYTES).await?;
+    let value: Value = serde_json::from_slice(&bytes).context("invalid Shunt response")?;
+    ensure!(value.is_object(), "invalid Shunt response");
+    Ok(value)
+}
+
+async fn read_bounded(mut response: Response, limit: usize) -> Result<Vec<u8>> {
     ensure!(
-        response
-            .content_length()
-            .is_none_or(|n| n <= MAX_RESPONSE_BYTES as u64),
+        response.content_length().is_none_or(|n| n <= limit as u64),
         "Shunt response exceeds size limit"
     );
     let mut bytes = Vec::new();
@@ -469,14 +474,12 @@ async fn read_json(mut response: Response) -> Result<Value> {
         .map_err(|_| anyhow::anyhow!("could not read Shunt response"))?
     {
         ensure!(
-            chunk.len() <= MAX_RESPONSE_BYTES - bytes.len(),
+            chunk.len() <= limit - bytes.len(),
             "Shunt response exceeds size limit"
         );
         bytes.extend_from_slice(&chunk);
     }
-    let value: Value = serde_json::from_slice(&bytes).context("invalid Shunt response")?;
-    ensure!(value.is_object(), "invalid Shunt response");
-    Ok(value)
+    Ok(bytes)
 }
 fn schema(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
