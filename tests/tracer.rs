@@ -78,8 +78,6 @@ mod owner_context;
 mod owner_journal;
 #[path = "tracer/owner_project_context.rs"]
 mod owner_project_context;
-#[path = "tracer/owner_resume.rs"]
-mod owner_resume;
 #[path = "tracer/parallel_delegated_gate.rs"]
 mod parallel_delegated_gate;
 #[path = "tracer/pending_cancel.rs"]

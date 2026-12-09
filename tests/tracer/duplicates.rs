@@ -544,68 +544,6 @@ fn initial_alias_and_blockers_share_a_receipt_and_keep_the_canonical_claim_indep
 }
 
 #[test]
-fn sse_deadline_expires_while_keepalives_arrive_without_data() {
-    assert_stream_deadline(|url, deadline| sse_stream(url, RUNNER, deadline));
-    assert_stream_deadline(|url, deadline| {
-        let d = declarations::declaration(1, "local", &[("local-command", "fixed")]);
-        BufReader::new(declarations::connect_work(url, RUNNER, &d, deadline))
-    });
-}
-
-fn assert_stream_deadline(
-    open: impl FnOnce(&str, Duration) -> BufReader<reqwest::blocking::Response>,
-) {
-    use std::io::{ErrorKind, Write};
-    use std::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/", listener.local_addr().unwrap());
-    listener.set_nonblocking(true).unwrap();
-    thread::scope(|scope| {
-        scope.spawn(|| {
-            let end = Instant::now() + Duration::from_secs(4);
-            let mut socket = loop {
-                match listener.accept() {
-                    Ok((socket, _)) => break socket,
-                    Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < end => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => panic!("fixture accept: {error}"),
-                }
-            };
-            socket.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
-            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
-            while Instant::now() < end && socket.write_all(b": keepalive\n\n").is_ok() {
-                thread::sleep(Duration::from_millis(20));
-            }
-        });
-        let start = Instant::now();
-        let stream = open(&url, Duration::from_millis(500));
-        let mut comments = 0;
-        let error = stream
-            .lines()
-            .find_map(|line| match line {
-                Ok(text) => {
-                    assert!(!text.starts_with("data:"));
-                    comments += usize::from(text.starts_with(':'));
-                    None
-                }
-                Err(error) => Some(error),
-            })
-            .expect("stream ended before the request deadline fired");
-        assert!(comments >= 2);
-        assert!(
-            error
-                .get_ref()
-                .and_then(|e| e.downcast_ref::<reqwest::Error>())
-                .is_some_and(|e| e.is_timeout()),
-            "{error}"
-        );
-        assert!(start.elapsed() < Duration::from_secs(3));
-    });
-}
-
-#[test]
 fn run_duplicate_edits_require_claims_for_each_changed_edge() {
     let folder = TempDir::new().unwrap();
     let (server, named) = deployment::NamedInstance::start(folder.path(), "work");

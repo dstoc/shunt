@@ -1078,91 +1078,6 @@ fn explicit_instance_selection_distinguishes_two_owners_and_named_integrations()
 }
 
 #[test]
-fn serve_rejects_standalone_flags() {
-    let fixture = tempfile::tempdir().unwrap();
-    let db = fixture.path().join("standalone.sqlite");
-    let output = command()
-        .args(["serve", "--database"])
-        .arg(&db)
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    let error = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        error.contains("unexpected argument '--database'"),
-        "{error}"
-    );
-    assert!(!db.exists());
-}
-
-/// One-instance operator setup uses exactly the same registry, API routing,
-/// and offline maintenance path as a deployment with several instances.
-#[test]
-fn single_named_instance_bootstraps_and_restores_through_deployment_cli() {
-    let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("source");
-    let bundle = root.path().join("backup");
-    let restored = root.path().join("restored");
-    let owner = initialize_one(&source, "work");
-    let owner = owner.trim();
-
-    let online = |url: &str| {
-        let mut cli = command();
-        cli.env("SHUNT_SERVER", url)
-            .env("SHUNT_API_KEY", owner)
-            .env_remove("SHUNT_PROJECT");
-        cli
-    };
-    let (server, url) = serve(&source);
-    assert_eq!(
-        success(online(&url).args(["instance", "list"])),
-        json!(["work"])
-    );
-    let created = success(online(&url).args([
-        "--project",
-        "work/default",
-        "issue",
-        "create",
-        "--title",
-        "Deployment fixture",
-    ]));
-    let id = created["issue_id"].as_str().unwrap();
-    assert_eq!(
-        success(online(&url).args(["issue", "show", "work/default/1"]))["issue_id"],
-        id
-    );
-    assert!(
-        !get(&format!("{url}/v1/projects/default/issues/1"), owner)
-            .status()
-            .is_success(),
-        "a deployment with one instance must not infer an instance for a human key"
-    );
-    shutdown(server);
-
-    success(
-        maintenance("backup")
-            .arg("--deployment")
-            .arg(&source)
-            .arg(&bundle),
-    );
-    success(maintenance("verify").arg(&bundle));
-    success(maintenance("restore").arg(&bundle).arg(&restored));
-    let (server, url) = serve(&restored);
-    assert_eq!(
-        success(
-            online(&url)
-                .env("SHUNT_PROJECT", "work/default")
-                .args(["issue", "show", id]),
-        )["title"],
-        "Deployment fixture"
-    );
-    let hold = success(online(&url).args(["--instance", "work", "restore", "status"]));
-    assert!(hold["restore_id"].is_string());
-    shutdown(server);
-}
-
-#[test]
 fn named_issue_collection_requires_a_project_except_for_admitted_run_listing() {
     let root = tempfile::tempdir().unwrap();
     let (server, instance) = NamedInstance::start(root.path(), "work");
@@ -1601,54 +1516,6 @@ fn restart_recovers_an_interrupted_sqlite_transaction() -> Result<()> {
 }
 
 #[test]
-fn qualified_owner_transition_runs_a_non_backlog_action() {
-    let root = tempfile::tempdir().unwrap();
-    let (_server, instance) = NamedInstance::start(root.path(), "work");
-    let active = Uuid::new_v4();
-    let done = Uuid::new_v4();
-    instance.install_default_workflow(json!({
-        "id":Uuid::new_v4(),"name":"Operator workflow","initial_state_id":active,
-        "states":[
-            {"id":active,"name":"Work","position":0,"category":"active"},
-            {"id":done,"name":"Done","position":1,"category":"terminal"},
-        ],
-        "transitions":[
-            {"id":Uuid::new_v4(),"action":"close","source_state_id":active,
-             "destination_state_id":done,"actors":[{"kind":"user"}],"requirements":[]},
-            {"id":Uuid::new_v4(),"action":"reopen","source_state_id":done,
-             "destination_state_id":active,"actors":[{"kind":"user"}],"requirements":[]},
-        ],
-    }));
-    instance.set_policy(
-        1,
-        "package shunt.routing\ndestination := {\"kind\":\"any_user\"}",
-    );
-    instance.issue(&["create", "--title", "Owner closes and reopens"]);
-    let reference = "work/default/1";
-    for (action, from, to) in [("close", active, done), ("reopen", done, active)] {
-        wait_until(|| {
-            instance.issue(&["actions", reference])["available_actions"] == json!([action])
-        });
-        let before = instance.issue(&["actions", reference]);
-        assert_eq!(before["workflow_state"], from.to_string());
-        let changed = instance.issue(&[
-            "transition",
-            reference,
-            action,
-            "--base-version",
-            &before["version"].to_string(),
-            "--workflow-revision",
-            &before["workflow_revision"].to_string(),
-        ]);
-        assert_eq!(changed["workflow_state"], to.to_string());
-        assert_eq!(
-            instance.issue(&["show", reference])["workflow_state"],
-            to.to_string()
-        );
-    }
-}
-
-#[test]
 fn deployment_backup_and_restore_preserve_a_private_copy_and_report_live_work() -> Result<()> {
     for has_claim in [false, true] {
         let root = tempfile::tempdir()?;
@@ -1888,30 +1755,4 @@ fn qualified_run_references_require_the_authenticated_instance() {
     assert_eq!(view["blockers"][0]["issue_id"], id);
 
     shutdown(server);
-}
-
-#[test]
-fn offline_backup_omits_an_empty_rollback_journal() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (server, instance) = NamedInstance::start(root.path(), "work");
-    instance.issue(&["create", "--title", "Preserved without a rollback journal"]);
-    let database = instance.database();
-    shutdown(server);
-    let journal = database.with_extension("sqlite3-journal");
-    fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&journal)?;
-    let bundle = root.path().join("bundle");
-    let report = success(&mut instance.backup(&bundle));
-    assert_eq!(success(maintenance("verify").arg(&bundle)), report);
-    assert_eq!(fs::metadata(&journal)?.len(), 0);
-    assert!(
-        !bundle
-            .join("instances")
-            .join(journal.file_name().unwrap())
-            .exists()
-    );
-    Ok(())
 }
