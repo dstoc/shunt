@@ -403,4 +403,36 @@ mod tests {
         assert!(!configured.valid_run(id, external));
         assert!(!configured.valid_integration(integration, credential, &run, verifier.as_ref()));
     }
+
+    #[test]
+    fn cross_seed_isolation_and_seed_validation() {
+        let seed_a = "aa".repeat(32);
+        let seed_b = "bb".repeat(32);
+        let keys_a = Keys::server(&seed_a, "owner").unwrap();
+        let keys_b = Keys::server(&seed_b, "owner").unwrap();
+        assert_ne!(keys_a.fingerprint(), keys_b.fingerprint());
+
+        let run_id = Uuid::new_v4();
+        let run_a = keys_a.issue(run_id);
+        assert!(keys_a.valid_run(run_id, &run_a));
+        assert!(!keys_b.valid_run(run_id, &run_a));
+        // Uppercase hex in run bearer is rejected.
+        let upper_run = format!(
+            "{RUN_PREFIX}{}",
+            run_a.strip_prefix(RUN_PREFIX).unwrap().to_ascii_uppercase()
+        );
+        assert!(!keys_a.valid_run(run_id, &upper_run));
+
+        // Integration verifiers are seed-bound.
+        let integration = Uuid::new_v4();
+        let credential = Uuid::new_v4();
+        let ext = "sk-she-synthetic-cross-seed";
+        let verifier_a = keys_a.integration_verifier(integration, credential, ext);
+        assert!(!keys_b.valid_integration(integration, credential, ext, verifier_a.as_ref()));
+
+        // Short or non-hex seeds are rejected.
+        for bad_seed in ["", "abcd", &"zz".repeat(32)] {
+            assert!(Keys::server(bad_seed, "owner").is_err());
+        }
+    }
 }

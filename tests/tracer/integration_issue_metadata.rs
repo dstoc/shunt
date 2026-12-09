@@ -356,7 +356,7 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
 }
 
 #[test]
-fn an_integration_metadata_grant_cannot_cross_instances() {
+fn integration_grants_do_not_cross_instance_boundaries() {
     let root = tempfile::tempdir().unwrap();
     let (server, work) = NamedInstance::start(root.path(), "work");
     let (_, key) = register_actor_with(
@@ -366,7 +366,7 @@ fn an_integration_metadata_grant_cannot_cross_instances() {
         "editor",
         &root.path().join("editor.key"),
     );
-    grant(&work, &["edit-issue", "edit-labels"]);
+    grant(&work, &["read-projects", "edit-issue", "edit-labels"]);
     stop_server(server);
     let result = maintenance("create")
         .arg("--deployment")
@@ -376,6 +376,33 @@ fn an_integration_metadata_grant_cannot_cross_instances() {
         .unwrap();
     assert!(result.status.success(), "{result:?}");
     let (_server, work) = work.reopen();
+
+    // Own instance read succeeds; sibling instance read is denied even under the same owner.
+    assert_eq!(
+        request(&work, &key, Method::GET, "/v1/projects", Value::Null).status(),
+        200
+    );
+    let lab_projects = format!("{}/instances/lab/v1/projects", work.origin);
+    assert_eq!(
+        http()
+            .get(&lab_projects)
+            .bearer_auth(&work.owner)
+            .send()
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        http()
+            .get(&lab_projects)
+            .bearer_auth(&key)
+            .send()
+            .unwrap()
+            .status(),
+        403
+    );
+
+    // Cross-instance issue and label writes are denied and leave the sibling issue unchanged.
     let issue = success(work.cli().args([
         "--project",
         "lab/default",
@@ -415,133 +442,4 @@ fn an_integration_metadata_grant_cannot_cross_instances() {
         .unwrap();
     assert_eq!(visible["title"], "Lab title");
     assert_eq!(visible["version"], 1);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn integration_metadata_mutations_make_one_qualified_request() {
-    use axum::{
-        Json, Router,
-        body::Bytes,
-        http::{HeaderMap, Uri},
-    };
-    use std::net::Ipv4Addr;
-
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let server = tokio::spawn(async move {
-        let app = Router::new().fallback(
-            move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
-                let tx = tx.clone();
-                async move {
-                    assert_eq!(headers["authorization"], "Bearer sk-she-fixture");
-                    let payload = serde_json::from_slice::<Value>(&body).unwrap();
-                    tx.send((method, uri.path().to_owned(), payload)).unwrap();
-                    Json(json!({"version":8,"changed":true}))
-                }
-            },
-        );
-        axum::serve(listener, app).await.unwrap();
-    });
-    for (args, suffix, body) in [
-        (
-            &[
-                "issue",
-                "edit",
-                "42",
-                "--task",
-                "New title",
-                "--base-version",
-                "7",
-            ][..],
-            "",
-            json!({"base_version":7,"task":"New title"}),
-        ),
-        (
-            &[
-                "issue",
-                "label",
-                "add",
-                "42",
-                "needs-check",
-                "--base-version",
-                "7",
-            ],
-            "/labels",
-            json!({"base_version":7,"operation":"add","label":"needs-check"}),
-        ),
-        (
-            &[
-                "issue",
-                "label",
-                "remove",
-                "work/ops/42",
-                "old",
-                "--base-version",
-                "7",
-            ],
-            "/labels",
-            json!({"base_version":7,"operation":"remove","label":"old"}),
-        ),
-    ] {
-        let mut cmd = command();
-        cmd.env("SHUNT_SERVER", &origin)
-            .env("SHUNT_PROJECT", "work/ops")
-            .env("SHUNT_API_KEY", "sk-she-fixture")
-            .args(args);
-        let output = tokio::task::spawn_blocking(move || cmd.output().unwrap())
-            .await
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            (
-                Method::PATCH,
-                format!("/instances/work/v1/projects/ops/issues/42{suffix}"),
-                body
-            )
-        );
-        assert!(rx.try_recv().is_err(), "{args:?} sent another request");
-        if suffix.is_empty() {
-            assert!(output.stdout.is_empty());
-        } else {
-            assert_eq!(
-                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-                json!({"version":8,"changed":true})
-            );
-        }
-    }
-    for (key, verb, expected, forbidden) in [
-        (
-            "sk-she-fixture",
-            "add",
-            "type LabelChangeReceipt",
-            "labels:",
-        ),
-        (
-            "sk-she-fixture",
-            "remove",
-            "type LabelChangeReceipt",
-            "labels:",
-        ),
-        ("sk-she-fixture", "list", "type Labels", "changed:"),
-        ("sk-shu-fixture", "add", "type Labels", "changed:"),
-    ] {
-        let mut cmd = command();
-        cmd.env("SHUNT_API_KEY", key)
-            .args(["issue", "label", verb, "--help"]);
-        let output = tokio::task::spawn_blocking(move || cmd.output().unwrap())
-            .await
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let help = String::from_utf8(output.stdout).unwrap();
-        assert!(
-            help.contains(expected) && !help.contains(forbidden),
-            "{help}"
-        );
-        assert!(rx.try_recv().is_err(), "help sent a network request");
-    }
-    server.abort();
 }

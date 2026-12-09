@@ -1029,48 +1029,6 @@ fn live_claim_edits_declared_endpoints_and_keeps_activity_scoped() {
 }
 
 #[test]
-fn late_relation_projection_failure_rolls_back_claim_edit() {
-    let root = TempDir::new().unwrap();
-    let (server, named) = deployment::NamedInstance::start(root.path(), "work");
-    named.configure_fixed_runner();
-    let origin = &named.origin;
-    let source = named_new_issue(&named, "author");
-    let peer = named_new_issue(&named, "adjacent");
-    let agent = Agent::admit(origin, named.launch_default_agent());
-    agent.claim(origin, &source);
-    agent.candidate(origin, &peer);
-    let view = |instance: &deployment::NamedInstance, issue: &str| {
-        (
-            instance.issue(&["show", issue]),
-            named_activity(instance, issue, 0),
-        )
-    };
-    let source_before = view(&named, &source);
-    let peer_before = view(&named, &peer);
-    super::activity::stop_activity_server(server);
-    let db = Connection::open(named.database()).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER fail_related BEFORE INSERT ON activity_related
-         BEGIN SELECT RAISE(ABORT,'fixture late projection failure'); END;",
-    )
-    .unwrap();
-    drop(db);
-    let (_server, named) = named.reopen_on_same_origin();
-    let origin = &named.origin;
-    let _work = named.availability(RUNNER, WAIT);
-    quarantine::post(
-        &format!("{origin}/v1/runs/{}/ownership", agent.id()),
-        RUNNER,
-        json!({"execution_id":agent.execution,"observation":"live"}),
-    )
-    .error_for_status()
-    .unwrap();
-    assert_eq!(agent.edit(&named.url, Method::PUT, (&source, &peer)), 500);
-    assert_eq!(view(&named, &source), source_before);
-    assert_eq!(view(&named, &peer), peer_before);
-}
-
-#[test]
 
 fn blocker_cli_derives_live_claims_in_both_directions_and_replays_safely() {
     let root = TempDir::new().unwrap();

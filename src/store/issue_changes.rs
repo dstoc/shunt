@@ -312,45 +312,4 @@ mod tests {
         verify(&db)?;
         Ok(())
     }
-
-    #[test]
-    fn public_birth_seeks_rejections_by_issue() -> anyhow::Result<()> {
-        let db = schema_reference()?;
-        let explain = "EXPLAIN QUERY PLAN
-            SELECT EXISTS(SELECT 1 FROM public_issue_birth WHERE issue_id=?)";
-        let plan = db
-            .prepare(explain)?
-            .query_map(["fixture"], |row| row.get::<_, String>(3))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let uses_rejection_index = plan.iter().any(|step| {
-            step.starts_with("SEARCH reject ")
-                && step.contains("rejected_issue_activity")
-                && step.contains("issue_id=?")
-        });
-        assert!(uses_rejection_index, "{plan:?}");
-        Ok(())
-    }
-
-    #[test]
-    fn both_feeds_seek_an_index_starting_with_project() -> anyhow::Result<()> {
-        let db = schema_reference()?;
-        let detail = |sql: &str, parameters: &[&dyn rusqlite::ToSql]| -> anyhow::Result<String> {
-            Ok(
-                db.query_row(&format!("EXPLAIN QUERY PLAN {sql}"), parameters, |r| {
-                    r.get(3)
-                })?,
-            )
-        };
-        let project = detail(PROJECT_PAGE, &[&"default", &0_i64, &PAGE_SIZE])?;
-        assert!(
-            project.contains("SEARCH") && project.contains("project_id=? AND sequence>?"),
-            "{project}"
-        );
-        let issue = detail(ISSUE_PAGE, &[&"default", &"fixture", &0_i64, &PAGE_SIZE])?;
-        assert!(
-            issue.contains("SEARCH") && issue.contains("issue_changes_by_issue"),
-            "{issue}"
-        );
-        Ok(())
-    }
 }

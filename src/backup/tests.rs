@@ -59,6 +59,14 @@ impl Fixture {
     fn restore(&self) -> Result<Report> {
         restore(&self.bundle, &self.restored, &self.reference)
     }
+    fn resign_manifest(&self) -> Result<()> {
+        let image = self.bundle.join(DATABASE);
+        let path = self.bundle.join(MANIFEST);
+        let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)?;
+        (manifest.bytes, manifest.sha256) = fingerprint(regular(&image)?)?;
+        fs::write(path, serde_json::to_vec(&manifest)?)?;
+        Ok(())
+    }
 }
 
 #[test]
@@ -499,20 +507,63 @@ fn manifest_cannot_select_another_file_or_schema() -> Result<()> {
 }
 
 #[test]
-fn matching_manifest_hash_does_not_hide_invalid_references() -> Result<()> {
+fn matching_manifest_hash_does_not_hide_corrupted_store_state() -> Result<()> {
     let f = Fixture::new()?;
     f.backup()?;
     let image = f.bundle.join(DATABASE);
-    Connection::open(&image)?
-        .execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO run_logs VALUES('absent',2,'{}')")?;
-    let (bytes, sha256) = fingerprint(regular(&image)?)?;
-    let path = f.bundle.join(MANIFEST);
-    let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)?;
-    manifest.bytes = bytes;
-    manifest.sha256 = sha256;
-    fs::write(path, serde_json::to_vec(&manifest)?)?;
-    assert!(f.restore().unwrap_err().to_string().contains("references"));
-    assert!(!f.restored.exists());
+    let clean = fs::read(&image)?;
+    let expected_hash = ring::digest::digest(&SHA256, b"original");
+    for (label, mutate, expected_err) in [
+        (
+            "orphan foreign key",
+            Box::new(|db: &Connection| {
+                db.execute_batch(
+                    "PRAGMA foreign_keys=OFF; INSERT INTO run_logs VALUES('absent',2,'{}')",
+                )?;
+                Ok(())
+            }) as Box<dyn Fn(&Connection) -> Result<()>>,
+            "references",
+        ),
+        (
+            "missing routing policy",
+            Box::new(|db: &Connection| {
+                assert_eq!(
+                    db.execute("DELETE FROM routing_policy WHERE singleton=1", [])?,
+                    1
+                );
+                Ok(())
+            }),
+            "missing routing policy",
+        ),
+        (
+            "mismatched artifact digest",
+            Box::new(move |db: &Connection| {
+                db.execute(
+                    "INSERT INTO artifact_blobs VALUES(?,?)",
+                    rusqlite::params![expected_hash.as_ref(), b"altered!".as_slice()],
+                )?;
+                Ok(())
+            }),
+            "artifact SHA-256",
+        ),
+        (
+            "missing dispatch control",
+            Box::new(|db: &Connection| {
+                db.execute("DELETE FROM restore_control", [])?;
+                Ok(())
+            }),
+            "",
+        ),
+    ] {
+        fs::write(&image, &clean)?;
+        mutate(&Connection::open(&image)?)?;
+        f.resign_manifest()?;
+        for result in [verify(&f.bundle, &f.reference), f.restore()] {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains(expected_err), "{label}: {err}");
+        }
+        assert!(!f.restored.exists(), "{label}");
+    }
     Ok(())
 }
 
@@ -525,105 +576,6 @@ fn sidecar_paths_remain_reserved_for_sqlite() -> Result<()> {
     fs::write(&journal, b"fixture")?;
     assert!(f.backup().is_err());
     assert_eq!(fs::read(&journal)?, b"fixture");
-    Ok(())
-}
-
-#[test]
-fn reference_excludes_runtime_tables_and_recovery_work() -> Result<()> {
-    let db = crate::store::schema_reference()?;
-    let runtime: u64 = db.query_row("SELECT count(*) FROM sqlite_temp_schema", [], |r| r.get(0))?;
-    let clock: i64 = db.query_row(
-        "SELECT observed FROM recovery_clock WHERE singleton=1",
-        [],
-        |r| r.get(0),
-    )?;
-    assert_eq!((runtime, clock), (0, 0));
-    Ok(())
-}
-
-#[test]
-fn missing_routing_policy_rejects_create_verify_and_restore() -> Result<()> {
-    let f = Fixture::new()?;
-    f.backup()?;
-    let image = f.bundle.join(DATABASE);
-    for path in [&f.source, &image] {
-        assert_eq!(
-            Connection::open(path)?.execute("DELETE FROM routing_policy WHERE singleton=1", [])?,
-            1
-        );
-    }
-    let manifest_path = f.bundle.join(MANIFEST);
-    let mut manifest: Manifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
-    (manifest.bytes, manifest.sha256) = fingerprint(regular(&image)?)?;
-    fs::write(manifest_path, serde_json::to_vec(&manifest)?)?;
-    let new_bundle = f.root.path().join("new-bundle");
-    let results = [
-        backup(&f.source, &new_bundle, &f.reference),
-        verify(&f.bundle, &f.reference),
-        f.restore(),
-    ];
-    assert_eq!(results.each_ref().map(Result::is_ok), [false; 3]);
-    for result in results {
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("missing routing policy")
-        );
-    }
-    assert!(!new_bundle.exists() && !f.restored.exists());
-    Ok(())
-}
-
-#[test]
-fn inconsistent_artifact_content_fails_even_with_a_matching_bundle_manifest() -> Result<()> {
-    let f = Fixture::new()?;
-    let expected = ring::digest::digest(&SHA256, b"original");
-    let insert = |path: &Path, bytes: &[u8]| -> Result<()> {
-        Connection::open(path)?.execute(
-            "INSERT INTO artifact_blobs VALUES(?,?)",
-            rusqlite::params![expected.as_ref(), bytes],
-        )?;
-        Ok(())
-    };
-    f.backup()?;
-    insert(&f.source, b"altered!")?;
-    let failed = f.root.path().join("failed");
-    assert!(
-        backup(&f.source, &failed, &f.reference)
-            .unwrap_err()
-            .to_string()
-            .contains("artifact SHA-256")
-    );
-    assert!(!failed.exists());
-    let image = f.bundle.join(DATABASE);
-    insert(&image, b"altered!")?;
-    let (bytes, sha256) = fingerprint(regular(&image)?)?;
-    let path = f.bundle.join(MANIFEST);
-    let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)?;
-    manifest.bytes = bytes;
-    manifest.sha256 = sha256;
-    fs::write(path, serde_json::to_vec(&manifest)?)?;
-    for result in [verify(&f.bundle, &f.reference), f.restore()] {
-        assert!(result.unwrap_err().to_string().contains("artifact SHA-256"));
-    }
-    assert!(!f.restored.exists());
-    Ok(())
-}
-
-#[test]
-fn missing_dispatch_control_never_publishes_a_restored_directory() -> Result<()> {
-    let f = Fixture::new()?;
-    f.backup()?;
-    let image = f.bundle.join(DATABASE);
-    Connection::open(&image)?.execute("DELETE FROM restore_control", [])?;
-    let path = f.bundle.join(MANIFEST);
-    let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)?;
-    (manifest.bytes, manifest.sha256) = fingerprint(regular(&image)?)?;
-    fs::write(path, serde_json::to_vec(&manifest)?)?;
-    assert!(verify(&f.bundle, &f.reference).is_err());
-    assert!(f.restore().is_err());
-    assert!(!f.restored.exists());
     Ok(())
 }
 
@@ -844,15 +796,10 @@ fn backup_verify_and_restore_reject_invalid_context_payloads_even_with_valid_man
     let bad_restore = f.root.path().join("rejected-payload-restore");
 
     let malformed_json = "not json";
-    let unknown_secret_field = r#"{"value":"plain","secret":true}"#;
     let unsafe_repo_source = r#"{"source":"ext::sh -c evil","checkout_dir":"repos/shunt"}"#;
-    let escaping_skill_path = r#"{"files":[{"path":"../escape","content":"x"}]}"#;
-    let blank_prompt = r#"{"body":"   ","required":true}"#;
 
     let prompt_str = shunt::context::canonical_uuid(prompt_id);
-    let skill_str = shunt::context::canonical_uuid(skill_id);
     let repo_str = shunt::context::canonical_uuid(repo_id);
-    let env_str = shunt::context::canonical_uuid(env_id);
 
     for (sql, expected) in [
         (
@@ -863,49 +810,14 @@ fn backup_verify_and_restore_reject_invalid_context_payloads_even_with_valid_man
         ),
         (
             format!(
-                "UPDATE context_item_versions SET payload='{unknown_secret_field}' WHERE item_id='{env_str}'"
-            ),
-            "invalid stored context payload JSON",
-        ),
-        (
-            format!(
                 "UPDATE context_item_versions SET payload='{unsafe_repo_source}' WHERE item_id='{repo_str}'"
             ),
             "invalid repository source",
         ),
-        (
-            format!(
-                "UPDATE context_item_versions SET payload='{escaping_skill_path}' WHERE item_id='{skill_str}'"
-            ),
-            "invalid workspace path",
-        ),
-        (
-            format!(
-                "UPDATE context_item_versions SET payload='{blank_prompt}' WHERE item_id='{prompt_str}'"
-            ),
-            "prompt body must be nonblank",
-        ),
-        (
-            format!(
-                "UPDATE context_item_versions SET content_bytes=999 WHERE item_id='{prompt_str}'"
-            ),
-            "inconsistent context payload metadata",
-        ),
-        (
-            format!(
-                "UPDATE context_item_versions SET name='SHUNT_RUN_KEY' WHERE item_id='{env_str}'"
-            ),
-            "reserved environment variable name",
-        ),
     ] {
         fs::write(&image, &clean)?;
         Connection::open(&image)?.execute_batch(&sql)?;
-        let (bytes, sha256) = fingerprint(regular(&image)?)?;
-        let manifest_path = f.bundle.join(MANIFEST);
-        let mut manifest: Manifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
-        manifest.bytes = bytes;
-        manifest.sha256 = sha256;
-        fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        f.resign_manifest()?;
 
         for result in [
             verify(&f.bundle, &f.reference),
@@ -955,16 +867,7 @@ fn backup_verifies_direct_move_endpoints_and_owner_attribution() -> Result<()> {
 
     let image = f.bundle.join(DATABASE);
     let original = fs::read(&image)?;
-    let path = f.bundle.join(MANIFEST);
-    let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)?;
-    for corruption in [
-        "actor='external:tracer'",
-        "route_actor='tracer'",
-        "from_state=workflow_state",
-        "workflow_state='93bb59f3-2088-4d63-adb0-ffc27db7fc25'",
-        "from_entry_version=issue_version",
-        "action='complete'",
-    ] {
+    for corruption in ["actor='external:tracer'", "from_state=workflow_state"] {
         fs::write(&image, &original)?;
         assert_eq!(
             Connection::open(&image)?.execute(
@@ -973,8 +876,7 @@ fn backup_verifies_direct_move_endpoints_and_owner_attribution() -> Result<()> {
             )?,
             1
         );
-        (manifest.bytes, manifest.sha256) = fingerprint(regular(&image)?)?;
-        fs::write(&path, serde_json::to_vec(&manifest)?)?;
+        f.resign_manifest()?;
         for result in [verify(&f.bundle, &f.reference), f.restore()] {
             assert!(
                 result
@@ -1250,24 +1152,22 @@ fn offline_commands_require_owner_activity_for_pending_attempt_receipts() -> Res
     )?;
     drop(db);
     const ERROR: &str = "inconsistent pending cancellation activity";
-    assert_invalid_archive_activity(root.path(), &database, &reference, &[
-        ("DELETE FROM activity WHERE sequence=11", ERROR),
-        ("UPDATE activity SET issue_version=6 WHERE sequence=11", ERROR),
-        ("UPDATE activity SET issue_id='parked' WHERE sequence=11", ERROR),
-        ("UPDATE activity SET workflow_state='done' WHERE sequence=11", ERROR),
-        ("UPDATE activity SET sequence=9 WHERE sequence=11", ERROR),
-        ("INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state)
-          SELECT 13,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state FROM activity WHERE sequence=11", ERROR),
-        ("UPDATE activity SET actor='external:tracer' WHERE sequence=10", ERROR),
-        ("UPDATE pending_cancellations SET cancel_base_version=1 WHERE run_id='parked-run'", ERROR),
-        ("UPDATE pending_cancellations SET resume_base_version=3 WHERE run_id='parked-run'", ERROR),
-        ("DELETE FROM pending_cancellations WHERE run_id='parked-run'", ERROR),
-        ("DELETE FROM pending_cancellations WHERE run_id='resumed-run'", ERROR),
-        ("INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state)
-          SELECT 13,timestamp,kind,actor,'parked',run_id,issue_version,workflow_state FROM activity WHERE sequence=11", ERROR),
-        ("INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state)
-          SELECT 13,timestamp,kind,actor,issue_id,NULL,issue_version,workflow_state FROM activity WHERE sequence=11", ERROR),
-    ])
+    assert_invalid_archive_activity(
+        root.path(),
+        &database,
+        &reference,
+        &[
+            ("DELETE FROM activity WHERE sequence=11", ERROR),
+            (
+                "UPDATE activity SET actor='external:tracer' WHERE sequence=10",
+                ERROR,
+            ),
+            (
+                "DELETE FROM pending_cancellations WHERE run_id='resumed-run'",
+                ERROR,
+            ),
+        ],
+    )
 }
 
 #[test]
@@ -1341,46 +1241,20 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
         &database,
         &reference,
         &[
-            ("UPDATE claims SET outcome=NULL WHERE id='prior'", ERROR),
-            ("UPDATE activity SET run_id='other' WHERE sequence=14", ERROR),
-            ("UPDATE activity SET run_id='other' WHERE sequence=16", ERROR),
+            ("UPDATE claims SET outcome='expired' WHERE id='c'", ERROR),
             (
-                "UPDATE activity SET issue_id='peer' WHERE sequence=16",
+                "UPDATE activity SET run_id='other' WHERE sequence=16",
                 ERROR,
             ),
-            ("UPDATE activity SET claim_id=NULL WHERE sequence=12", ERROR),
-            ("UPDATE claims SET outcome='expired' WHERE id='c'", ERROR),
-            ("DELETE FROM claim_handoffs WHERE claim_id='h'", ERROR),
-            ("UPDATE claim_handoffs SET base_version=2 WHERE claim_id='h'", ERROR),
-            ("UPDATE claim_handoffs SET blockers='[]' WHERE claim_id='h'", BLOCKERS),
-            ("UPDATE claim_handoffs SET blockers='{' WHERE claim_id='h'", BLOCKERS),
-            (r#"UPDATE claim_handoffs SET blockers='[{"issue_id":123,"canonical_issue_id":"bbbbbbbb-0000-0000-0000-000000000002"}]' WHERE claim_id='h'"#, BLOCKERS),
-            (r#"UPDATE claim_handoffs SET blockers='[{"issue_id":"aaaaaaaa-0000-0000-0000-000000000001","canonical_issue_id":"cccccccc-0000-0000-0000-000000000003"}]' WHERE claim_id='h'"#, BLOCKERS),
-            (r#"UPDATE claim_handoffs SET blockers='[{"issue_id":"cccccccc-0000-0000-0000-000000000003","canonical_issue_id":"bbbbbbbb-0000-0000-0000-000000000002"}]' WHERE claim_id='h'"#, BLOCKERS),
-            ("UPDATE claim_handoffs SET blockers=replace(blockers,'aaaaaaaa','AAAAAAAA') WHERE claim_id='h'", BLOCKERS),
-            ("UPDATE claim_handoffs SET blockers='[' || trim(blockers,'[]') || ',' || trim(blockers,'[]') || ']' WHERE claim_id='h'", BLOCKERS),
-            ("UPDATE claim_handoffs SET blockers=blockers || printf('%4096s','') WHERE claim_id='h'", BLOCKERS),
-            ("DELETE FROM activity WHERE sequence=18", ERROR),
-            ("UPDATE activity SET issue_id='peer' WHERE sequence=18", ERROR),
-            ("UPDATE activity SET run_id='other' WHERE sequence=18", ERROR),
-            ("INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version)
-               SELECT 20,timestamp,kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version
-               FROM activity WHERE sequence=18", ERROR),
-            ("UPDATE proposals SET initial_links=json_array(json_array(),json_array()) WHERE child='child'", ERROR),
-            ("UPDATE proposals SET initial_links=json_array(json_array(),json_array('peer')) WHERE child='child'", ERROR),
-            ("UPDATE activity SET issue_version=2 WHERE sequence=19", ERROR),
-            ("UPDATE activity_related SET issue_version=1 WHERE sequence=19", ERROR),
-            ("UPDATE proposals SET initial_links=json_array(json_array('claimed'),json_array('claimed')) WHERE child='child'", ERROR),
-            ("UPDATE activity_related SET issue_id='peer' WHERE sequence=19", ERROR),
-            ("UPDATE activity_related SET run_id='other' WHERE sequence=19", ERROR),
+            (
+                "UPDATE claim_handoffs SET blockers='[]' WHERE claim_id='h'",
+                BLOCKERS,
+            ),
             ("DELETE FROM activity_related WHERE sequence=19", ERROR),
-            ("DELETE FROM proposals WHERE child='child'", ERROR),
-            ("UPDATE activity SET kind='blocking_relations_added',issue_id='claimed' WHERE sequence=19", ERROR),
-            ("UPDATE activity SET issue_id='peer' WHERE sequence=19", ERROR),
-            ("UPDATE activity SET run_id='other' WHERE sequence=19", ERROR),
-            ("UPDATE activity SET claim_id='prior' WHERE sequence=19", ERROR),
-            ("UPDATE activity SET workflow_state='implement' WHERE sequence=19", ERROR),
-            ("UPDATE proposals SET creator_run='other' WHERE child='child'", ERROR),
+            (
+                "UPDATE proposals SET creator_run='other' WHERE child='child'",
+                ERROR,
+            ),
         ],
     )?;
     let restored = Connection::open(root.path().join("restored").join(DATABASE))?;

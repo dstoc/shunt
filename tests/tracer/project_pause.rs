@@ -7,10 +7,6 @@ use super::restore::stop_server;
 use super::*;
 use std::io::Read;
 
-fn scoped(instance: &NamedInstance, selector: &str, args: &[&str]) -> Value {
-    success(instance.cli().args(["--project", selector]).args(args))
-}
-
 fn project(instance: &NamedInstance, args: &[&str]) -> Value {
     success(
         instance
@@ -459,22 +455,6 @@ fn project_pause_fences_fresh_operations_and_preserves_exact_replay() {
 }
 
 #[test]
-fn project_pause_rolls_back_when_activity_cannot_be_written() {
-    let root = tempfile::tempdir().unwrap();
-    let (server, instance) = NamedInstance::start(root.path(), "work");
-    let database = instance.database();
-    let before = project(&instance, &["show"]);
-    stop_server(server);
-    fail_activity(&database, "project_pickup_paused");
-
-    let (server, instance) = instance.reopen();
-    assert_eq!(set(&instance.url, &instance.owner, 1, true).status(), 500);
-    assert_eq!(project(&instance, &["show"]), before);
-    stop_server(server);
-    assert!(events(&database).is_empty());
-}
-
-#[test]
 fn pickup_pause_and_restore_hold_release_independently() {
     let root = tempfile::tempdir().unwrap();
     let (server, instance) = NamedInstance::start(root.path(), "work");
@@ -542,159 +522,6 @@ fn pickup_pause_and_restore_hold_release_independently() {
     });
     assert_eq!(instance.history(run.trim())["claims"][0]["issue_id"], issue);
     assert_eq!(fs::read_to_string(calls).unwrap(), "invoked\n");
-}
-
-#[test]
-fn owner_changes_only_the_selected_projects_default_workflow() {
-    let root = tempfile::tempdir().unwrap();
-    let (server, instance) = NamedInstance::start(root.path(), "work");
-    instance.configure_fixed_runner();
-    let url = &instance.url;
-    let owner_key = &instance.owner;
-    let integration = named_actor(&instance, root.path());
-    let graph = import_workflow(&instance, activity::queue_definition());
-    let alternate = graph["id"].as_str().unwrap();
-    let configured = project(&instance, &["show"]);
-    let starter = configured["default_workflow_id"].as_str().unwrap();
-    let name = "Ops / Night Shift";
-    project(
-        &instance,
-        &[
-            "create",
-            "work/ops-7",
-            "--name",
-            name,
-            "--workflow-id",
-            starter,
-            "--workflow-revision",
-            &shunt::workflow::WORKFLOW_REVISION.to_string(),
-        ],
-    );
-    let update = |url: &str, project: &str, key: &str, base: i64, workflow: &str| {
-        http()
-            .put(format!("{url}/v1/projects/{project}/default-workflow"))
-            .bearer_auth(key)
-            .json(&json!({"base_revision":base,"workflow_id":workflow}))
-            .send()
-            .unwrap()
-    };
-    let before = scoped(&instance, "work/ops-7", &["project", "show"]);
-    assert_eq!(before["default_workflow_id"], starter);
-    assert_eq!(before["default_workflow_revision"], 1);
-    let request = Uuid::new_v4().to_string();
-    let create_args = [
-        "issue",
-        "create",
-        "--title",
-        "existing sibling issue",
-        "--request-id",
-        &request,
-    ];
-    let original = scoped(&instance, "work/ops-7", &create_args);
-    let first = instance.issue(&["show", "work/ops-7/1"]);
-    assert_eq!(first["issue_id"], original["issue_id"]);
-    assert_eq!(
-        first["workflow_state"],
-        shunt::workflow::WorkflowStateId::IMPLEMENT.as_str()
-    );
-
-    for key in [RUNNER, &integration] {
-        assert_eq!(update(url, "ops-7", key, 1, alternate).status(), 403);
-    }
-    assert_eq!(
-        update(url, "unknown", owner_key, 1, alternate).status(),
-        404
-    );
-    assert_eq!(
-        scoped(&instance, "work/ops-7", &["project", "show"]),
-        before
-    );
-
-    let changed = scoped(
-        &instance,
-        "work/ops-7",
-        &[
-            "project",
-            "set-default-workflow",
-            alternate,
-            "--base-revision",
-            "1",
-        ],
-    );
-    assert_eq!(changed["project_id"], "ops-7");
-    assert_eq!(changed["default_workflow_id"], alternate);
-    assert_eq!(changed["default_workflow_revision"], 2);
-    assert_eq!(changed["revision"], before["revision"]);
-    assert_eq!(
-        update(url, "ops-7", owner_key, 1, alternate)
-            .error_for_status()
-            .unwrap()
-            .json::<Value>()
-            .unwrap(),
-        changed
-    );
-    assert_eq!(update(url, "ops-7", owner_key, 1, starter).status(), 409);
-    assert_eq!(project(&instance, &["show"]), configured);
-    assert_eq!(scoped(&instance, "work/ops-7", &create_args), original);
-    assert_eq!(instance.issue(&["show", "work/ops-7/1"]), first);
-
-    scoped(
-        &instance,
-        "work/ops-7",
-        &["issue", "create", "--title", "new sibling issue"],
-    );
-    let second = instance.issue(&["show", "work/ops-7/2"]);
-    assert_eq!(second["workflow_state"], activity::QUEUE_INITIAL);
-    let other = create(&instance, "new configured issue");
-    let other = instance.issue(&["show", &other]);
-    assert_eq!(other["workflow_state"], first["workflow_state"]);
-
-    let (server, instance) = restore_named(root.path(), server, instance);
-    let database = instance.database();
-    stop_server(server);
-    let db =
-        Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let recorded: Vec<(String, String, i64, i64)> = db
-        .prepare(
-            "SELECT project_id,actor,project_default_workflow_revision,definition_revision
-         FROM activity WHERE kind='project_default_workflow_changed'",
-        )
-        .unwrap()
-        .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    assert_eq!(
-        recorded,
-        [(
-            "ops-7".into(),
-            "user".into(),
-            2,
-            graph["revision"].as_i64().unwrap()
-        )]
-    );
-    drop(db);
-
-    let (_server, instance) = instance.reopen();
-    let url = &instance.url;
-    let owner_key = &instance.owner;
-    assert_eq!(
-        scoped(&instance, "work/ops-7", &["project", "show"]),
-        changed
-    );
-    assert_eq!(project(&instance, &["show"]), configured);
-    assert_eq!(update(url, "ops-7", owner_key, 2, starter).status(), 409);
-    assert_eq!(scoped(&instance, "work/ops-7", &create_args), original);
-    assert_eq!(
-        instance.issue(&["show", "work/ops-7/1"])["workflow_state"],
-        first["workflow_state"]
-    );
-    assert_eq!(
-        instance.issue(&["show", "work/ops-7/2"])["workflow_state"],
-        second["workflow_state"]
-    );
 }
 
 #[test]

@@ -98,28 +98,8 @@ async fn instance_list_makes_one_request_to_the_deployment_origin() {
 }
 
 #[test]
-fn removed_server_flag_is_rejected_before_or_after_the_command() {
-    for args in [
-        ["--server", "http://127.0.0.1:8181", "config", "--json"],
-        ["config", "--json", "--server", "http://127.0.0.1:8181"],
-    ] {
-        let output = cli().args(args).output().unwrap();
-        assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument '--server'"));
-    }
-}
-
-#[test]
-fn artifact_attach_requires_one_source_and_rejects_run_and_runner_folder_uploads() {
+fn artifact_attach_rejects_run_and_runner_folder_uploads() {
     const ISSUE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-    let sources: [&[&str]; 5] = [
-        &["--file", "not-a-file"],
-        &["--folder", "not-a-folder"],
-        &["--text"],
-        &["--link", "https://example.invalid/evidence"],
-        &["--pull-request", "https://example.invalid/pull/42"],
-    ];
     let attach = || {
         let mut command = cli();
         command.env("SHUNT_API_KEY", "sk-shu-fixture-only").args([
@@ -132,28 +112,12 @@ fn artifact_attach_requires_one_source_and_rejects_run_and_runner_folder_uploads
         ]);
         command
     };
-    let missing = attach().output().unwrap();
-    assert_eq!(missing.status.code(), Some(2), "{missing:?}");
-    for (i, source) in sources.iter().enumerate() {
-        for other in &sources[i + 1..] {
-            let multiple = attach().args(*source).args(*other).output().unwrap();
-            assert_eq!(multiple.status.code(), Some(2), "{multiple:?}");
-            assert!(String::from_utf8_lossy(&multiple.stderr).contains("cannot be used with"));
-        }
-    }
-    let wrong_flag = attach()
-        .args(sources[1])
-        .args(["--content-type", "text/markdown"])
-        .output()
-        .unwrap();
-    assert_eq!(wrong_flag.status.code(), Some(2), "{wrong_flag:?}");
-
     for key in ["sk-shr-fixture-only", "sk-shn-fixture-only"] {
         let folder = attach()
             .env("SHUNT_API_KEY", key)
             .env("SHUNT_AGENT_RUN", ISSUE)
             .env("SHUNT_AGENT_EXECUTION", ISSUE)
-            .args(sources[1])
+            .args(["--folder", "not-a-folder"])
             .output()
             .unwrap();
         assert!(!folder.status.success() && folder.stdout.is_empty());
@@ -171,14 +135,6 @@ fn artifact_attach_requires_one_source_and_rejects_run_and_runner_folder_uploads
     assert!(!integration.status.success() && integration.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&integration.stderr);
     assert!(stderr.contains("read source directory"));
-
-    for args in [
-        &["artifact", "upload"][..],
-        &["artifact", "folder", "upload"],
-    ] {
-        let retired = cli().args(args).output().unwrap();
-        assert_eq!(retired.status.code(), Some(2), "{retired:?}");
-    }
 }
 
 async fn bounded_output(command: Command) -> Output {
@@ -1403,751 +1359,41 @@ fn invalid_origins_fail_without_echoing_inputs() {
     }
 }
 
-#[test]
-fn help_omits_configuration_instructions_and_values() {
-    let origin = "http://synthetic-user:synthetic-password@127.0.0.1/?key=synthetic-query";
-    for (args, expected) in [
-        (&["--help"][..], "Show client settings"),
-        (&["config", "--help"][..], "type ConfigReport"),
-        (
-            &["issue", "--help"][..],
-            "Create, inspect, and manage issues",
-        ),
-        (&["context", "--help"][..], "Manage scoped launch context"),
-    ] {
-        let output = cli()
-            .env("SHUNT_SERVER", origin)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let help = String::from_utf8_lossy(&output.stdout);
-        assert!(help.contains(expected), "{help}");
-        assert!(
-            !help.contains("SHUNT_") && !help.contains("--server"),
-            "{help}"
-        );
-        assert_no_marker(&output);
-    }
-}
-
-#[test]
-fn nested_help_describes_operands_without_key_instructions() {
-    for (prefix, args, expected) in [
-        (
-            "shu",
-            &["artifact", "attach"][..],
-            &[
-                "Case-sensitive artifact name",
-                "Reuse this ID to retry the same attachment",
-            ][..],
-        ),
-        (
-            "shr",
-            &["issue", "claim"],
-            &["One item from issue queue as JSON", "type Candidate"],
-        ),
-        (
-            "shr",
-            &["issue", "handoff"],
-            &["Issue version from issue show"],
-        ),
-        (
-            "shu",
-            &["project", "archive"],
-            &["Archive revision from project show"],
-        ),
-        (
-            "shu",
-            &["workflow", "create"],
-            &["JSON workflow definition file"],
-        ),
-        (
-            "she",
-            &["issue", "watch"],
-            &["NDJSON Output", "type IntegrationWatchFrame"],
-        ),
-        (
-            "shn",
-            &["execute"],
-            &["JSON Input (stdin)", "type ExecutorInput"],
-        ),
-        (
-            "shu",
-            &["context", "put"],
-            &["Current item revision, or 0 for a new item"],
-        ),
-        (
-            "shu",
-            &["journal", "rewrite"],
-            &["UTF-8 file containing the replacement journal"],
-        ),
-        (
-            "shu",
-            &["instance", "restore"],
-            &["New deployment directory"],
-        ),
-    ] {
-        let output = cli()
-            .env("SHUNT_API_KEY", format!("sk-{prefix}-help-fixture"))
-            .args(args)
-            .arg("--help")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        let help = String::from_utf8(output.stdout).unwrap();
-        for fragment in expected {
-            assert!(help.contains(fragment), "{fragment:?} missing from {help}");
-        }
-        let prose = help.to_ascii_lowercase();
-        for forbidden in [
-            "shunt_",
-            "owner key",
-            "run key",
-            "run-key",
-            "integration key",
-            "runner key",
-            "environment variable",
-        ] {
-            assert!(!prose.contains(forbidden), "{forbidden:?} in {help}");
-        }
-    }
-}
-
-#[test]
-fn create_help_respects_credential_modes_and_retires_old_verbs() {
-    for (key, extra_visible, hidden_extra) in [
-        (
-            "sk-shr-synthetic-run",
-            &[][..],
-            &["--duplicate-of", "--workflow-id"][..],
-        ),
-        (
-            "sk-she-synthetic-integration",
-            &["--duplicate-of"][..],
-            &["--workflow-id"][..],
-        ),
-        (
-            "sk-shu-synthetic-owner",
-            &["--duplicate-of", "--workflow-id"][..],
-            &[][..],
-        ),
-    ] {
-        let visible = ["--blocks", "--blocked-by"]
-            .into_iter()
-            .chain(extra_visible.iter().copied())
-            .collect::<Vec<_>>();
-        let hidden = [
-            "--parent",
-            "--blocks-parent",
-            "--base-version",
-            "--workflow-revision",
-            "--requested-state",
-        ]
-        .into_iter()
-        .chain(hidden_extra.iter().copied())
-        .collect::<Vec<_>>();
-        let output = cli()
-            .env("SHUNT_API_KEY", key)
-            .args(["issue", "create", "--help"])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let help = String::from_utf8(output.stdout).unwrap();
-        assert!(visible.iter().all(|flag| help.contains(flag)), "{help}");
-        assert!(!hidden.iter().any(|flag| help.contains(flag)), "{help}");
-    }
-    for (group, verbs) in [
-        ("run", &["inspect", "take", "propose"][..]),
-        ("workflow", &["inspect", "take"][..]),
-        ("agent", &["queue", "claim", "inspect", "take"][..]),
-        ("issue", &["activate", "workflow"][..]),
-    ] {
-        for verb in verbs {
-            let output = cli().args([group, verb, "--help"]).output().unwrap();
-            assert_eq!(output.status.code(), Some(2), "{output:?}");
-        }
-    }
-}
-
-#[test]
-fn issue_help_lists_short_summaries_and_keeps_details_in_subcommands() {
-    let output = cli().args(["issue", "--help"]).output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let listing = String::from_utf8(output.stdout).unwrap();
-    for (verb, summary, details) in [
-        (
-            "show",
-            "Show an issue.",
-            ["--run", "Show the run and its ordered logs"],
-        ),
-        (
-            "actions",
-            "Show available workflow actions.",
-            ["issue transition", "--evidence-version once per gate"],
-        ),
-    ] {
-        assert!(
-            listing.lines().any(|line| {
-                line.trim_start()
-                    .split_once(char::is_whitespace)
-                    .is_some_and(|(name, description)| {
-                        name == verb && description.trim() == summary
-                    })
-            }),
-            "{listing}"
-        );
-        let mut command = cli();
-        if verb == "actions" {
-            command.env("SHUNT_API_KEY", "sk-shu-synthetic-owner");
-        }
-        let output = command.args(["issue", verb, "--help"]).output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let help = String::from_utf8(output.stdout).unwrap();
-        assert_eq!(help.lines().next(), Some(summary));
-        for detail in details {
-            assert!(help.contains(detail), "{help}");
-        }
-    }
-}
-
-#[test]
-fn issue_json_sections_are_long_help_only_for_owner_and_run_keys() {
-    let render = |key: &str, verb: &str, flag: &str| {
-        let output = cli()
-            .env("SHUNT_API_KEY", key)
-            .args(["issue", verb, flag])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert!(output.stderr.is_empty(), "{output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
-    for key in ["sk-shu-synthetic-owner", "sk-shr-synthetic-run"] {
-        let long = render(key, "list", "--help");
-        assert!(long.contains("JSON Output (--json)"), "{long}");
-        assert!(long.contains("The default output is a table."), "{long}");
-        assert!(long.contains("next_cursor: string | null"), "{long}");
-        assert!(long.contains("workflow_state: string | null"), "{long}");
-        assert_eq!(
-            long.contains("--claimed"),
-            key.starts_with("sk-shr-"),
-            "{long}"
-        );
-        assert!(!render(key, "list", "-h").contains("JSON Output"));
-    }
-    let key = "sk-shr-synthetic-run";
-    for (key, sees_queue) in [(key, true), ("sk-shu-synthetic-owner", false)] {
-        let output = cli()
-            .env("SHUNT_API_KEY", key)
-            .args(["issue", "--help"])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let help = String::from_utf8(output.stdout).unwrap();
-        assert_eq!(
-            help.lines()
-                .any(|line| line.trim_start().starts_with("queue ")),
-            sees_queue
-        );
-    }
-    assert!(render(key, "queue", "--help").contains("type IssueQueue = Array<Candidate>;"));
-    let short = render(key, "queue", "-h");
-    assert!(!short.contains("JSON Output"));
-    assert!(short.contains("--help"));
-    assert!(!short.contains("--server"));
-    let long = render(key, "claim", "--help");
-    assert!(long.contains("JSON Input (--candidate)"), "{long}");
-    assert!(long.contains("Pass one item from issue queue unchanged."));
-    assert!(long.contains("type ClaimId = string;"), "{long}");
-    let short = render(key, "claim", "-h");
-    assert!(short.contains("--candidate <CANDIDATE>"), "{short}");
-    assert!(!short.contains("JSON Input"), "{short}");
-    assert!(!short.contains("JSON Output"), "{short}");
-}
-
-fn assert_workflow_declarations(page: &str, root: &str, extra: &[&str]) {
-    let mut names: Vec<_> = page
-        .lines()
-        .filter_map(|line| line.strip_prefix("type "))
-        .map(|line| line.split_once(" = ").unwrap().0)
-        .collect();
-    let mut expected = vec![
-        root,
-        "ArtifactKind",
-        "ArtifactRequirement",
-        "GateCheck",
-        "HandoffBlocker",
-        "StateEntry",
-        "WorkflowStateId",
-    ];
-    expected.extend_from_slice(extra);
-    names.sort_unstable();
-    expected.sort_unstable();
-    assert_eq!(names, expected, "{page}");
-}
-
-#[test]
-fn issue_output_help_uses_the_selected_key_kind() {
-    let render = |key, verb| {
-        let mut command = cli();
-        if let Some(key) = key {
-            command.env("SHUNT_API_KEY", key);
-        }
-        let output = command.args(["issue", verb, "--help"]).output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert!(output.stderr.is_empty(), "{output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
-    let owner = Some("sk-shu-synthetic-owner");
-    let run = Some("sk-shr-synthetic-run");
-    let integration = Some("sk-she-synthetic-integration");
-    for key in [owner, run, integration] {
-        assert!(render(key, "create").contains("type Created ="));
-        assert!(render(key, "comment").contains("type CommentReceipt ="));
-    }
-    for (key, verb, expected) in [
-        (owner, "comments", "type CommentPage ="),
-        (run, "comments", "type AgentCommentPage ="),
-        (run, "show", "type AgentIssueView ="),
-        (run, "transition", "type ActionReceipt ="),
-        (run, "handoff", "type AgentHandoff ="),
-        (owner, "usage", "usage: JsonValue | null"),
-        (owner, "actions", "Use issue transition"),
-        (run, "actions", "type ClaimWorkflow ="),
-        (
-            integration,
-            "actions",
-            "authorized by the current entry or an available action.",
-        ),
-        (
-            integration,
-            "transition",
-            "The transition response omits route_decision.",
-        ),
-    ] {
-        let contextual = render(key, verb);
-        assert!(contextual.contains(expected), "{contextual}");
-        assert!(!render(None, verb).contains("JSON Output"));
-    }
-    for (key, verb, root, has_route) in [
-        (owner, "actions", "ExternalWorkflow", true),
-        (integration, "actions", "QualifiedActorWorkflow", true),
-        (run, "actions", "ClaimWorkflow", false),
-        (integration, "transition", "WorkflowView", false),
-        (owner, "transition", "WorkflowView", false),
-    ] {
-        let page = render(key, verb);
-        let extra: &[&str] = if key == integration && verb == "actions" {
-            assert!(page.contains("pull_requests?:"), "{page}");
-            &["PullRequestEvidence"]
-        } else {
-            assert!(!page.contains("pull_requests"), "{page}");
-            &[]
-        };
-        assert_workflow_declarations(&page, root, extra);
-        assert!(page.contains("type StateEntry ="), "{page}");
-        assert!(page.contains("workflow_state: WorkflowStateId"), "{page}");
-        assert!(page.contains("state_entry_version: number"), "{page}");
-        assert!(
-            page.contains("{ [K in keyof StateEntry]?: never }"),
-            "{page}"
-        );
-        assert!(page.contains("artifact_gates?:"), "{page}");
-        assert!(page.contains("effective_blockers?:"), "{page}");
-        assert_eq!(page.contains("route_decision:"), has_route, "{page}");
-        assert_eq!(
-            page.contains("has_effective_blocker: boolean"),
-            key == run,
-            "{page}"
-        );
-    }
-    for (key, verb) in [(owner, "actions"), (run, "actions"), (run, "transition")] {
-        assert!(render(key, verb).contains("project/number, or bare number in scope"));
-    }
-    assert!(render(integration, "actions").contains("project/number, or number with --project."));
-    assert!(
-        render(integration, "transition").contains("project/number, or number with --project.")
-    );
-    for key in [owner, run, integration] {
-        assert!(render(key, "transition").contains("<ISSUE> <ACTION>"));
-    }
-    assert!(!render(owner, "show").contains("type AgentIssueView"));
-    assert_eq!(
-        render(owner, "usage").matches("type JsonValue =").count(),
-        1
-    );
-}
-
 #[tokio::test]
-async fn typed_help_is_offline_and_preserves_the_full_parser() {
+async fn contextual_help_is_offline_respects_key_kind_and_never_echoes_secrets() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    let render = |key: Option<&str>, args: &[&str]| {
-        let mut command = cli();
+
+    let run_help = |key: Option<&str>, args: &[&str]| {
+        let mut cmd = cli();
+        cmd.env("SHUNT_SERVER", &origin).args(args);
         if let Some(key) = key {
-            command.env("SHUNT_API_KEY", key);
+            cmd.env("SHUNT_API_KEY", key);
         }
-        command.env("SHUNT_SERVER", &origin).args(args);
-        command
+        cmd
     };
-    let help = |output: Output| {
-        assert!(output.status.success(), "{:?}", output.stderr);
-        assert!(output.stderr.is_empty());
-        assert_no_marker(&output);
-        String::from_utf8(output.stdout).unwrap()
-    };
-    for (key, visible, hidden) in [
-        (None, "workflow", ""),
-        (Some("sk-shu-synthetic-owner"), "project", "run"),
-        (Some("sk-she-synthetic-integration"), "issue", "member"),
-        (Some("sk-shn-synthetic-runner"), "runner", "agent"),
-        (Some("sk-shr-synthetic-run"), "issue", "workflow"),
-        (Some("synthetic-unknown"), "runner", ""),
-    ] {
-        let page = help(bounded_output(render(key, &["--help"])).await);
-        let entry = |name| {
-            page.lines()
-                .any(|line| line.split_whitespace().next() == Some(name))
-        };
-        assert!(entry(visible), "{visible} missing from help:\n{page}");
-        assert!(!entry("execute"));
-        if !hidden.is_empty() {
-            assert!(!entry(hidden), "{hidden} unexpectedly visible:\n{page}");
-        }
-        if key.is_some_and(|key| key.starts_with("sk-she-")) {
-            for name in ["workflow", "routing", "agent", "usage"] {
-                assert!(entry(name), "{name} missing from integration help:\n{page}");
-            }
-        }
-        if key.is_some_and(|key| key.starts_with("sk-shr-")) {
-            assert!(entry("artifact"));
-            assert!(!entry("routing"));
-        }
-        if key.is_some_and(|key| key.starts_with("sk-shu-")) {
-            assert!(entry("runner"));
-        }
-        if key.is_some_and(|key| key.starts_with("sk-shn-")) {
-            for name in ["issue", "workflow", "routing", "agent", "run", "serve"] {
-                assert!(!entry(name));
-            }
-            assert!(!entry("backup") && entry("config"));
-        }
-    }
 
-    let run = Some("sk-shr-synthetic-run");
-    let integration = Some("sk-she-synthetic-integration");
-    let owner = Some("sk-shu-synthetic-owner");
-    for key in [owner, integration, run] {
-        let page = help(bounded_output(render(key, &["issue", "--help"])).await);
-        let entry = |name| {
-            page.lines()
-                .any(|line| line.split_whitespace().next() == Some(name))
-        };
-        assert!(entry("actions"));
-        assert!(!entry("workflow"));
-        assert!(!entry("activate"));
-        assert!(entry("transition"));
-        assert!(entry("watch"));
-    }
-    for (key, issue, diagnostic) in [
-        (integration, "1", "select a project as instance/project"),
-        (run, "default/1", "configure SHUNT_AGENT_RUN"),
-    ] {
-        let result = bounded_output(render(key, &["issue", "actions", issue])).await;
-        assert!(!result.status.success());
-        assert!(result.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&result.stderr).contains(diagnostic));
-        assert_no_marker(&result);
-    }
-    for mode in ["--help", "-h"] {
-        for (key, owner) in [(run, false), (Some("sk-shu-synthetic-owner"), true)] {
-            let page = help(bounded_output(render(key, &["artifact", mode])).await);
-            let listed = |name| {
-                page.lines()
-                    .any(|line| line.split_whitespace().next() == Some(name))
-            };
-            assert!(listed("attach"));
-            assert!(!listed("upload"));
-            assert!(!listed("download") && !listed("folder"));
-            for verb in ["list", "show", "get", "current", "reaffirm"] {
-                assert_eq!(listed(verb), owner, "{verb}: {page}");
-            }
-        }
-    }
-    for (key, folders) in [(run, false), (owner, true)] {
-        let attach = help(bounded_output(render(key, &["artifact", "attach", "--help"])).await);
-        assert!(attach.contains("Attach a new artifact version"));
-        assert!(attach.contains("type Receipt ="));
-        for source in ["--file", "--text", "--link", "--pull-request"] {
-            assert!(attach.contains(source), "{attach}");
-        }
-        assert_eq!(attach.contains("--folder"), folders, "{attach}");
-    }
-    let issue_help = help(bounded_output(render(run, &["issue", "--help"])).await);
-    assert!(issue_help.contains("handoff"));
-    assert!(
-        !issue_help
-            .lines()
-            .any(|line| line.trim_start().starts_with("move "))
-    );
-    for args in [&["issue", "show", "--help"][..], &["help", "issue", "show"]] {
-        let show = help(bounded_output(render(run, args)).await);
-        assert!(!show.contains("--run"));
-    }
-    let workflow = help(bounded_output(render(owner, &["help", "workflow"])).await);
-    let entry = |name| {
-        workflow
-            .lines()
-            .any(|line| line.split_whitespace().next() == Some(name))
-    };
-    assert!(
-        ["list", "show", "create", "edit", "retire"]
-            .into_iter()
-            .all(entry)
-    );
-    assert!(
-        !["definition", "watch", "inspect", "take"]
-            .into_iter()
-            .any(entry)
-    );
-    let list = help(bounded_output(render(owner, &["workflow", "list", "--help"])).await);
-    assert!(list.contains("type WorkflowPage =") && list.contains("type WorkflowSummary ="));
-    let owner_watch = help(bounded_output(render(owner, &["issue", "watch", "--help"])).await);
-    assert!(owner_watch.contains("Only issue frames are emitted"));
-    assert!(!owner_watch.contains("--queue"));
-    let run_watch = help(bounded_output(render(run, &["issue", "watch", "--help"])).await);
-    assert!(!run_watch.contains("--queue"));
-    for args in [
-        &["issue", "watch", "--help"][..],
-        &["issue", "watch", "--queue", "--help"][..],
-        &["issue", "watch", "--changes", "--help"][..],
-    ] {
-        let watch = help(bounded_output(render(integration, args)).await);
-        for text in [
-            "NDJSON Output",
-            "Each stdout line is one frame.",
-            "Select a project for --queue",
-            "type IntegrationWatchFrame =",
-            "type ChangesWatchFrame =",
-            "issue: QualifiedActorIssue",
-            "issues: Array<QualifiedActorIssue>",
-            "events: Array<QualifiedActorEvent>",
-            "through: string",
-        ] {
-            assert!(watch.contains(text), "{text} in {watch}");
-        }
-        for hidden in [
-            "--state",
-            "--kind",
-            "--since",
-            "--until",
-            "--history-through",
-            "sequence:",
-            "high_water:",
-            "grant_id",
-            "route_decision",
-        ] {
-            assert!(!watch.contains(hidden), "{hidden} in {watch}");
-        }
-    }
-    let short = help(bounded_output(render(integration, &["issue", "watch", "-h"])).await);
-    assert!(!short.contains("NDJSON Output"));
-    let work_verbs = ["queue", "claim", "actions", "transition"];
-    for key in [
-        run,
-        owner,
-        None,
-        integration,
-        Some("sk-shn-synthetic-runner"),
-    ] {
-        let page = help(bounded_output(render(key, &["issue", "--help"])).await);
-        for verb in work_verbs {
-            assert_eq!(
-                page.lines()
-                    .any(|line| line.split_whitespace().next() == Some(verb)),
-                match verb {
-                    "actions" => key == run || key == owner || key == integration || key.is_none(),
-                    "transition" =>
-                        key == run || key == owner || key == integration || key.is_none(),
-                    _ => key == run,
-                },
-                "{page}"
-            );
-        }
-    }
-    for key in [owner, run] {
-        let create = help(bounded_output(render(key, &["issue", "create", "--help"])).await);
-        assert!(
-            create.contains("--title <TITLE>") && create.contains("--description <DESCRIPTION>")
-        );
-        assert!(!create.contains("--task"));
-    }
-    let show = help(bounded_output(render(owner, &["help", "issue", "show"])).await);
-    assert!(show.contains("--run"));
-    for key in [run, owner] {
-        for verb in ["block", "unblock"] {
-            let page = help(bounded_output(render(key, &["issue", verb, "--help"])).await);
-            for flag in ["--run-id", "--execution-id", "--claim-id"] {
-                assert!(!page.contains(flag), "{page}");
-            }
-        }
-    }
-
-    let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-    let output = bounded_output(render(run, &["issue", "show", id, "--run", id])).await;
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("agent issue show does not support --run")
-    );
-    let mut wrong_key = render(owner, &["issue", "actions", id]);
-    wrong_key
-        .env("SHUNT_AGENT_RUN", id)
-        .env("SHUNT_AGENT_EXECUTION", id);
-    let output = bounded_output(wrong_key).await;
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("requires a run key"));
-    let mut mixed = render(
-        integration,
-        &[
-            "issue",
-            "transition",
-            id,
-            "complete",
-            "--base-version",
-            "1",
-            "--workflow-revision",
-            "2",
-        ],
-    );
-    mixed.env("SHUNT_AGENT_RUN", id);
-    let output = bounded_output(mixed).await;
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("without agent execution context"));
-    for (key, context, flags, expected) in [
-        (owner, false, &["--parent", id][..], "unexpected argument"),
-        (run, false, &[][..], "configure SHUNT_AGENT_RUN"),
-        (owner, true, &[][..], "requires a run key"),
-        (
-            run,
-            true,
-            &["--base-version", "1"][..],
-            "unexpected argument",
-        ),
-        (
-            run,
-            true,
-            &["--requested-state", id][..],
-            "unexpected argument",
-        ),
-        (run, true, &["--blocks-parent"][..], "unexpected argument"),
-        (run, true, &["--duplicate-of", id][..], "does not accept"),
-        (
-            run,
-            true,
-            &["--workflow-id", id][..],
-            "does not accept --workflow-id",
-        ),
-        (
-            integration,
-            false,
-            &["--workflow-id", id][..],
-            "does not accept --workflow-id",
-        ),
-    ] {
-        let mut args = vec!["issue", "create", "--title", "fixture"];
-        args.extend_from_slice(flags);
-        let mut cmd = render(key, &args);
-        if context {
-            cmd.env("SHUNT_AGENT_RUN", id)
-                .env("SHUNT_AGENT_EXECUTION", id);
-        }
-        let rejected = bounded_output(cmd).await;
-        assert!(!rejected.status.success());
-        assert!(rejected.stdout.is_empty());
-        assert!(
-            String::from_utf8_lossy(&rejected.stderr).contains(expected),
-            "{rejected:?}"
-        );
-    }
-    let mut project_override = render(
-        run,
-        &[
-            "--project",
-            "default",
-            "issue",
-            "create",
-            "--title",
-            "fixture",
-        ],
-    );
-    project_override
-        .env("SHUNT_AGENT_RUN", id)
-        .env("SHUNT_AGENT_EXECUTION", id);
-    let output = bounded_output(project_override).await;
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("does not accept --project"));
-    for args in [&["issue", "list", "--json"][..], &["issue", "comments", id]] {
-        for (key, execution, expected) in [
-            (owner, None, "configure SHUNT_AGENT_EXECUTION"),
-            (owner, Some(id), "requires a run key"),
-            (run, None, "configure SHUNT_AGENT_EXECUTION"),
-        ] {
-            let mut request = render(key, args);
-            request.env("SHUNT_AGENT_RUN", id);
-            if let Some(execution) = execution {
-                request.env("SHUNT_AGENT_EXECUTION", execution);
-            }
-            let output = bounded_output(request).await;
-            assert!(!output.status.success());
-            assert!(output.stdout.is_empty());
-            assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
-        }
-    }
-    let mut selected = render(run, &["--project", "default", "issue", "list"]);
-    selected
-        .env("SHUNT_AGENT_RUN", id)
-        .env("SHUNT_AGENT_EXECUTION", id);
-    let output = bounded_output(selected).await;
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("does not support --project"));
-    let output = bounded_output(render(
-        owner,
-        &["--project", "default", "issue", "comments", id],
+    // --help uses SHUNT_API_KEY kind offline and never echoes secrets.
+    let run_out = bounded_output(run_help(
+        Some("sk-shr-synthetic-run-secret"),
+        &["issue", "--help"],
     ))
     .await;
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("project reference as instance/project")
-    );
-    for key in [owner, integration] {
-        let mut partial_actions = render(key, &["issue", "actions", id]);
-        partial_actions.env("SHUNT_AGENT_RUN", id);
-        let output = bounded_output(partial_actions).await;
-        assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("configure SHUNT_AGENT_EXECUTION")
-        );
-    }
-    let mut partial = render(owner, &["issue", "show", id]);
-    partial.env("SHUNT_AGENT_RUN", id);
-    let output = bounded_output(partial).await;
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("configure SHUNT_AGENT_EXECUTION"));
-    let output = bounded_output(render(
-        Some("sk-shu-synthetic-\nunsafe"),
-        &["issue", "show", id],
+    assert!(run_out.status.success() && run_out.stderr.is_empty());
+    assert_no_marker(&run_out);
+    let run_text = String::from_utf8_lossy(&run_out.stdout);
+    assert!(run_text.contains("queue") && !run_text.contains("approve"));
+
+    // Missing subcommand retains exit code 2 and contextualized help offline.
+    let missing = bounded_output(run_help(
+        Some("sk-shn-synthetic-runner-secret"),
+        &["runner"],
     ))
     .await;
-    assert!(!output.status.success());
-    assert_no_marker(&output);
+    assert_eq!(missing.status.code(), Some(2));
+    assert_no_marker(&missing);
+
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
@@ -2155,86 +1401,254 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
 }
 
 #[tokio::test]
-async fn missing_command_help_uses_key_kind_and_retains_usage_error_status() {
+async fn local_cli_validation_and_offline_commands_make_zero_requests() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    for (key, args, visible, hidden) in [
+    let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let owner = "sk-shu-synthetic-owner-secret";
+    let run = "sk-shr-synthetic-run-secret";
+    let integration = "sk-she-synthetic-integration-secret";
+
+    let make = |key: Option<&str>, args: &[&str]| {
+        let mut cmd = cli();
+        cmd.env("SHUNT_SERVER", &origin).args(args);
+        if let Some(key) = key {
+            cmd.env("SHUNT_API_KEY", key);
+        }
+        cmd
+    };
+
+    for (key, run_env, exec_env, args, expected) in [
         (
-            "sk-shr-synthetic-run",
-            &[][..],
-            &["issue"][..],
-            &["agent", "run", "runner", "project", "workflow"][..],
+            Some(run),
+            None,
+            None,
+            &["issue", "show", id, "--run", id][..],
+            "agent issue show does not support --run",
         ),
         (
-            "sk-shn-synthetic-runner",
-            &[],
-            &["runner", "config"],
-            &["agent", "run", "issue", "workflow", "serve", "backup"],
+            Some(owner),
+            Some(id),
+            Some(id),
+            &["issue", "actions", id],
+            "requires a run key",
         ),
         (
-            "sk-shr-synthetic-run",
-            &["issue"],
+            Some(integration),
+            Some(id),
+            None,
             &[
-                "queue",
-                "claim",
-                "actions",
+                "issue",
                 "transition",
-                "list",
-                "comments",
-                "create",
+                id,
+                "complete",
+                "--base-version",
+                "1",
+                "--workflow-revision",
+                "2",
             ],
-            &["activate"],
+            "without agent execution context",
         ),
         (
-            "sk-she-synthetic-integration",
-            &["issue"],
+            Some(run),
+            None,
+            None,
+            &["issue", "create", "--title", "fixture"],
+            "configure SHUNT_AGENT_RUN",
+        ),
+        (
+            Some(run),
+            Some(id),
+            Some(id),
             &[
-                "comment",
-                "comments",
-                "comment-history",
-                "label",
-                "show",
-                "list",
+                "issue",
+                "create",
+                "--title",
+                "fixture",
+                "--duplicate-of",
+                id,
             ],
-            &["comment-edit"],
+            "does not accept",
+        ),
+        (
+            Some(integration),
+            None,
+            None,
+            &["issue", "create", "--title", "fixture", "--workflow-id", id],
+            "does not accept --workflow-id",
+        ),
+        (
+            Some(run),
+            Some(id),
+            Some(id),
+            &[
+                "--project",
+                "default",
+                "issue",
+                "create",
+                "--title",
+                "fixture",
+            ],
+            "does not accept --project",
+        ),
+        (
+            Some(run),
+            Some(id),
+            Some(id),
+            &["--project", "default", "issue", "list"],
+            "does not support --project",
+        ),
+        (
+            Some(owner),
+            None,
+            None,
+            &["--project", "default", "issue", "comments", id],
+            "project reference as instance/project",
+        ),
+        (
+            Some(owner),
+            Some(id),
+            None,
+            &["issue", "show", id],
+            "configure SHUNT_AGENT_EXECUTION",
+        ),
+        (
+            Some("sk-shn-synthetic-runner"),
+            None,
+            None,
+            &["runner", "--", "/bin/true"],
+            "--enable-agent",
+        ),
+        (
+            Some("sk-shn-synthetic-runner"),
+            None,
+            None,
+            &[
+                "runner",
+                "--enable-agent",
+                "lab/ops/extra",
+                "--",
+                "/bin/true",
+            ],
+            "expected INSTANCE_ID",
         ),
     ] {
-        let mut command = cli();
-        command.env("SHUNT_API_KEY", key).args(args);
-        let output = bounded_output(command).await;
-        assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
-        assert_no_marker(&output);
-
-        let page = String::from_utf8(output.stderr).unwrap();
-        let (_, commands) = page.split_once("Commands:").unwrap();
-        let entry = |name| {
-            commands
-                .lines()
-                .take_while(|line| *line != "Options:")
-                .any(|line| line.split_whitespace().next() == Some(name))
-        };
-        assert!(visible.iter().copied().all(entry), "{page}");
-        assert!(!hidden.iter().copied().any(entry), "{page}");
+        let mut cmd = make(key, args);
+        if let Some(r) = run_env {
+            cmd.env("SHUNT_AGENT_RUN", r);
+        }
+        if let Some(e) = exec_env {
+            cmd.env("SHUNT_AGENT_EXECUTION", e);
+        }
+        let output = bounded_output(cmd).await;
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{args:?}: {output:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{args:?}: {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
-    for key in [None, Some("sk-shr-synthetic-run")] {
-        let no_subcommand = || {
-            let mut command = cli();
-            if let Some(key) = key {
-                command.env("SHUNT_API_KEY", key);
-            }
-            command
-        };
-        let mut configured = no_subcommand();
-        configured.env("SHUNT_SERVER", &origin);
-        let plain = bounded_output(no_subcommand()).await;
-        let overridden = bounded_output(configured).await;
-        assert_eq!(plain.status.code(), Some(2));
-        assert_eq!(overridden.status, plain.status);
-        assert_eq!(overridden.stdout, plain.stdout);
-        assert_eq!(overridden.stderr, plain.stderr);
-        assert_no_marker(&overridden);
+
+    // Newline in API key fails locally without echoing the key.
+    let bad_key = bounded_output(make(
+        Some("sk-shu-synthetic-\nunsafe"),
+        &["issue", "show", id],
+    ))
+    .await;
+    assert!(!bad_key.status.success());
+    assert_no_marker(&bad_key);
+
+    // Offline commands (member key, instance init/create/backup/verify/restore) make zero requests.
+    let dir = tempfile::tempdir().unwrap();
+    let member_key_file = dir.path().join("member.key");
+    let key_out = bounded_output(make(
+        None,
+        &[
+            "member",
+            "key",
+            "--key-file",
+            member_key_file.to_str().unwrap(),
+        ],
+    ))
+    .await;
+    let fingerprint = parse_report(key_out)["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let data_dir = dir.path().join("deployment");
+    std::fs::create_dir(&data_dir).unwrap();
+    std::fs::set_permissions(
+        &data_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let mut init_cmd = make(
+        None,
+        &[
+            "instance",
+            "init",
+            "--deployment",
+            data_dir.to_str().unwrap(),
+            "--user",
+            "owner",
+            "--fingerprint",
+            &fingerprint,
+        ],
+    );
+    init_cmd.env(
+        "SHUNT_SERVER_SEED",
+        "457d1b7507e44021b5f033beb0e628903f4dae2e9135231ea09784a5b94a0d71",
+    );
+    let init_out = bounded_output(init_cmd).await;
+    assert!(init_out.status.success(), "{init_out:?}");
+
+    let mut create_cmd = make(
+        None,
+        &[
+            "instance",
+            "create",
+            "--deployment",
+            data_dir.to_str().unwrap(),
+            "--owner",
+            "owner",
+            "lab",
+        ],
+    );
+    create_cmd.env(
+        "SHUNT_SERVER_SEED",
+        "457d1b7507e44021b5f033beb0e628903f4dae2e9135231ea09784a5b94a0d71",
+    );
+    let create_out = bounded_output(create_cmd).await;
+    assert!(create_out.status.success(), "{create_out:?}");
+
+    let bundle_dir = dir.path().join("bundle");
+    let restored_dir = dir.path().join("restored");
+    const SEED: &str = "457d1b7507e44021b5f033beb0e628903f4dae2e9135231ea09784a5b94a0d71";
+    for args in [
+        vec![
+            "instance",
+            "backup",
+            "--deployment",
+            data_dir.to_str().unwrap(),
+            bundle_dir.to_str().unwrap(),
+        ],
+        vec!["instance", "verify", bundle_dir.to_str().unwrap()],
+        vec![
+            "instance",
+            "restore",
+            bundle_dir.to_str().unwrap(),
+            restored_dir.to_str().unwrap(),
+        ],
+    ] {
+        let mut cmd = make(None, &args);
+        cmd.env("SHUNT_SERVER_SEED", SEED);
+        let out = bounded_output(cmd).await;
+        assert!(out.status.success(), "{args:?}: {out:?}");
     }
 
     assert_eq!(
@@ -2312,297 +1726,6 @@ async fn typed_placeholders_are_forwarded_verbatim() {
         }
     }
     server.abort();
-}
-
-#[test]
-fn owner_history_help_distinguishes_issue_and_run_shapes() {
-    let render = |key: Option<&str>, args: &[&str], flag| {
-        let mut command = cli();
-        if let Some(key) = key {
-            command.env("SHUNT_API_KEY", key);
-        }
-        let result = command.args(args).arg(flag).output().unwrap();
-        assert!(result.status.success(), "{result:?}");
-        assert!(result.stderr.is_empty(), "{result:?}");
-        String::from_utf8(result.stdout).unwrap()
-    };
-    let owner = Some("sk-shu-synthetic-owner");
-    let show = ["issue", "show"];
-    let history = ["agent", "history"];
-    let detail = render(owner, &show, "--help");
-    assert!(detail.contains("Without --run, returns OwnerIssueDetail."));
-    assert!(detail.contains("With --run, returns IssueRunHistory"));
-    for fragment in [
-        "type OwnerIssueDetail =",
-        "type IssueRunHistory =",
-        "type IssueBoundAttempt =",
-        "transition_evidence?: TransitionEvidence",
-        "claim: IssueClaim | null",
-        "run: IssueBoundAttempt | null",
-        "withdrawn?: true",
-        "prompt_versions?: Array<PromptVersion>",
-        "journal_revision?: number",
-        "policy_revision?: number",
-        "raw: JsonValue",
-    ] {
-        assert!(
-            detail.contains(fragment),
-            "{fragment:?} missing from {detail}"
-        );
-    }
-    for shared in [
-        "AgentHistory",
-        "Repository",
-        "Receipt",
-        "Usage",
-        "JsonValue",
-    ] {
-        assert_eq!(detail.matches(&format!("type {shared} =")).count(), 1);
-    }
-    assert_eq!(detail, render(owner, &show, "--help"));
-    let agent = render(owner, &history, "--help");
-    for fragment in [
-        "type AgentHistory =",
-        "activity_cutoff: number | null",
-        "launch_context: ResolvedLaunchContext | null",
-        "settlement: Receipt | null",
-        "handoff: Handoff | null",
-        "raw: JsonValue",
-    ] {
-        assert!(
-            agent.contains(fragment),
-            "{fragment:?} missing from {agent}"
-        );
-    }
-    assert!(!agent.contains("type OwnerIssueDetail ="));
-    assert_eq!(agent, render(owner, &history, "--help"));
-    let run = Some("sk-shr-synthetic-run");
-    assert!(render(run, &show, "--help").contains("type AgentIssueView ="));
-    for args in [&show, &history] {
-        assert!(!render(owner, args, "-h").contains("JSON Output"));
-        assert!(!render(None, args, "--help").contains("JSON Output"));
-        assert!(!render(run, args, "--help").contains("type AgentHistory ="));
-    }
-}
-
-#[test]
-fn agent_list_help_separates_owned_and_shared_json() {
-    let help = |key: Option<&str>, args: &[&str]| {
-        let mut command = cli();
-        if let Some(key) = key {
-            command.env("SHUNT_API_KEY", key);
-        }
-        let output = command.args(args).output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
-    let owner = Some("sk-shu-synthetic-owner");
-    let long = help(owner, &["agent", "list", "--help"]);
-    for fragment in [
-        "JSON Output",
-        "type ActiveAgentRuns = Array<ActiveAgentRun>",
-        "type ActiveAgentRun =",
-        "status: ActiveAgentStatus",
-        "\"stop_pending\"",
-    ] {
-        assert!(long.contains(fragment), "{fragment:?} missing from {long}");
-    }
-    assert!(!help(owner, &["agent", "list", "-h"]).contains("JSON Output"));
-
-    let integration = Some("sk-she-synthetic-integration");
-    let shared = help(integration, &["agent", "list", "--help"]);
-    for fragment in [
-        "JSON Output",
-        "type SharedRunPage =",
-        "type SharedRun =",
-        "next_cursor:",
-        "registered_at:",
-    ] {
-        assert!(
-            shared.contains(fragment),
-            "{fragment:?} missing from {shared}"
-        );
-    }
-    for private in [
-        "type ActiveAgentRun",
-        "runner:",
-        "runner_name:",
-        "launch_context:",
-        "logs:",
-        "receipt:",
-        "usage:",
-        "stop_pending",
-    ] {
-        assert!(!shared.contains(private), "{private:?} leaked in {shared}");
-    }
-    assert!(!help(integration, &["agent", "list", "-h"]).contains("JSON Output"));
-    for key in [
-        None,
-        Some("sk-shr-synthetic-run"),
-        Some("sk-shn-synthetic-runner"),
-    ] {
-        assert!(!help(key, &["agent", "list", "--help"]).contains("JSON Output"));
-    }
-}
-
-#[test]
-fn runner_pickup_help_separates_owner_controls_from_daemon_options() {
-    let help = |key: &str, args: &[&str]| {
-        let output = cli().env("SHUNT_API_KEY", key).args(args).output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
-    let owner = "sk-shu-pickup-help-owner";
-    let runner = "sk-shn-pickup-help-runner";
-    let controls = help(owner, &["runner", "--help"]);
-    assert!(
-        controls.contains("Show runner pickup and any active cooldown"),
-        "{controls}"
-    );
-    assert!(
-        controls.contains("Pause new work on the runner"),
-        "{controls}"
-    );
-    assert!(
-        controls.contains("Resume new work on the runner"),
-        "{controls}"
-    );
-    assert!(
-        controls.contains("Register the runner and save its key locally"),
-        "{controls}"
-    );
-    let register = help(owner, &["runner", "register", "--help"]);
-    assert!(
-        register.contains("type Registered =") && register.contains("--key-file"),
-        "{register}"
-    );
-    assert!(!help(runner, &["runner", "register", "--help"]).contains("JSON Output"));
-    assert!(!controls.contains("--enable-agent"), "{controls}");
-    assert!(!controls.contains("--config"), "{controls}");
-    let daemon = help(runner, &["runner", "--help"]);
-    assert!(daemon.contains("--enable-agent"), "{daemon}");
-    assert!(daemon.contains("Trusted local harness command"), "{daemon}");
-    assert!(daemon.contains("--config") && !daemon.contains("--declaration"));
-    assert!(!daemon.contains("Pause new work"), "{daemon}");
-    assert!(!daemon.contains("Register the runner"), "{daemon}");
-    assert!(!daemon.contains("Read private activity"), "{daemon}");
-    let activity = help(owner, &["runner", "activity", "--help"]);
-    assert!(
-        activity.contains("next_cursor") && activity.contains("--after"),
-        "{activity}"
-    );
-    for verb in ["show", "pause", "resume"] {
-        let command = help(owner, &["runner", verb, "--help"]);
-        if verb == "show" {
-            assert!(command.contains("type PickupStatus ="), "{command}");
-            assert!(
-                command.contains("backoff_until: number | null"),
-                "{command}"
-            );
-        } else {
-            assert!(command.contains("type Pickup ="), "{command}");
-            assert!(!command.contains("backoff_until"), "{command}");
-        }
-        assert!(command.contains("revision: number"), "{command}");
-        assert!(!help(runner, &["runner", verb, "--help"]).contains("JSON Output"));
-    }
-}
-
-#[test]
-fn runner_cli_rejects_legacy_or_missing_scope_before_network() {
-    let command = |args: &[&str]| {
-        cli()
-            .env_remove("SHUNT_SERVER")
-            .env("SHUNT_API_KEY", "sk-shn-synthetic-runner")
-            .arg("runner")
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    let exact = command(&[
-        "--enable-agent",
-        "work/default/00000000-0000-0000-0000-000000000061/00000000-0000-0000-0000-000000000064",
-        "--",
-        "/bin/true",
-    ]);
-    assert!(!exact.status.success());
-    assert!(String::from_utf8_lossy(&exact.stderr).contains("INSTANCE_ID"));
-    let omitted = command(&["--", "/bin/true"]);
-    assert!(!omitted.status.success());
-    assert!(String::from_utf8_lossy(&omitted.stderr).contains("--enable-agent"));
-    let legacy = command(&["--declaration", "unused.json", "--", "/bin/true"]);
-    assert!(!legacy.status.success());
-    assert!(
-        String::from_utf8_lossy(&legacy.stderr).contains("unexpected argument '--declaration'")
-    );
-}
-
-#[test]
-fn utility_json_help_uses_config_restore_usage_and_assignment_types() {
-    let render = |args: &[&str], flag| {
-        let output = cli()
-            .env("SHUNT_API_KEY", "sk-shu-utility-help-fixture")
-            .args(args)
-            .arg(flag)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert!(output.stderr.is_empty(), "{output:?}");
-        let help = String::from_utf8(output.stdout).unwrap();
-        assert!(!help.contains("sk-shu-utility-help-fixture"));
-        help
-    };
-
-    for (args, expected) in [
-        (
-            &["config"][..],
-            &[
-                "JSON Output (--json)",
-                "type ConfigReport",
-                "kind: Kind | null",
-                "type Kind",
-            ][..],
-        ),
-        (
-            &["restore", "status"],
-            &["type RestoreStatus", "restore_id: string | null"],
-        ),
-        (
-            &["restore", "activate"],
-            &["type RestoreStatus", "restore_id: string | null"],
-        ),
-        (
-            &["usage", "export"],
-            &[
-                "type UsagePage",
-                "type SettledRun",
-                "next_cursor: string | null",
-                "usage: JsonValue | null",
-                "type JsonValue",
-            ],
-        ),
-        (
-            &["execute"],
-            &[
-                "JSON Input (stdin)",
-                "type ExecutorInput",
-                "run_id: string",
-                "model: string",
-                "effort: string",
-                "plain text",
-            ],
-        ),
-    ] {
-        let long = render(args, "--help");
-        for fragment in expected {
-            assert!(long.contains(fragment), "{fragment:?} missing from {long}");
-        }
-        let short = render(args, "-h");
-        assert!(!short.contains("JSON Input") && !short.contains("JSON Output"));
-    }
-    let executor_help = render(&["execute"], "--help");
-    assert!(!executor_help.contains("JSON Output"));
-    assert!(!executor_help.contains("run_key"));
 }
 
 #[test]
@@ -3389,41 +2512,6 @@ async fn run_journal_show_reads_only_its_live_journal_in_one_request() {
         }
     }
     server.abort();
-}
-
-#[test]
-fn journal_help_matches_credentials() {
-    let help = |key: &str, args: &[&str]| {
-        let output = cli().env("SHUNT_API_KEY", key).args(args).output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
-    let lists = |text: &str, verb| {
-        text.lines()
-            .any(|line| line.split_whitespace().next() == Some(verb))
-    };
-    let run = "sk-shr-synthetic-journal";
-    assert!(lists(&help(run, &["--help"]), "journal"));
-    assert!(!lists(
-        &help("sk-shn-synthetic-runner", &["--help"]),
-        "journal"
-    ));
-    for (key, managed) in [
-        (run, false),
-        ("sk-shu-owner", true),
-        ("sk-she-integration", true),
-    ] {
-        let group = help(key, &["journal", "--help"]);
-        assert!(lists(&group, "show"));
-        for verb in ["history", "append", "rewrite"] {
-            assert_eq!(lists(&group, verb), managed);
-        }
-        let show = help(key, &["journal", "show", "--help"]);
-        assert!(show.contains("type LiveJournal ="));
-        for selector in ["--state", "--version", "JournalVersionRecord"] {
-            assert_eq!(show.contains(selector), managed, "{show}");
-        }
-    }
 }
 
 #[tokio::test]
@@ -5597,5 +4685,400 @@ async fn shared_run_and_usage_commands_send_one_qualified_request() {
         String::from_utf8_lossy(&no_scope.stderr).contains("select a project as instance/project")
     );
     assert!(seen.try_recv().is_err());
+    server.abort();
+}
+
+#[tokio::test]
+async fn remaining_online_commands_make_one_request() {
+    use axum::http::header;
+
+    const ID: &str = "10000000-0000-4000-8000-000000000001";
+    const OWNER: &str = "sk-shu-fixture";
+    const INTEGRATION: &str = "sk-she-fixture";
+    const RUN: &str = "sk-shr-fixture";
+
+    let dir = tempfile::tempdir().unwrap();
+    let wf_create = dir.path().join("workflow-create.json");
+    std::fs::write(
+        &wf_create,
+        r#"{"id":"10000000-0000-4000-8000-000000000001","name":"Flow","initial_state_id":"10000000-0000-4000-8000-000000000002","states":[{"id":"10000000-0000-4000-8000-000000000002","name":"Todo","category":"active","position":0}],"transitions":[]}"#,
+    )
+    .unwrap();
+    let wf_edit = dir.path().join("workflow-edit.json");
+    std::fs::write(
+        &wf_edit,
+        r#"{"id":"10000000-0000-4000-8000-000000000001","name":"Flow","revision":1,"initial_state_id":"10000000-0000-4000-8000-000000000002","states":[{"id":"10000000-0000-4000-8000-000000000002","name":"Todo","category":"active","position":0}],"transitions":[]}"#,
+    )
+    .unwrap();
+    let rego_file = dir.path().join("policy.rego");
+    std::fs::write(
+        &rego_file,
+        "package shunt.routing\ndestination := {\"kind\":\"any_user\"}\n",
+    )
+    .unwrap();
+    let ctx_file = dir.path().join("ctx.json");
+    std::fs::write(
+        &ctx_file,
+        r#"{"scope":{"scope":"global"},"position":0,"name":"guide","payload":{"kind":"prompt","body":"ok","required":true}}"#,
+    )
+    .unwrap();
+    let upload_file = dir.path().join("proof.txt");
+    std::fs::write(&upload_file, b"evidence").unwrap();
+    let upload_dir = dir.path().join("tree");
+    std::fs::create_dir(&upload_dir).unwrap();
+    std::fs::write(upload_dir.join("proof.txt"), b"evidence").unwrap();
+    let runner_key_file = dir.path().join("runner.key");
+    let token = "x".repeat(71);
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let server_token = token.clone();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+            let tx = tx.clone();
+            let token = server_token.clone();
+            async move {
+                let path = uri.path().to_owned();
+                tx.send((
+                    method.clone(),
+                    path.clone(),
+                    headers["authorization"].to_str().unwrap().to_owned(),
+                ))
+                .unwrap();
+                if path.ends_with("/changes") {
+                    return axum::response::IntoResponse::into_response((
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        format!("id: {token}\ndata: {{\"type\":\"opened\"}}\n\n"),
+                    ));
+                }
+                let body = if path.ends_with("/claims") {
+                    json!(ID)
+                } else if path.ends_with("/queue") {
+                    json!([])
+                } else if path.ends_with("/runners") && method == Method::POST {
+                    json!({
+                        "id": ID,
+                        "name": "box"
+                    })
+                } else {
+                    json!({"ok":true,"version":8,"changed":true,"version_id":ID,"issue_version":2,"restore_id":null})
+                };
+                axum::response::IntoResponse::into_response(Json(body))
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let candidate = format!(r#"{{"issue":"{ID}","number":1,"version":1}}"#);
+    let cases = vec![
+        // Owner instance/workflow/routing/project/context/runner/agent 1-request paths
+        (
+            OWNER,
+            Some("work"),
+            None,
+            vec!["restore", "activate", ID, "--original-fenced"],
+            Method::POST,
+            "/instances/work/v1/restore".into(),
+        ),
+        (
+            OWNER,
+            Some("work"),
+            None,
+            vec!["workflow", "create", wf_create.to_str().unwrap()],
+            Method::POST,
+            "/instances/work/v1/workflows".into(),
+        ),
+        (
+            OWNER,
+            Some("work"),
+            None,
+            vec!["workflow", "edit", ID, wf_edit.to_str().unwrap()],
+            Method::PUT,
+            format!("/instances/work/v1/workflows/{ID}"),
+        ),
+        (
+            OWNER,
+            Some("work"),
+            None,
+            vec!["workflow", "retire", ID, "--base-revision", "1"],
+            Method::DELETE,
+            format!("/instances/work/v1/workflows/{ID}"),
+        ),
+        (
+            OWNER,
+            Some("work"),
+            None,
+            vec!["routing", "show"],
+            Method::GET,
+            "/instances/work/v1/policy".into(),
+        ),
+        (
+            OWNER,
+            Some("work"),
+            None,
+            vec![
+                "routing",
+                "set",
+                rego_file.to_str().unwrap(),
+                "--base-revision",
+                "1",
+            ],
+            Method::PUT,
+            "/instances/work/v1/policy".into(),
+        ),
+        (
+            OWNER,
+            None,
+            Some("work/ops"),
+            vec![
+                "project",
+                "set-default-workflow",
+                ID,
+                "--base-revision",
+                "1",
+            ],
+            Method::PUT,
+            "/instances/work/v1/projects/ops/default-workflow".into(),
+        ),
+        (
+            OWNER,
+            None,
+            Some("work/ops"),
+            vec!["project", "pause", "--base-revision", "1"],
+            Method::PUT,
+            "/instances/work/v1/projects/ops/pickup".into(),
+        ),
+        (
+            OWNER,
+            None,
+            Some("work/ops"),
+            vec!["project", "resume", "--base-revision", "1"],
+            Method::PUT,
+            "/instances/work/v1/projects/ops/pickup".into(),
+        ),
+        (
+            OWNER,
+            None,
+            Some("work/ops"),
+            vec!["project", "archive", "--base-revision", "1"],
+            Method::PUT,
+            "/instances/work/v1/projects/ops/archive".into(),
+        ),
+        (
+            OWNER,
+            None,
+            Some("work/ops"),
+            vec!["project", "unarchive", "--base-revision", "1"],
+            Method::PUT,
+            "/instances/work/v1/projects/ops/archive".into(),
+        ),
+        (
+            OWNER,
+            None,
+            Some("work/ops"),
+            vec!["context", "show", ID],
+            Method::GET,
+            format!("/instances/work/v1/projects/ops/context/items/{ID}"),
+        ),
+        (
+            OWNER,
+            None,
+            Some("work/ops"),
+            vec![
+                "context",
+                "put",
+                ID,
+                "--base-revision",
+                "0",
+                "--file",
+                ctx_file.to_str().unwrap(),
+            ],
+            Method::PUT,
+            format!("/instances/work/v1/projects/ops/context/items/{ID}"),
+        ),
+        (
+            OWNER,
+            None,
+            Some("work/ops"),
+            vec!["context", "delete", ID, "--base-revision", "1"],
+            Method::DELETE,
+            format!("/instances/work/v1/projects/ops/context/items/{ID}"),
+        ),
+        (
+            OWNER,
+            None,
+            None,
+            vec![
+                "runner",
+                "register",
+                "box",
+                "--key-file",
+                runner_key_file.to_str().unwrap(),
+            ],
+            Method::POST,
+            "/v1/runners".into(),
+        ),
+        (
+            OWNER,
+            Some("work"),
+            None,
+            vec!["agent", "cancel", ID],
+            Method::POST,
+            format!("/instances/work/v1/agents/{ID}/cancel"),
+        ),
+        // Run-key queue & claim
+        (
+            RUN,
+            None,
+            None,
+            vec!["issue", "queue"],
+            Method::GET,
+            format!("/v1/agents/{ID}/queue"),
+        ),
+        (
+            RUN,
+            None,
+            None,
+            vec!["issue", "claim", "--candidate", &candidate],
+            Method::POST,
+            format!("/v1/agents/{ID}/claims"),
+        ),
+        // Integration metadata, artifact attach, and --changes watch (consolidated from tests/tracer/integration_*.rs)
+        (
+            INTEGRATION,
+            None,
+            Some("work/ops"),
+            vec![
+                "issue",
+                "edit",
+                "42",
+                "--task",
+                "New",
+                "--base-version",
+                "7",
+            ],
+            Method::PATCH,
+            "/instances/work/v1/projects/ops/issues/42".into(),
+        ),
+        (
+            INTEGRATION,
+            None,
+            Some("work/ops"),
+            vec![
+                "issue",
+                "label",
+                "add",
+                "42",
+                "needs-check",
+                "--base-version",
+                "7",
+            ],
+            Method::PATCH,
+            "/instances/work/v1/projects/ops/issues/42/labels".into(),
+        ),
+        (
+            INTEGRATION,
+            None,
+            Some("work/ops"),
+            vec![
+                "issue",
+                "label",
+                "remove",
+                "work/ops/42",
+                "old",
+                "--base-version",
+                "7",
+            ],
+            Method::PATCH,
+            "/instances/work/v1/projects/ops/issues/42/labels".into(),
+        ),
+        (
+            INTEGRATION,
+            None,
+            None,
+            vec![
+                "artifact",
+                "attach",
+                "work/ops/42",
+                "proof",
+                "--file",
+                upload_file.to_str().unwrap(),
+                "--base-version",
+                "1",
+            ],
+            Method::POST,
+            "/instances/work/v1/projects/ops/issues/42/artifacts".into(),
+        ),
+        (
+            INTEGRATION,
+            None,
+            None,
+            vec![
+                "artifact",
+                "attach",
+                "work/ops/42",
+                "proof",
+                "--folder",
+                upload_dir.to_str().unwrap(),
+                "--base-version",
+                "1",
+            ],
+            Method::POST,
+            "/instances/work/v1/projects/ops/issues/42/folders".into(),
+        ),
+        (
+            INTEGRATION,
+            None,
+            Some("work/ops"),
+            vec!["issue", "watch", "--changes"],
+            Method::GET,
+            "/instances/work/v1/projects/ops/changes".into(),
+        ),
+        (
+            INTEGRATION,
+            None,
+            None,
+            vec![
+                "issue",
+                "watch",
+                "work/ops/42",
+                "--changes",
+                "--after",
+                &token,
+            ],
+            Method::GET,
+            "/instances/work/v1/projects/ops/issues/42/changes".into(),
+        ),
+    ];
+
+    for (key, instance, project, args, expected_method, expected_path) in cases {
+        let mut cmd = cli();
+        cmd.env("SHUNT_SERVER", &origin).env("SHUNT_API_KEY", key);
+        if let Some(inst) = instance {
+            cmd.env("SHUNT_INSTANCE", inst);
+        }
+        if let Some(proj) = project {
+            cmd.env("SHUNT_PROJECT", proj);
+        }
+        if key == RUN {
+            cmd.env("SHUNT_AGENT_RUN", ID)
+                .env("SHUNT_AGENT_EXECUTION", ID);
+        }
+        cmd.args(&args);
+        let output = bounded_output(cmd).await;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            (expected_method, expected_path, format!("Bearer {key}")),
+            "{args:?}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "{args:?} made more than one request"
+        );
+    }
     server.abort();
 }

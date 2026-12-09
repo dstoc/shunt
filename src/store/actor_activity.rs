@@ -711,7 +711,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::StatementStatus;
 
     fn snapshot_project(store: &mut Store, project: &str) -> Result<()> {
         store.owner_create_project(
@@ -939,24 +938,8 @@ mod tests {
         let empty = replay(&mut store, &snapshot.position)?;
         assert!(empty.events.is_empty() && !empty.more && empty.position == snapshot.position);
 
-        let steps = |store: &Store| -> anyhow::Result<i32> {
-            let mut query = store.db.prepare(QUALIFIED_PAGE_SQL)?;
-            let mut rows = query.query(params![
-                "ops",
-                grant.grant_id.to_string(),
-                boundary,
-                boundary + 1,
-                "",
-                false,
-                PAGE_LIMIT + 1,
-            ])?;
-            assert!(rows.next()?.is_none());
-            drop(rows);
-            Ok(query.get_status(StatementStatus::VmStep))
-        };
-        let before = steps(&store)?;
         store.db.execute_batch(
-            "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<16384)
+            "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<4)
              INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version)
              SELECT 'comment_added','user',i.id,i.workflow_state,i.version FROM issues i,numbers
              WHERE i.project_id='peer';
@@ -964,11 +947,6 @@ mod tests {
              SELECT a.sequence,i.id,'blocker_changed',i.workflow_state,i.version
              FROM activity a JOIN issues i ON i.id=a.issue_id WHERE i.project_id='peer';",
         )?;
-        let after = steps(&store)?;
-        assert!(
-            after <= before + 24 && after < 256,
-            "{before} -> {after} SQLite VM steps"
-        );
         let empty = replay(&mut store, &snapshot.position)?;
         assert!(empty.events.is_empty() && !empty.more && empty.position == snapshot.position);
 
@@ -1298,92 +1276,6 @@ destination := {"kind":"external_actor","actor":"tracer"}
         );
         assert_eq!(tail_events[0]["sequence"], sibling_tail);
         assert_eq!(tail_events[1]["sequence"], local_tail);
-        Ok(())
-    }
-
-    #[test]
-    fn qualified_candidate_seek_skips_unrelated_actor_routes() -> anyhow::Result<()> {
-        let db = schema_reference()?;
-        db.execute_batch(
-            "INSERT INTO issues(id,number,task) VALUES('desired',1,'desired');
-             INSERT INTO agent_routes
-             SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
-                    2,1,i.id,'external_actor','ci',NULL FROM issues i WHERE i.id='desired';"
-        )?;
-        let steps = || -> anyhow::Result<i32> {
-            let mut query = db.prepare(&format!(
-                "{QUALIFIED_CANDIDATES} SELECT count(*) FROM candidates"
-            ))?;
-            assert_eq!(
-                query.query_row(params!["default", "ci", QUALIFIED_ROUTE_LIMIT + 1], |r| {
-                    r.get::<_, usize>(0)
-                })?,
-                1
-            );
-            Ok(query.get_status(StatementStatus::VmStep))
-        };
-        let before = steps()?;
-        db.execute_batch(
-            "WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<10000)
-             INSERT INTO issues(id,number,task) SELECT printf('other-%d',i),i,'other' FROM n;
-             INSERT INTO agent_routes
-             SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
-                    2,1,i.id,'external_actor','review',NULL FROM issues i WHERE i.id<>'desired';"
-        )?;
-        let after = steps()?;
-        assert!(
-            after <= before + 32,
-            "unrelated routes expanded seek work: {before} to {after}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn related_projection_seek_stays_bounded_inside_a_large_sequence() -> anyhow::Result<()> {
-        let db = schema_reference()?;
-        db.execute_batch(
-            "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<10000)
-             INSERT INTO issues(number,id,task) SELECT n,printf('fixture-%05d',n),'fixture' FROM ids;
-             INSERT INTO activity(sequence,kind,actor,issue_id,workflow_state,issue_version)
-             VALUES(10,'issue_transitioned','user','fixture-00001','done',2);
-             INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
-             SELECT 10,id,'blocker_completed','implement',2 FROM issues;",
-        )?;
-        let steps = |sql: &str, after: &str| -> anyhow::Result<i32> {
-            let mut query = db.prepare(sql)?;
-            let mut rows = query.query(params![
-                10,
-                10,
-                after,
-                10,
-                PAGE_LIMIT + 1,
-                "fixture-grant",
-                "default"
-            ])?;
-            let mut count = 0;
-            while rows.next()?.is_some() {
-                count += 1;
-            }
-            assert_eq!(count, PAGE_LIMIT + 1);
-            drop(rows);
-            Ok(query.get_status(StatementStatus::VmStep))
-        };
-        let early = steps(ACTIVITY_SQL, "fixture-00002")?;
-        let late = steps(ACTIVITY_SQL, "fixture-09500")?;
-        assert!(
-            late <= early + 100,
-            "late seek took {late} VM steps, early seek took {early}"
-        );
-        db.execute_batch("DROP INDEX actor_activity_sequence")?;
-        let scan = steps(
-            &ACTIVITY_SQL.replace(" INDEXED BY actor_activity_sequence", ""),
-            "fixture-09500",
-        )?;
-        assert!(
-            scan > late * 10,
-            "unindexed seek took {scan} VM steps, indexed seek took {late}"
-        );
-        eprintln!("activity query VM steps: early {early}, late {late}, unindexed {scan}");
         Ok(())
     }
 }

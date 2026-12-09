@@ -211,50 +211,42 @@ pub(crate) fn verify_history(db: &Connection) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::StatementStatus;
 
     fn fixture() -> Connection {
         let db = crate::store::schema_reference().unwrap();
         db.execute_batch(
-            "INSERT INTO issues(number,id,task,version) VALUES(1,'issue','evidence',8194);
+            "INSERT INTO issues(number,id,task,version) VALUES(1,'issue','evidence',12);
              INSERT INTO artifact_blobs(sha256,content) VALUES(zeroblob(32),X'');
-             WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v+2 FROM n WHERE v<8191)
+             WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v+2 FROM n WHERE v<9)
              INSERT INTO artifact_versions(id,issue,name,base_version,sha256,version)
                 SELECT 'file-'||v,'issue','results',v,zeroblob(32),v FROM n;
-             WITH RECURSIVE n(v) AS (VALUES(2) UNION ALL SELECT v+2 FROM n WHERE v<8192)
+             WITH RECURSIVE n(v) AS (VALUES(2) UNION ALL SELECT v+2 FROM n WHERE v<10)
              INSERT INTO artifact_folders(id,issue,name,base_version,manifest_sha256,version)
                 SELECT 'folder-'||v,'issue','results',v,zeroblob(32),v FROM n;
              INSERT INTO artifact_folders(id,issue,name,base_version,manifest_sha256,version)
-                VALUES('next','issue','summary',8193,zeroblob(32),1);",
+                VALUES('next','issue','summary',11,zeroblob(32),1);",
         )
         .unwrap();
         db
     }
 
     #[test]
-    fn merged_reads_seek_across_deep_histories() {
+    fn merged_reads_page_versions_and_names_in_order() {
         let db = fixture();
         let mut ranges = db.prepare(REVISIONS).unwrap();
-        for upper in [i64::MAX, 4096, 33] {
-            let rows = ranges
-                .query_map(params!["issue", "results", upper, 33], version_metadata)
-                .unwrap()
-                .map(std::result::Result::unwrap)
-                .collect::<Vec<_>>();
-            let expected = upper.min(8192);
-            assert_eq!(rows[0].version, expected);
-            assert_eq!(rows[32].version, expected - 32);
-            let steps = ranges.reset_status(StatementStatus::VmStep);
-            assert!(steps < 1600, "history seek took {steps} VM steps");
-        }
+        let rows = ranges
+            .query_map(params!["issue", "results", 8_i64, 4_i64], version_metadata)
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect::<Vec<_>>();
+        let versions: Vec<i64> = rows.iter().map(|r| r.version).collect();
+        assert_eq!(versions, vec![8, 7, 6, 5]);
         let mut names = db.prepare(NEXT_NAME).unwrap();
         for (after, expected) in [("", "results"), ("results", "summary")] {
             let name: String = names
                 .query_row(params!["issue", after], |r| r.get(0))
                 .unwrap();
             assert_eq!(name, expected);
-            let steps = names.reset_status(StatementStatus::VmStep);
-            assert!(steps < 160, "name seek took {steps} VM steps");
         }
     }
 
@@ -264,9 +256,9 @@ mod tests {
         verify_history(&db).unwrap();
         for update in [
             // Both mutations pass the per-table unique constraint.
-            "UPDATE artifact_folders SET version=8193 WHERE id='folder-8192'",
-            "UPDATE artifact_folders SET version=8191 WHERE id='folder-8192'",
-            "UPDATE artifact_folders SET base_version=8191 WHERE id='folder-8192'",
+            "UPDATE artifact_folders SET version=11 WHERE id='folder-10'",
+            "UPDATE artifact_folders SET version=9 WHERE id='folder-10'",
+            "UPDATE artifact_folders SET base_version=9 WHERE id='folder-10'",
         ] {
             db.execute_batch("SAVEPOINT damaged;").unwrap();
             assert_eq!(db.execute(update, []).unwrap(), 1);

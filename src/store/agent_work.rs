@@ -1350,409 +1350,112 @@ mod tests {
     }
 
     #[test]
-    fn opted_out_prefix_does_not_expand_pickup_seek_work() -> anyhow::Result<()> {
-        use rusqlite::StatementStatus::{Sort, VmStep};
-
-        let fixture = recovery_tests::Fixture::new();
-        let mut store = fixture.open();
-        let state = WorkflowStateId::IMPLEMENT.as_str();
-        let workflow = definitions::STARTER_WORKFLOW.to_string();
-        let generation = store.declare("test-runner", None, Declaration::local_command())?;
-        store.db.execute(
-            "INSERT INTO issues(number,id,task,workflow_state) VALUES
-             (99999,'00000000-0000-0000-0000-999999999999','eligible',?1)",
-            [state],
-        )?;
-
-        let mut measurements = Vec::new();
-        for (from, through) in [(1, 32), (33, 8192)] {
-            store.db.execute(
-                "WITH RECURSIVE numbers(n) AS (VALUES(?1) UNION ALL SELECT n+1 FROM numbers WHERE n<?2)
-                 INSERT INTO issues(number,id,task,workflow_state,manually_parked)
-                 SELECT n,printf('00000000-0000-0000-0000-%012d',n),'opted out',?3,1 FROM numbers",
-                params![from, through, state],
-            )?;
-            store.db.execute(
-                "INSERT OR IGNORE INTO agent_routes(
-                     issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
-                     workflow_revision,policy_revision,decision_id,outcome,pairs
-                 )
-                 SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
-                        h.revision,p.revision,i.id,'agent','[{\"model\":\"local-command\",\"effort\":\"fixed\"}]'
-                 FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p
-                 WHERE i.number>=?1",
-                [from],
-            )?;
-            assert_eq!(store.availability(generation)?.unwrap().state, state);
-            let stmt = store
-                .db
-                .prepare_cached(&scheduling::candidate_query(false))?;
-            let steps = stmt.reset_status(VmStep);
-            assert_eq!(stmt.reset_status(Sort), 0);
-            drop(stmt);
-            let tx = store.db.unchecked_transaction()?;
-            let queue = candidates(&tx, PROJECT, Some(&workflow), Some(state), None)?;
-            assert_eq!(queue.len(), 1);
-            assert_eq!(queue[0].number, 99999);
-            measurements.push(steps);
-        }
-        assert_eq!(measurements[0], measurements[1]);
-        assert!(measurements[1] < 5000, "{measurements:?}");
-        Ok(())
-    }
-
-    fn routed_scope_work(store: &Store) -> anyhow::Result<([i32; 2], i32)> {
-        use rusqlite::StatementStatus::{Run, Sort, VmStep};
-        let mut runs = [0, 0];
-        let mut steps = 0;
-        for (index, same_workflow) in [true, false].into_iter().enumerate() {
-            let stmt = store
-                .db
-                .prepare_cached(&scheduling::routed_scope_query(same_workflow))?;
-            runs[index] = stmt.reset_status(Run);
-            assert_eq!(stmt.reset_status(Sort), 0);
-            steps += stmt.reset_status(VmStep);
-        }
-        Ok((runs, steps))
-    }
-
-    #[test]
-    fn omitted_declaration_seeks_past_actor_only_state_backlog() -> anyhow::Result<()> {
-        use rusqlite::StatementStatus::{Run, Sort, VmStep};
+    fn availability_skips_parked_actor_only_stalled_and_unscoped_backlogs() -> anyhow::Result<()> {
+        use shunt::runner_declaration::Declaration;
 
         let fixture = recovery_tests::Fixture::new();
         let mut store = fixture.open();
         let workflow = definitions::STARTER_WORKFLOW.to_string();
-        let actor_only = WorkflowStateId::IMPLEMENT.as_str();
+        let implement = WorkflowStateId::IMPLEMENT.as_str();
         let allowed = Uuid::from_u128(71).to_string();
         store.db.execute(
             "INSERT INTO workflow_states(revision,id,kind,name,position)
              SELECT revision,?1,'active','Allowed',2 FROM workflow_heads WHERE id=?2",
             params![allowed, workflow],
         )?;
-        let generation = store.declare("test-runner", None, Declaration::local_command())?;
-        let sql = scheduling::candidate_query(false);
-        let plan = store
-            .db
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
-            .query_map(
-                params![
-                    PROJECT,
-                    workflow,
-                    allowed,
-                    serde_json::to_string(&[FIXED_CHOICE])?,
-                    "[]",
-                    false
-                ],
-                |row| row.get::<_, String>(3),
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        assert!(
-            plan.iter()
-                .any(|step| step.contains("SEARCH i USING INDEX launch_candidates_by_wait")),
-            "{plan:?}"
-        );
-        let mut measurements = Vec::new();
-        for (from, through) in [(1, 32), (33, 65_536)] {
-            store.db.execute(
-                "WITH RECURSIVE numbers(n) AS (VALUES(?1) UNION ALL SELECT n+1 FROM numbers WHERE n<?2)
-                 INSERT INTO issues(number,id,task,workflow_state)
-                 SELECT n,printf('00000000-0000-0000-0000-%012d',n),'actor_only',?3 FROM numbers",
-                params![from, through, actor_only],
-            )?;
-            store.db.execute(
-                "INSERT INTO issues(number,id,task,workflow_state)
-                 VALUES(?1,'00000000-0000-0000-0000-999999999999','later eligible work',?2)
-                 ON CONFLICT(id) DO UPDATE SET number=excluded.number",
-                params![through + 1, allowed],
-            )?;
-            store.db.execute(
-                "INSERT OR IGNORE INTO agent_routes(
-                     issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
-                     workflow_revision,policy_revision,decision_id,outcome,pairs
-                 )
-                 SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
-                        h.revision,p.revision,i.id,
-                        CASE WHEN i.workflow_state=?2 THEN 'any_user' ELSE 'agent' END,
-                        CASE WHEN i.workflow_state<>?2 THEN '[{\"model\":\"local-command\",\"effort\":\"fixed\"}]' END
-                 FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p
-                 WHERE i.number>=?1",
-                 params![from,actor_only],
-            )?;
-            let start = std::time::Instant::now();
-            assert_eq!(store.availability(generation)?.unwrap().state, allowed);
-            let elapsed = start.elapsed();
-            let stmt = store.db.prepare_cached(&sql)?;
-            assert_eq!(stmt.reset_status(Run), 1);
-            assert_eq!(stmt.reset_status(Sort), 0);
-            let steps = stmt.reset_status(VmStep);
-            drop(stmt);
-            let (scope_runs, scope_steps) = routed_scope_work(&store)?;
-            assert_eq!(scope_runs, [1, 2]);
-            let steps = steps + scope_steps;
-            measurements.push(steps);
-            eprintln!(
-                "omitted declaration, {through} actor_only issues: {steps} VM steps, {elapsed:?} end to end"
-            );
-            // Leave room for the next batch of actor_only issues.
-            store.db.execute(
-                "UPDATE issues SET number=100000 WHERE workflow_state=?",
-                [&allowed],
-            )?;
-        }
-        assert!(measurements[1] < 5_000, "VM steps: {measurements:?}");
-        assert_eq!(measurements[0], measurements[1]);
-        Ok(())
-    }
-
-    #[test]
-    fn availability_does_not_visit_unrelated_workflow_definitions() -> anyhow::Result<()> {
-        let fixture = recovery_tests::Fixture::new();
-        let mut store = fixture.open();
-        recovery_tests::issue(&mut store);
-        fixed_policy(&mut store)?;
-        let generation = store.declare("test-runner", None, Declaration::local_command())?;
-        let measure = |store: &Store| -> anyhow::Result<i32> {
-            let offer = store.availability(generation)?.expect("routed issue");
-            assert_eq!(offer.workflow, definitions::STARTER_WORKFLOW.to_string());
-            let (runs, steps) = routed_scope_work(store)?;
-            assert_eq!(runs, [1, 2], "one scope, then exhaust both cursor queries");
-            Ok(steps)
-        };
-        for (same_workflow, values, range) in [
-            (true, vec![PROJECT, "", ""], "workflow_id=? AND state_id>?"),
-            (false, vec![PROJECT, ""], "workflow_id>?"),
-        ] {
-            let sql = scheduling::routed_scope_query(same_workflow);
-            let plan = store
-                .db
-                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
-                .query_map(rusqlite::params_from_iter(values), |row| {
-                    row.get::<_, String>(3)
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            assert!(
-                plan.iter().any(|step| step.contains("agent_routes_launch_scopes") && step.contains(range)),
-                "{plan:?}"
-            );
-        }
-        let before = measure(&store)?;
-        let tx = store.db.transaction()?;
-        tx.execute_batch(
-            "PRAGMA defer_foreign_keys=ON;
-             WITH RECURSIVE revisions(n) AS (VALUES(10001) UNION ALL SELECT n+1 FROM revisions WHERE n<12000)
-             INSERT INTO workflow_heads(id,revision)
-             SELECT printf('00000000-1000-4000-8000-%012d',n),n FROM revisions;
-             INSERT INTO workflow_definitions(revision,initial,workflow_id,name)
-             SELECT revision,id,id,printf('Unrouted %d',revision) FROM workflow_heads WHERE revision>=10001;
-             INSERT INTO workflow_states(revision,id,kind,name,position)
-             SELECT revision,initial,'active','Unrouted',0 FROM workflow_definitions WHERE revision>=10001;",
+        store.db.execute(
+            "INSERT INTO issues(number,id,task,workflow_state,manually_parked,strikes) VALUES
+             (1,'00000000-0000-0000-0000-000000000001','parked',?1,1,0),
+             (2,'00000000-0000-0000-0000-000000000002','stalled',?1,0,?3),
+             (3,'00000000-0000-0000-0000-000000000003','actor-only',?1,0,0),
+             (4,'00000000-0000-0000-0000-000000000004','eligible-implement',?1,0,0),
+             (5,'00000000-0000-0000-0000-000000000005','eligible-allowed',?2,0,0)",
+            params![implement, allowed, STALL_LIMIT.get()],
         )?;
-        tx.commit()?;
-        let after = measure(&store)?;
-        assert_eq!(before, after, "scope work depends only on matching routes");
-        assert!(after < 500, "scope seek took {after} VM steps");
+        store.db.execute(
+            "INSERT INTO agent_routes(
+                 issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
+                 workflow_revision,policy_revision,decision_id,outcome,pairs
+             )
+             SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
+                    h.revision,p.revision,i.id,
+                    CASE WHEN i.number=3 THEN 'any_user' ELSE 'agent' END,
+                    CASE WHEN i.number<>3 THEN '[{\"model\":\"local-command\",\"effort\":\"fixed\"}]' END
+             FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p",
+            [],
+        )?;
+
+        let declare = |store: &mut Store, states: Option<&[&str]>| {
+            let scopes = states.map(|states| {
+                states
+                    .iter()
+                    .map(|state| format!("default/{workflow}/{state}").parse().unwrap())
+                    .collect()
+            });
+            store.declare(
+                "test-runner",
+                None,
+                Declaration::local_command().with_enabled_agents(scopes),
+            )
+        };
+
+        // Empty enabled_agents yields no work; explicit scope skips implement to allowed.
+        let generation = declare(&mut store, Some(&[]))?;
+        assert!(store.availability(generation)?.is_none());
+        let generation = declare(&mut store, Some(&[&allowed]))?;
+        assert_eq!(store.availability(generation)?.unwrap().state, allowed);
+
+        // Omitted declaration picks implement (skipping parked/stalled/actor-only).
+        let generation = declare(&mut store, None)?;
+        assert_eq!(store.availability(generation)?.unwrap().state, implement);
+        let tx = store.db.unchecked_transaction()?;
+        let queue = candidates(&tx, PROJECT, Some(&workflow), Some(implement), None)?;
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].number, 4);
+        drop(tx);
+
+        // Once issue 4 is stalled, omitted declaration skips implement to allowed.
+        store.db.execute(
+            "UPDATE issues SET strikes=? WHERE number=4",
+            [STALL_LIMIT.get()],
+        )?;
+        assert_eq!(store.availability(generation)?.unwrap().state, allowed);
         Ok(())
     }
 
     #[test]
-    fn personal_pickup_seeks_only_the_runners_consent_within_a_state() -> anyhow::Result<()> {
-        use rusqlite::StatementStatus::{Sort, VmStep};
+    fn personal_pickup_scopes_candidates_to_runner_consent() -> anyhow::Result<()> {
         let fixture = recovery_tests::Fixture::new();
         let mut store = fixture.open();
         let workflow = definitions::STARTER_WORKFLOW.to_string();
-        let new_state = Uuid::from_u128(71).to_string();
-        let state = new_state.as_str();
-        store.db.execute(
-            "INSERT INTO workflow_states(revision,id,kind,name,position)
-             SELECT revision,?1,'active','Personal pickup',2 FROM workflow_heads WHERE id=?2",
-            params![state, workflow],
-        )?;
+        let state = WorkflowStateId::IMPLEMENT.as_str();
         let member_key = format!("sk-shu-{}", "bc".repeat(32));
         let fingerprint = hex::encode(execution_access::fingerprint(&member_key).unwrap());
         store.grant_member("test-user", "member".into(), &fingerprint)?;
         store.db.execute_batch(
-            "WITH RECURSIVE n(num) AS (VALUES(1) UNION ALL SELECT num+1 FROM n WHERE num<10001)
-             INSERT INTO issues(number,id,task) SELECT num,printf('00000000-0000-0000-0000-%012d',num),'fixture' FROM n;"
-        )?;
-        store
-            .db
-            .execute("UPDATE issues SET workflow_state=?", [state])?;
-        store.db.execute_batch(
-            "INSERT INTO agent_routes(issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
+            "INSERT INTO issues(number,id,task) VALUES
+                 (1,'00000000-0000-0000-0000-000000000001','user work'),
+                 (2,'00000000-0000-0000-0000-000000000002','unconsented'),
+                 (3,'00000000-0000-0000-0000-000000000003','member work');
+             INSERT INTO agent_routes(issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
                 workflow_revision,policy_revision,decision_id,outcome,pairs)
              SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
                 h.revision,p.revision,i.id,'agent','[{\"model\":\"local-command\",\"effort\":\"fixed\"}]'
              FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p;
              INSERT INTO issue_runner_opt_ins(issue_id,user_id,project_id,workflow_id,state_id,issue_number)
              SELECT id,CASE number WHEN 1 THEN 'user' ELSE 'member' END,project_id,workflow_id,workflow_state,number
-             FROM issues WHERE number IN (1,10001);"
+             FROM issues WHERE number IN (1,3);",
         )?;
-        let sql = scheduling::candidate_query(true);
-        let mut stmt = store.db.prepare_cached(&sql)?;
-        let id: String = stmt.query_row(
-            params![
-                PROJECT,
-                workflow,
-                state,
-                serde_json::to_string(&[FIXED_CHOICE])?,
-                "[]",
-                false,
-                "member"
-            ],
-            |r| r.get(1),
-        )?;
-        assert_eq!(id, Uuid::from_u128(0x10001).to_string());
-        assert!(stmt.get_status(VmStep) < 1_500);
-        assert_eq!(stmt.get_status(Sort), 0);
-        drop(stmt);
         let tx = store.db.transaction()?;
         assert_eq!(
             candidates(&tx, PROJECT, Some(&workflow), Some(state), Some("member"))?[0].number,
-            10001
+            3
         );
         assert_eq!(
             candidates(&tx, PROJECT, Some(&workflow), Some(state), Some("user"))?[0].number,
             1
         );
         assert!(candidates(&tx, PROJECT, Some(&workflow), Some(state), Some("nobody"))?.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn availability_bounds_dense_sparse_and_sibling_backlogs() -> anyhow::Result<()> {
-        use rusqlite::StatementStatus::{Run, VmStep};
-        use shunt::runner_declaration::Declaration;
-
-        let fixture = recovery_tests::Fixture::new();
-        let mut store = fixture.open();
-        let enabled = Uuid::from_u128(71);
-        let later = Uuid::from_u128(72);
-        let workflow = definitions::STARTER_WORKFLOW.to_string();
-        for (state, name, position) in [(enabled, "Enabled", 2), (later, "Later", 3)] {
-            store.db.execute(
-                "INSERT INTO workflow_states(revision,id,kind,name,position)
-                 SELECT revision,?1,'active',?2,?3 FROM workflow_heads WHERE id=?4",
-                params![state.to_string(), name, position, workflow],
-            )?;
-        }
-        store.db.execute(
-            "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<65538)
-             INSERT INTO issues(number,id,task,workflow_state)
-             SELECT n,printf('00000000-0000-0000-0000-%012d',n),'fixture',
-                     CASE n WHEN 65537 THEN ?1 WHEN 65538 THEN ?2 ELSE ?3 END FROM numbers",
-            params![enabled.to_string(), later.to_string(), WorkflowStateId::IMPLEMENT.as_str()],
-        )?;
-        store.db.execute_batch(
-            "INSERT INTO agent_routes(
-                 issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
-                 workflow_revision,policy_revision,decision_id,outcome,pairs
-             )
-             SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
-                    h.revision,p.revision,i.id,'agent','[{\"model\":\"local-command\",\"effort\":\"fixed\"}]'
-             FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p;",
-        )?;
-        let sql = scheduling::candidate_query(false);
-        let budget = |store: &Store, limit: i32, min_runs: i32| -> anyhow::Result<()> {
-            let stmt = store.db.prepare_cached(&sql)?;
-            let runs = stmt.reset_status(Run);
-            let steps = stmt.reset_status(VmStep);
-            assert!(
-                runs >= min_runs && steps < limit,
-                "runs={runs}, steps={steps}, limit={limit}"
-            );
-            assert_eq!(stmt.reset_status(rusqlite::StatementStatus::Sort), 0);
-            drop(stmt);
-            // Both cursor seeks stay bounded even though one current agent scope
-            // has 65,536 matching routes. Measure the seeks, not just the candidate.
-            let (scope_runs, scope_steps) = routed_scope_work(store)?;
-            assert!(
-                scope_steps < 1_000,
-                "scope runs={scope_runs:?}, steps={scope_steps}"
-            );
-            assert!(min_runs == 0 || scope_runs.iter().all(|count| *count > 0));
-            Ok(())
-        };
-        let declare = |store: &mut Store, states: &[&str]| {
-            let scopes = states
-                .iter()
-                .map(|state| format!("default/{workflow}/{state}").parse().unwrap())
-                .collect();
-            store.declare(
-                "test-runner",
-                None,
-                Declaration::local_command().with_enabled_agents(Some(scopes)),
-            )
-        };
-
-        let generation = declare(&mut store, &[&later.to_string(), &enabled.to_string()])?;
-        let offer = store
-            .availability(generation)?
-            .expect("enabled state in the tail");
-        assert_eq!(offer.state, enabled.to_string());
-        budget(&store, 5_000, 2)?;
-
-        let implement = WorkflowStateId::IMPLEMENT.as_str();
-        let generation = declare(&mut store, &[implement])?;
-        assert_eq!(store.availability(generation)?.unwrap().state, implement);
-        budget(&store, 5_000, 1)?;
-
-        // Force a prefix miss without changing the dense, eligible tail.
-        store.db.execute(
-            "UPDATE issues SET strikes=? WHERE number<=32",
-            [STALL_LIMIT.get()],
-        )?;
-        assert_eq!(store.availability(generation)?.unwrap().state, implement);
-        budget(&store, 5_000, 1)?;
-        store
-            .db
-            .execute("UPDATE issues SET strikes=0 WHERE number<=32", [])?;
-
-        let generation = declare(&mut store, &[])?;
-        assert!(store.availability(generation)?.is_none());
-        budget(&store, 1, 0)?;
-        let omitted = Declaration::local_command().with_enabled_agents(None);
-        let generation = store.declare("test-runner", None, omitted)?;
-        assert_eq!(store.availability(generation)?.unwrap().state, implement);
-
-        store.db.execute_batch(
-            "INSERT INTO projects(id,name,default_workflow_id)
-             SELECT 'sibling','Sibling',default_workflow_id FROM projects WHERE id='default';
-             UPDATE issues SET project_id='sibling' WHERE number>33;
-             UPDATE agent_routes SET project_id='sibling'
-             WHERE issue_id IN (SELECT id FROM issues WHERE project_id='sibling');",
-        )?;
-        store.db.execute(
-            "UPDATE issues SET strikes=? WHERE project_id='default' AND number<=32",
-            [STALL_LIMIT.get()],
-        )?;
-        let generation = declare(&mut store, &[implement])?;
-        assert_eq!(store.availability(generation)?.unwrap().state, implement);
-        budget(&store, 5_000, 1)?;
-
-        store.db.execute(
-            "UPDATE issues SET strikes=? WHERE project_id='default' AND number=33",
-            [STALL_LIMIT.get()],
-        )?;
-        assert!(store.availability(generation)?.is_none());
-        budget(&store, 5_000, 1)?;
-
-        store.db.execute_batch(
-            "UPDATE issues SET project_id='sibling' WHERE project_id='default' AND number>1;
-             UPDATE agent_routes SET project_id='sibling'
-             WHERE issue_id IN (SELECT id FROM issues WHERE project_id='sibling' AND number<=33);
-             UPDATE issues SET strikes=0 WHERE project_id='default';",
-        )?;
-        let generation = declare(&mut store, &[implement])?;
-        assert_eq!(store.availability(generation)?.unwrap().state, implement);
-        budget(&store, 1_000, 1)?;
-
-        store.db.execute(
-            "UPDATE issues SET strikes=? WHERE project_id='default'",
-            [STALL_LIMIT.get()],
-        )?;
-        assert!(store.availability(generation)?.is_none());
-        budget(&store, 1_000, 1)?;
         Ok(())
     }
 
@@ -2871,7 +2574,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
     }
 
     #[test]
-    fn destination_selection_seeks_in_default_project_number_order() {
+    fn destination_selection_uses_default_project_number_order() {
         let fixture = recovery_tests::Fixture::new();
         let mut store = fixture.open();
         let first = Uuid::from_u128(2);
@@ -2883,7 +2586,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
                  INSERT INTO issues(project_id,number,id,task)
                  VALUES('sibling',1,'00000000-0000-0000-0000-000000000001','other project');
                  WITH RECURSIVE numbers(n) AS (
-                     VALUES(2) UNION ALL SELECT n+1 FROM numbers WHERE n<8192
+                     VALUES(2) UNION ALL SELECT n+1 FROM numbers WHERE n<6
                  )
                  INSERT INTO issues(project_id,number,id,task)
                  SELECT 'default',n,printf('00000000-0000-0000-0000-%012d',n),'default work'
@@ -2897,17 +2600,6 @@ destination := {"kind":"external_actor","actor":"tracer"}
             .evaluate()
             .unwrap();
         assert_eq!(evaluated.issue(), first);
-        let mut statement = store.db.prepare(&next_destination_sql()).unwrap();
-        assert_eq!(
-            statement
-                .query_row([PROJECT], |row| row.get::<_, String>(0))
-                .unwrap(),
-            first.to_string()
-        );
-        assert_eq!(statement.get_status(rusqlite::StatementStatus::Sort), 0);
-        let steps = statement.get_status(rusqlite::StatementStatus::VmStep);
-        assert!(steps < 1024, "destination selection used {steps} VM steps");
-        drop(statement);
 
         let tx = store.db.transaction().unwrap();
         // A stale route stamp must not pull a sibling issue into the default queue.

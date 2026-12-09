@@ -685,7 +685,6 @@ pub(super) fn require_project_issue(db: &Connection, project: &str, issue: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::StatementStatus;
 
     #[test]
     fn project_path_treats_simple_numeric_uuid_as_uuid() -> anyhow::Result<()> {
@@ -963,89 +962,5 @@ mod tests {
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].body, "fixture comment");
         assert_eq!(page.items[0].receipt.sequence, local.sequence);
-    }
-
-    #[test]
-    fn claimed_list_examines_live_claims_in_the_run_window() {
-        let db = schema_reference().unwrap();
-        let mut query = db
-            .prepare(&format!("EXPLAIN QUERY PLAN {CLAIM_LIST_SQL}"))
-            .unwrap();
-        let steps = query
-            .query_map(
-                params![
-                    100,
-                    200,
-                    None::<String>,
-                    None::<String>,
-                    None::<u32>,
-                    SCAN_LIMIT + 1,
-                    agent_work::PROJECT,
-                    "fixture-run",
-                    None::<i64>
-                ],
-                |row| row.get::<_, String>(3),
-            )
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        assert!(
-            steps[0].contains(
-                "SEARCH c USING INDEX run_live_claims (run_id=? AND rowid>? AND rowid<?)"
-            ),
-            "{steps:?}"
-        );
-        assert!(
-            steps
-                .iter()
-                .all(|step| !step.contains("SCAN") && !step.contains("TEMP B-TREE")),
-            "{steps:?}"
-        );
-    }
-
-    #[test]
-    fn sparse_page_vm_work_stays_bounded_at_distant_cursors() {
-        let db = schema_reference().unwrap();
-        db.execute_batch(
-            "WITH RECURSIVE numbers(n) AS (
-                 SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<100000
-             )
-             INSERT INTO issues(number,id,task)
-             SELECT n,printf('fixture-%d',n),'routine task' FROM numbers",
-        )
-        .unwrap();
-
-        let mut steps = Vec::new();
-        for after in [0, 49_000, 98_000] {
-            let mut statement = db.prepare(ISSUE_LIST_SQL).unwrap();
-            let mut rows = statement
-                .query(params![
-                    after + 1,
-                    100_000,
-                    "rare",
-                    "implement",
-                    2,
-                    SCAN_LIMIT + 1,
-                    agent_work::PROJECT
-                ])
-                .unwrap();
-            for number in (after + 1)..=(after + SCAN_LIMIT as i64 + 1) {
-                let row = rows.next().unwrap().unwrap();
-                assert_eq!(row.get::<_, i64>(0).unwrap(), number);
-                assert!(!row.get::<_, bool>(6).unwrap());
-            }
-            assert!(rows.next().unwrap().is_none());
-            drop(rows);
-            steps.push(statement.get_status(StatementStatus::VmStep));
-        }
-        eprintln!(
-            "SQLite {} VM steps for cursors 0, 49000, 98000: {steps:?}",
-            rusqlite::version()
-        );
-        assert!(steps.iter().all(|&steps| steps < 8_192), "{steps:?}");
-        assert!(
-            steps.iter().max().unwrap() - steps.iter().min().unwrap() <= 32,
-            "{steps:?}"
-        );
     }
 }

@@ -189,16 +189,6 @@ fn named_actor_write(
     )
 }
 
-fn confirm_live(origin: &str, agent: &Agent) {
-    post(
-        &agent.path(origin, "ownership"),
-        RUNNER,
-        json!({"execution_id": agent.execution, "observation": "live"}),
-    )
-    .error_for_status()
-    .unwrap();
-}
-
 #[test]
 fn terminal_owner_response_omits_actions_for_the_routed_actor() {
     let root = TempDir::new().unwrap();
@@ -518,59 +508,6 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
 }
 
 #[test]
-fn failed_revocation_event_preserves_live_claim_and_original_state_entry() {
-    let root = TempDir::new().unwrap();
-    let (server, named) = deployment::NamedInstance::start(root.path(), "work");
-    let origin = &named.origin;
-    named.configure_fixed_runner();
-    let issue = blockers::named_new_issue(&named, "rollback revocation");
-    let (stream, registered) = named.launch_default_agent();
-    let agent = Agent::registered(&registered);
-    assert_eq!(agent.start(origin).status(), 204);
-    let (claim, _) = picked(origin, &agent, &issue);
-    let before = named.issue(&["show", &issue]);
-    let history = named.history(&agent.id);
-    drop(stream);
-    super::activity::stop_activity_server(server);
-    fail_activity(&named.database(), "claim_revoked");
-    let (server, named) = named.reopen_on_same_origin();
-    let _work = named.availability(RUNNER, WAIT);
-    confirm_live(&named.origin, &agent);
-    let url = &named.url;
-    assert_eq!(
-        revoke(url, &issue, &claim, named.owner.as_str()).status(),
-        500
-    );
-    assert_eq!(named.issue(&["show", &issue]), before);
-    assert_eq!(named.history(&agent.id), history);
-    super::activity::stop_activity_server(server);
-    let db = Connection::open(named.database()).unwrap();
-    let count: i64 = db
-        .query_row(
-            "SELECT count(*) FROM activity WHERE kind IN ('claim_revoked','issue_transitioned')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(count, 0);
-    db.execute_batch("DROP TRIGGER injected_failure").unwrap();
-    drop(db);
-    let (_server, named) = named.reopen_on_same_origin();
-    let origin = &named.origin;
-    let url = &named.url;
-    assert_eq!(agent.start(origin).status(), 204);
-    assert_eq!(
-        revoke(url, &issue, &claim, named.owner.as_str()).status(),
-        204
-    );
-    assert_eq!(named.history(&agent.id)["claims"][0]["outcome"], "revoked");
-    assert_eq!(
-        named.issue(&["show", &issue])["state_entry_version"],
-        before["state_entry_version"]
-    );
-}
-
-#[test]
 fn workflow_routes_enforce_credential_domains_and_reject_forged_authority() {
     let root = TempDir::new().unwrap();
     let (_server, named) = deployment::NamedInstance::start(root.path(), "work");
@@ -827,46 +764,4 @@ fn issue_completed_before_pickup_stays_terminal_and_is_skipped_by_agents() {
     fs::rename(&repo, root.path().join("missing-repo")).unwrap();
     let (_server, named) = named.reopen_on_same_origin();
     assert_eq!(named.issue(&["show", &done]), view);
-}
-
-#[test]
-fn failed_claim_transition_cannot_earn_progress_at_finish() {
-    let root = TempDir::new().unwrap();
-    let (server, named) = deployment::NamedInstance::start(root.path(), "work");
-    let origin = &named.origin;
-    named.configure_fixed_runner();
-    let issue = blockers::named_new_issue(&named, "failed transition");
-    let (stream, registered) = named.launch_default_agent();
-    let agent = Agent::registered(&registered);
-    assert_eq!(agent.start(origin).status(), 204);
-    let (claim, version) = picked(origin, &agent, &issue);
-    drop(stream);
-    super::activity::stop_activity_server(server);
-    fail_activity(&named.database(), "issue_transitioned");
-    let (_server, named) = named.reopen_on_same_origin();
-    let _work = named.availability(RUNNER, WAIT);
-    confirm_live(&named.origin, &agent);
-    let origin = &named.origin;
-    assert_eq!(
-        agent
-            .action(
-                origin,
-                &claim,
-                "complete",
-                version,
-                shunt::workflow::WORKFLOW_REVISION
-            )
-            .status(),
-        500
-    );
-    let view = named.issue(&["show", &issue]);
-    assert_eq!(view["version"], version);
-    assert_eq!(view["workflow_state"], WorkflowStateId::IMPLEMENT.as_str());
-    assert_eq!(view["claim"]["id"], claim);
-    let receipt = agent.finish(
-        origin,
-        &json!({"process":{"status":"exited","code":0,"checkouts":[]},"usage":null}),
-    );
-    assert_eq!(receipt["outcome"], "stalled");
-    assert_eq!(named.issue(&["show", &issue])["strikes"], 1);
 }

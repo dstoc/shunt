@@ -138,3 +138,12 @@ fn manifest_hash_pins_every_sorted_entry() -> Result<()> {
     assert_ne!(manifest_digest(entries.iter())?, expected);
     Ok(())
 }
+
+#[test]
+fn source_rejects_unix_socket() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let _sock = std::os::unix::net::UnixListener::bind(dir.path().join("sock"))?;
+    let err = super::source::encode(dir.path()).unwrap_err();
+    assert!(err.to_string().contains("regular file"), "{err}");
+    Ok(())
+}
