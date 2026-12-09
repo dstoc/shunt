@@ -203,11 +203,7 @@ pub(super) async fn park(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct IssueVersion {
-    base_version: i64,
-}
+use shunt_api::issues::IssueVersion;
 
 pub(super) async fn resume(
     State(app): State<App>,
