@@ -229,7 +229,7 @@ pub enum Command {
         #[arg(long)]
         base_version: i64,
         /// Reuse this ID to retry the same attachment.
-        #[arg(long, default_value_t = Uuid::new_v4())]
+        #[arg(long, default_value_t = Uuid::new_v4(), hide_default_value = true)]
         request_id: Uuid,
     },
     /// Reaffirm the current artifact version for this state visit.
@@ -244,7 +244,7 @@ pub enum Command {
         #[arg(long)]
         base_version: i64,
         /// Reuse this ID to retry the same reaffirmation.
-        #[arg(long)]
+        #[arg(long, default_value_t = Uuid::new_v4(), hide_default_value = true)]
         request_id: Uuid,
     },
     /// Find the current version of an artifact.

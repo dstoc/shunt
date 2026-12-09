@@ -133,16 +133,9 @@ pub(super) fn tool_definition() -> Value {
             json!({
                 "project":{"type":"string"},"issue":{"type":"string","description":"Issue number as a string, or UUID."},
                 "name":{"type":"string","minLength":1,"maxLength":128},"base_version":{"type":"integer","minimum":1},
-                "request_id":{"type":"string","format":"uuid"},"artifact":{"oneOf":[shape("text","text",true),shape("link","url",false),shape("pull_request","url",false)]}
+                "request_id":crate::api::request_id_schema(),"artifact":{"oneOf":[shape("text","text",true),shape("link","url",false),shape("pull_request","url",false)]}
             }),
-            &[
-                "project",
-                "issue",
-                "name",
-                "base_version",
-                "request_id",
-                "artifact",
-            ],
+            &["project", "issue", "name", "base_version", "artifact"],
         ),
         false,
     )

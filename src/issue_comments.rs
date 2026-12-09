@@ -38,7 +38,7 @@ pub(crate) struct AppendCommentArgs {
     #[arg(long)]
     pub blind: bool,
     /// Reuse this ID to retry the same comment.
-    #[arg(long, default_value_t = Uuid::new_v4())]
+    #[arg(long, default_value_t = Uuid::new_v4(), hide_default_value = true)]
     pub request_id: Uuid,
 }
 
@@ -63,7 +63,7 @@ pub(crate) struct EditComment {
     #[arg(long)]
     pub base_revision: i64,
     /// Reuse this ID to retry the same edit.
-    #[arg(long, default_value_t = Uuid::new_v4())]
+    #[arg(long, default_value_t = Uuid::new_v4(), hide_default_value = true)]
     pub request_id: Uuid,
 }
 

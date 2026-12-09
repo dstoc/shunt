@@ -94,7 +94,7 @@ Choose one source: `--file PATH`, `--folder DIR`, `--text` (UTF-8 on stdin), `--
 
 Version numbers start at 1 for each case-sensitive name on each issue. Use the number to download a specific version and the immutable `version_id` for a workflow gate. A gate checks the latest version of the named artifact published during the current state visit. That version must satisfy the configured kind and any required media-type prefix. A newer mismatch does not fall back to an older version.
 
-Read `artifact_gates` from `issue actions`. For a gated transition, pass one `--evidence-version UUID` per satisfied gate, in definition order. Shunt pins the accepted versions to the action. If the issue returns to the same state, publish or reaffirm the evidence during that new visit. To reaffirm, use `artifact reaffirm ISSUE NAME CURRENT_VERSION_UUID --base-version VERSION --request-id UUID`. Shunt creates a new version that refers to the same content.
+Read `artifact_gates` from `issue actions`. For a gated transition, pass one `--evidence-version UUID` per satisfied gate, in definition order. Shunt pins the accepted versions to the action. If the issue returns to the same state, publish or reaffirm the evidence during that new visit. To reaffirm, use `artifact reaffirm ISSUE NAME CURRENT_VERSION_UUID --base-version VERSION`. Shunt creates a new version that refers to the same content.
 
 ## Manage workflow definitions
 

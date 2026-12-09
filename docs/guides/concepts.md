@@ -37,7 +37,7 @@ A **workflow definition** is a directed graph shared across an instance:
 - **States** have stable UUIDs and belong to one of three categories: `backlog`, `active`, or `terminal`.
 - **Transitions** are named actions (such as `complete` or `accept`) connecting a source state to a destination state. A transition can restrict which actor types may take it and can require **artifact gates**.
 - **State visit**: Each time an issue enters a state, Shunt starts a new state visit. Artifact gates check the latest version of each named artifact published (or reaffirmed) *during the current state visit*. Earlier evidence does not automatically carry over after rework.
-- **Optimistic concurrency**: Most writes require the `--base-version` (or `--base-revision` / `--workflow-revision`) you last observed. If the issue or definition changed underneath you, Shunt rejects the write with HTTP 409 so you can inspect the new state before deciding again. Write commands that accept `--request-id` support safe retries after a lost response.
+- **Optimistic concurrency**: Most writes require the `--base-version` (or `--base-revision` / `--workflow-revision`) you last observed. If the issue or definition changed underneath you, Shunt rejects the write with HTTP 409 so you can inspect the new state before deciding again. For writes that accept `--request-id`, the flag is optional. Shunt generates an ID when omitted and prints `request_id: UUID` on stderr if the command fails after parsing. If the outcome is uncertain, retry the original inputs with `--request-id UUID` as the same writer. If you need to recover even when the process is killed before reporting an error, choose and save the UUID before the first attempt.
 
 ## Routing, eligibility, and execution consent
 

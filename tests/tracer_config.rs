@@ -5178,3 +5178,186 @@ async fn remaining_online_commands_make_one_request() {
     }
     server.abort();
 }
+
+#[test]
+fn every_cli_request_id_is_optional_and_reported_on_error() {
+    const ID: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let mut ids = std::collections::HashSet::new();
+    let commands: &[&[&str]] = &[
+        &["journal", "append", "--state", ID, "--file", "entry.txt"],
+        &[
+            "journal",
+            "rewrite",
+            "--state",
+            ID,
+            "--base-version",
+            "1",
+            "--file",
+            "entry.txt",
+        ],
+        &[
+            "artifact",
+            "reaffirm",
+            ID,
+            "proof",
+            ID,
+            "--base-version",
+            "1",
+        ],
+        &[
+            "artifact",
+            "attach",
+            ID,
+            "proof",
+            "--folder",
+            "tree",
+            "--base-version",
+            "1",
+        ],
+        &["issue", "create", "--title", "Example"],
+        &["issue", "comment", ID, "--body", "Example", "--blind"],
+        &[
+            "issue",
+            "comment-edit",
+            ID,
+            "1",
+            "--body",
+            "Example",
+            "--base-revision",
+            "1",
+        ],
+        &["issue", "claim", "--candidate", "{}"],
+    ];
+    for args in commands {
+        // With no credentials, fail locally after parsing, never touching the network.
+        let output = cli().args(*args).output().unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let id = stderr
+            .lines()
+            .find_map(|l| l.strip_prefix("request_id: "))
+            .unwrap_or_else(|| panic!("{args:?}: {stderr}"));
+        assert!(ids.insert(uuid::Uuid::parse_str(id).unwrap()));
+    }
+}
+
+#[tokio::test]
+async fn cli_journal_retries_with_id_from_unacknowledged_write() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let acknowledge = Arc::new(AtomicBool::new(false));
+    let ack = acknowledge.clone();
+    let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let app =
+            Router::new().fallback(move |method: Method, uri: Uri, Json(body): Json<Value>| {
+                let (ack, sent) = (ack.clone(), sent.clone());
+                async move {
+                    sent.send((method, uri, body)).unwrap();
+                    let status = if ack.load(Ordering::SeqCst) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    };
+                    (status, Json(json!({"version":1})))
+                }
+            });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let entry = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(entry.path(), "one entry").unwrap();
+    let state = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let write = || {
+        let mut cmd = cli();
+        cmd.env("SHUNT_SERVER", &origin)
+            .env("SHUNT_API_KEY", "sk-shu-fixture")
+            .args([
+                "--project",
+                "work/ops",
+                "journal",
+                "append",
+                "--state",
+                state,
+                "--file",
+            ])
+            .arg(entry.path());
+        cmd
+    };
+    let failed = bounded_output(write()).await;
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    let stderr = String::from_utf8(failed.stderr).unwrap();
+    assert!(
+        stderr.contains("did not receive a complete acknowledgement"),
+        "{stderr}"
+    );
+    let id = stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("request_id: "))
+        .unwrap();
+    uuid::Uuid::parse_str(id).unwrap();
+    let check_request = |(method, uri, body): (Method, Uri, Value)| {
+        assert_eq!(method, Method::POST);
+        assert_eq!(
+            uri.to_string(),
+            format!("/instances/work/v1/projects/ops/states/{state}/journal")
+        );
+        assert_eq!(body, json!({"entry":"one entry","request_id":id}));
+    };
+    for _ in 0..4 {
+        check_request(seen.try_recv().unwrap());
+    }
+    assert!(seen.try_recv().is_err());
+    acknowledge.store(true, Ordering::SeqCst);
+    let mut retry = write();
+    retry.args(["--request-id", id]);
+    assert_eq!(
+        parse_report(bounded_output(retry).await),
+        json!({"version":1})
+    );
+    check_request(seen.try_recv().unwrap());
+    assert!(seen.try_recv().is_err());
+
+    // The gateway acknowledges a new write, but the CLI cannot output the receipt.
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = write();
+        cmd.stdout(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+        .stderr(std::process::Stdio::piped());
+        let child = tokio::process::Command::from(cmd)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let failed = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!failed.status.success());
+        let stderr = String::from_utf8(failed.stderr).unwrap();
+        assert!(
+            stderr.contains("could not write Shunt response to stdout"),
+            "{stderr}"
+        );
+        let (_, _, body) = seen.try_recv().unwrap();
+        let sent_id = body["request_id"].as_str().unwrap();
+        uuid::Uuid::parse_str(sent_id).unwrap();
+        assert_ne!(sent_id, id);
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line == format!("request_id: {sent_id}"))
+        );
+        assert!(seen.try_recv().is_err());
+    }
+    server.abort();
+}

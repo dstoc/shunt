@@ -187,10 +187,10 @@ pub(super) fn tools() -> [Value; 3] {
     let base = json!({"type":"integer","minimum":1,"description":"Observed issue version."});
     let mut create = tool(
         CREATE,
-        "Create an issue in the project's default workflow. Requires create-issue. Supply a new request UUID per intended issue. If the outcome is uncertain, reuse the exact original arguments.",
+        "Create an issue in the project's default workflow. Requires create-issue. If the outcome is uncertain, reuse the same request UUID, project and content.",
         schema(
-            json!({"project":project,"request_id":{"type":"string","format":"uuid"},"title":title,"description":{"type":"string","maxLength":ISSUE_DESCRIPTION_LIMIT,"description":"Optional description up to 8192 UTF-8 bytes."}}),
-            &["project", "request_id", "title"],
+            json!({"project":project,"request_id":request_id_schema(),"title":title,"description":{"type":"string","maxLength":ISSUE_DESCRIPTION_LIMIT,"description":"Optional description up to 8192 UTF-8 bytes."}}),
+            &["project", "title"],
         ),
         false,
     );

@@ -407,13 +407,13 @@ pub(super) fn tools() -> impl Iterator<Item = Value> {
     let version = json!({"type":"integer","minimum":1,"description":"A retained version. Omit for the current journal."});
     let cursor = json!({"type":"string","minLength":1,"maxLength":MAX_CURSOR,
         "description":"Pass next_cursor unchanged to continue within the same scope."});
-    let request_id = json!({"type":"string","format":"uuid","description":"Caller-chosen non-nil request UUID. Reuse only for this exact write."});
+    let request_id = super::request_id_schema();
     let mut append = tool(
         APPEND,
         "Append a journal entry for a project and state with manage-journals. No base version is required. On an uncertain result, repeat this exact call with the same request ID.",
         schema(
             json!({"project":project,"state":state,"request_id":request_id,"entry":{"type":"string","minLength":1,"maxLength":JOURNAL_ENTRY_LIMIT,"description":"Nonblank UTF-8 text, at most 8 KiB. No NUL."}}),
-            &["project", "state", "request_id", "entry"],
+            &["project", "state", "entry"],
         ),
         false,
     );
@@ -425,7 +425,7 @@ pub(super) fn tools() -> impl Iterator<Item = Value> {
             "Replace the entire project-state journal with manage-journals. Supply the observed base version (0 creates); an exact empty string clears an existing journal. On an uncertain result, repeat this exact call with the same request ID.",
             schema(
                 json!({"project":project,"state":state,"request_id":request_id,"base_version":{"type":"integer","minimum":0},"body":{"type":"string","maxLength":JOURNAL_BODY_LIMIT,"description":"Complete UTF-8 journal text, at most 64 KiB. No NUL."}}),
-                &["project", "state", "request_id", "base_version", "body"],
+                &["project", "state", "base_version", "body"],
             ),
             false,
         ),

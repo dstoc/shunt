@@ -279,7 +279,7 @@ enum Issue {
         #[arg(long)]
         candidate: String,
         /// Reuse this ID when retrying the same candidate.
-        #[arg(long, default_value_t=Uuid::new_v4())]
+        #[arg(long, default_value_t = Uuid::new_v4(), hide_default_value = true)]
         request_id: Uuid,
     },
     #[command(about = "Show available workflow actions.")]
@@ -437,7 +437,7 @@ enum Issue {
         #[arg(long)]
         duplicate_of: Option<IssueReference>,
         /// Reuse this ID to retry the same creation.
-        #[arg(long, default_value_t = Uuid::new_v4())]
+        #[arg(long, default_value_t = Uuid::new_v4(), hide_default_value = true)]
         request_id: Uuid,
     },
     /// Make the first issue block the second.
@@ -635,7 +635,25 @@ fn main() -> Result<()> {
     let mut matches = cli_help::matches(Cli::command());
     let explicit_instance =
         matches.value_source("instance") == Some(clap::parser::ValueSource::CommandLine);
+    // Use the parsed flag (including its generated default), not a separate diagnostic ID.
+    let mut leaf = &matches;
+    while let Some((_, child)) = leaf.subcommand() {
+        leaf = child;
+    }
+    let request_id = leaf
+        .try_get_one::<Uuid>("request_id")
+        .ok()
+        .flatten()
+        .copied();
     let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
+    run_cli(cli, explicit_instance).inspect_err(|_| {
+        if let Some(id) = request_id {
+            eprintln!("request_id: {id}");
+        }
+    })
+}
+
+fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
     let human_issue_selector = !agent_issue_selected()
         && matches!(
             &cli.command,
@@ -1403,6 +1421,13 @@ fn main() -> Result<()> {
 
 fn print_json(bytes: &[u8]) -> Result<()> {
     let value: serde_json::Value = serde_json::from_slice(bytes)?;
-    println!("{}", serde_json::to_string_pretty(&value)?);
+    // A write may already be committed when its receipt cannot reach stdout.
+    use std::io::Write;
+    writeln!(
+        std::io::stdout().lock(),
+        "{}",
+        serde_json::to_string_pretty(&value)?
+    )
+    .context("could not write Shunt response to stdout")?;
     Ok(())
 }

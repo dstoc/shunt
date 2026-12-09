@@ -184,20 +184,30 @@ async fn handle(State(s): State<Service>, headers: HeaderMap, request: Request) 
             {
                 return rpc_error(id.clone(), -32602, "Unknown tool");
             }
-            match s
-                .api
-                .call(
-                    name,
-                    params
-                        .get("arguments")
-                        .cloned()
-                        .unwrap_or_else(|| json!({})),
-                )
-                .await
+            let mut args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            // Select the operation ID once. Never replace an explicitly invalid ID,
+            // or accept the field on tools without a replayable write contract.
+            let generated = if api::uses_request_id(name)
+                && args.is_object()
+                && args.get("request_id").is_none()
             {
+                let id = uuid::Uuid::new_v4();
+                args["request_id"] = json!(id);
+                Some(id)
+            } else {
+                None
+            };
+            match s.api.call(name, args).await {
                 Ok(v) => {
                     json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":false})
                 }
+                Err(e) if let Some(id) = generated => json!({
+                    "content":[{"type":"text","text":format!("{e} (request_id: {id})")}],
+                    "structuredContent":{"request_id":id},"isError":true
+                }),
                 Err(e) => json!({"content":[{"type":"text","text":e.to_string()}],"isError":true}),
             }
         }
