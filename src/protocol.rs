@@ -19,33 +19,7 @@ pub use shunt_api::config::{Policy, ReplacePolicy};
 
 pub use shunt_api::issues::{CreateIssue, Created, ISSUE_DESCRIPTION_LIMIT};
 
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ChangeDuplicate<T = Uuid> {
-    Add { target: T },
-    Move { from: T, to: T },
-    Remove { target: T },
-}
-
-impl<T> ChangeDuplicate<T> {
-    pub fn try_map<U, E>(
-        self,
-        mut resolve: impl FnMut(T) -> Result<U, E>,
-    ) -> Result<ChangeDuplicate<U>, E> {
-        Ok(match self {
-            Self::Add { target } => ChangeDuplicate::Add {
-                target: resolve(target)?,
-            },
-            Self::Move { from, to } => ChangeDuplicate::Move {
-                from: resolve(from)?,
-                to: resolve(to)?,
-            },
-            Self::Remove { target } => ChangeDuplicate::Remove {
-                target: resolve(target)?,
-            },
-        })
-    }
-}
+pub use shunt_api::issues::ChangeDuplicate;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

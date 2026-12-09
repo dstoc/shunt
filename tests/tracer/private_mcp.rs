@@ -5,6 +5,8 @@ mod artifacts;
 mod config;
 #[path = "private_mcp/knowledge.rs"]
 mod knowledge;
+#[path = "private_mcp/relations.rs"]
+mod relations;
 #[path = "private_mcp/runs.rs"]
 mod runs;
 #[path = "private_mcp/triage.rs"]
