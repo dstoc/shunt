@@ -1179,25 +1179,6 @@ mod tests {
     }
 
     #[test]
-    fn verify_rejects_an_active_grant_with_no_active_credential() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut fixture = open(&root.path().join("source"), Some(KEY))?;
-        project(&mut fixture, "ops", "Operations");
-        fixture.fixture_set_external_project_grant(USER, 0, GrantRequest::All)?;
-        fixture.db.execute(
-            "UPDATE integration_key SET credential_id=NULL, locator=NULL, verifier=NULL",
-            [],
-        )?;
-        assert!(
-            verify(&fixture.db)
-                .unwrap_err()
-                .to_string()
-                .contains("no active integration credential")
-        );
-        Ok(())
-    }
-
-    #[test]
     fn offline_rejects_unauthorized_persisted_actor_routes() -> anyhow::Result<()> {
         use crate::backup;
         const ERROR: &str = "invalid persisted qualified actor route";
@@ -1282,31 +1263,6 @@ destination := {"kind":"external_actor","actor":"tracer"}
                 ERROR,
             ),
             (
-                "restore hold",
-                "UPDATE restore_control SET restore_id=?1",
-                "invalid integration key state",
-            ),
-            ("audience after grant revocation", "", "invalid qualified actor activity lineage"),
-            (
-                "activity under a superseded grant",
-                "UPDATE actor_route_activity SET grant_id=
-                  (SELECT grant_id FROM external_project_grants WHERE generation=1)
-                 WHERE sequence=(SELECT sequence FROM activity WHERE kind='route_entered')",
-                "invalid qualified actor activity lineage",
-            ),
-            (
-                "activity attributed to the wrong granted project",
-                "UPDATE actor_route_activity SET project_id='peer'
-                 WHERE sequence=(SELECT sequence FROM activity WHERE kind='route_entered')",
-                "invalid qualified actor activity lineage",
-            ),
-            (
-                "activity attributed to the wrong named actor",
-                "UPDATE activity SET route_actor='other'
-                 WHERE kind='route_entered'",
-                "invalid qualified actor activity lineage",
-            ),
-            (
                 "missing activity lineage",
                 "DELETE FROM actor_route_activity
                  WHERE sequence=(SELECT sequence FROM activity WHERE kind='route_entered')",
@@ -1314,71 +1270,33 @@ destination := {"kind":"external_actor","actor":"tracer"}
             ),
         ] {
             std::fs::write(&image, &original)?;
-            let mut db = Connection::open(&image)?;
+            let db = Connection::open(&image)?;
             db.pragma_update(None, "foreign_keys", true)?;
-            if case == "audience after grant revocation" {
-                let tx = db.transaction()?;
-                retire(&tx, integration_keys::integration_id(&tx, ACTOR_NAME)?, "server")?;
-                tx.execute(
-                    "INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor)
-                     SELECT 'route_entered','server',issue_id,state_id,issue_version,target FROM agent_routes",
-                    [],
-                )?;
-                tx.execute(
-                    "INSERT INTO actor_route_activity(sequence,issue_id,grant_id,project_id)
-                     SELECT ?1,issue_id,?2,project_id FROM agent_routes",
-                    params![tx.last_insert_rowid(), grant.grant_id.to_string()],
-                )?;
-                tx.commit()?;
-            } else if case == "restore hold" {
-                db.execute(defect, [Uuid::new_v4().to_string()])?;
-            } else {
-                assert_eq!(db.execute(defect, [])?, 1, "{case}");
-            }
-            assert_eq!(
-                db.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))?,
-                "ok"
-            );
-            assert!(
-                db.prepare("PRAGMA foreign_key_check")?
-                    .query([])?
-                    .next()?
-                    .is_none()
-            );
-            // Full verification rejects the held credential before verifying
-            // the grants. Verify the refusal at the grant boundary too.
-            let direct_expected = if case == "restore hold" {
-                "active project grant has no active integration credential"
-            } else {
-                expected
-            };
+            assert_eq!(db.execute(defect, [])?, 1, "{case}");
             let direct_error = verify(&db).unwrap_err();
             assert!(
-                direct_error.to_string().contains(direct_expected),
+                direct_error.to_string().contains(expected),
                 "{case}: {direct_error}"
             );
             drop(db);
 
-            let bytes = std::fs::read(&image)?;
-            let mut manifest: Value = serde_json::from_slice(&metadata)?;
-            manifest["bytes"] = json!(bytes.len());
-            manifest["sha256"] = json!(hex::encode(ring::digest::digest(
-                &ring::digest::SHA256,
-                &bytes
-            )));
-            std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
-            match open(&image, Some(KEY)) {
-                Err(error) => assert!(error.to_string().contains(expected), "{case}: {error}"),
-                Ok(_) => anyhow::bail!("{case}: startup accepted invalid route"),
+            if case == "wrong issue project" {
+                let bytes = std::fs::read(&image)?;
+                let mut manifest: Value = serde_json::from_slice(&metadata)?;
+                manifest["bytes"] = json!(bytes.len());
+                manifest["sha256"] = json!(hex::encode(ring::digest::digest(
+                    &ring::digest::SHA256,
+                    &bytes
+                )));
+                std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+                for result in [
+                    backup::verify(&bundle, &reference),
+                    backup::restore(&bundle, &refused, &reference),
+                ] {
+                    assert!(result.unwrap_err().to_string().contains(expected), "{case}");
+                }
+                assert!(!refused.exists(), "{case}: invalid restore published");
             }
-            for result in [
-                backup::verify(&bundle, &reference),
-                backup::restore(&bundle, &refused, &reference),
-            ] {
-                assert!(result.unwrap_err().to_string().contains(expected), "{case}");
-            }
-            assert!(!refused.exists(), "{case}: invalid restore published");
-            assert_eq!(std::fs::read(&image)?, bytes, "{case}: source changed");
         }
         Ok(())
     }

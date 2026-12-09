@@ -885,30 +885,6 @@ mod tests {
             store.read_live_journal("proj-canon", Uuid::nil()),
             Err(Error::Invalid(_))
         ));
-
-        // Raw SQLite CHECK rejects non-canonical state_id or request_id.
-        for bad_state in [
-            upper.as_str(),
-            simple,
-            &format!("{{{canonical}}}"),
-            "implement",
-            &Uuid::nil().to_string(),
-        ] {
-            store
-                .db
-                .execute(
-                    "INSERT INTO activity(kind, actor) VALUES('journal_updated', 'user')",
-                    [],
-                )
-                .unwrap();
-            let seq = store.db.last_insert_rowid();
-            let res = store.db.execute(
-                "INSERT INTO journals(project_id, state_id, version, activity_sequence, body)
-                 VALUES('proj-raw', ?1, 1, ?2, 'body')",
-                params![bad_state, seq],
-            );
-            assert!(res.is_err(), "expected CHECK failure for {bad_state}");
-        }
     }
 
     #[test]

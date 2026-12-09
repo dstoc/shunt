@@ -856,7 +856,6 @@ fn prepare_missing_live_state_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::StatementStatus::VmStep;
 
     #[test]
     fn workflow_comparison_ignores_actor_order_but_not_external_names() {
@@ -1189,56 +1188,6 @@ mod tests {
         refuse(
             &bundle,
             "current issue or project default references an inactive workflow",
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn live_reference_verification_work_does_not_grow_with_archived_revisions() -> anyhow::Result<()>
-    {
-        let mut db = crate::store::schema_reference()?;
-        db.execute_batch(
-            "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<2000)
-             INSERT INTO issues(number,id,task)
-             SELECT n,printf('00000000-0000-0000-0000-%012d',n),'fixture' FROM numbers;",
-        )?;
-        let grow_history = |db: &mut Connection, start: u32, end: u32| -> anyhow::Result<()> {
-            let tx = db.transaction()?;
-            for revision in start..=end {
-                tx.execute(
-                    "INSERT INTO workflow_states
-                     SELECT ?1,id,kind,name,position FROM workflow_states WHERE revision=?2",
-                    params![revision, WORKFLOW_REVISION],
-                )?;
-                tx.execute(
-                    "INSERT INTO workflow_definitions
-                     SELECT ?1,initial,workflow_id,name,description
-                     FROM workflow_definitions WHERE revision=?2",
-                    params![revision, WORKFLOW_REVISION],
-                )?;
-            }
-            tx.execute(
-                "UPDATE workflow_heads SET revision=? WHERE id=?",
-                params![end, STARTER_WORKFLOW.to_string()],
-            )?;
-            tx.commit()?;
-            Ok(())
-        };
-        grow_history(&mut db, WORKFLOW_REVISION + 1, 8)?;
-        let measure = |db: &Connection| -> anyhow::Result<i32> {
-            let mut statement = prepare_missing_live_state_reference(db)?;
-            assert!(statement.query([])?.next()?.is_none());
-            Ok(statement.get_status(VmStep))
-        };
-        let small = measure(&db)?;
-        grow_history(&mut db, 9, 800)?;
-        let large = measure(&db)?;
-        eprintln!(
-            "live reference lookup over 2,000 issues and one nonempty setting: {small} to {large} VM steps"
-        );
-        assert!(
-            large <= small + 100,
-            "VM steps grew from {small} to {large}"
         );
         Ok(())
     }

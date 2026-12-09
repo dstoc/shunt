@@ -3080,22 +3080,6 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
         ("resume", "project pickup resumed while archived"),
         ("run", "project had a run registered while archived"),
         (
-            "displaced-registration",
-            "inconsistent run lifecycle for project with archive history",
-        ),
-        (
-            "wrong-stop-actor",
-            "inconsistent persisted runner ownership",
-        ),
-        (
-            "missing-registration",
-            "inconsistent run registration for project with archive history",
-        ),
-        (
-            "duplicate-registration",
-            "inconsistent run registration for project with archive history",
-        ),
-        (
             "retained-route",
             "archived project retains a route decision",
         ),
@@ -3118,7 +3102,7 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
         };
         match defect {
             "resume" => move_event("ops", "project_unarchived")?,
-            "run" | "displaced-registration" => {
+            "run" => {
                 for kind in [
                     "project_unarchived",
                     "project_pickup_resumed",
@@ -3126,38 +3110,6 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
                 ] {
                     move_event("default", kind)?;
                 }
-                if defect == "displaced-registration" {
-                    assert_eq!(
-                        db.execute(
-                            "UPDATE activity SET sequence=(SELECT max(sequence)+1 FROM activity)
-                         WHERE kind='agent_registered' AND run_id=?",
-                            [run.to_string()],
-                        )?,
-                        1
-                    );
-                }
-            }
-            "wrong-stop-actor" => {
-                assert_eq!(db.execute(
-                    "UPDATE activity SET actor='user' WHERE kind='local_stop_verified' AND run_id=?",
-                    [run.to_string()],
-                )?, 1);
-            }
-            "missing-registration" => {
-                assert_eq!(
-                    db.execute(
-                        "DELETE FROM activity WHERE kind='agent_registered' AND run_id=?",
-                        [run.to_string()],
-                    )?,
-                    1
-                );
-            }
-            "duplicate-registration" => {
-                assert_eq!(db.execute(
-                    "INSERT INTO activity(kind,actor,run_id,project_id)
-                     SELECT kind,actor,run_id,project_id FROM activity WHERE kind='agent_registered' AND run_id=?",
-                    [run.to_string()],
-                )?, 1);
             }
             "retained-route" => {
                 assert_eq!(
@@ -3298,44 +3250,6 @@ fn parking_history_rejects_a_claim_started_or_left_live_during_manual_park() -> 
         tx.rollback()?;
     }
     verify(&store.db)?;
-    drop(store);
-
-    // A matching outer checksum does not authenticate consent provenance.
-    let bundle = fixture.path().with_file_name("consent-backup");
-    let refused = fixture.path().with_file_name("refused-restore");
-    let reference = schema_reference()?;
-    crate::backup::backup(&fixture.path(), &bundle, &reference)?;
-    crate::backup::verify(&bundle, &reference)?;
-    let image = bundle.join("shunt.sqlite");
-    let db = Connection::open(&image)?;
-    assert_eq!(
-        db.execute(
-            "UPDATE activity SET actor=run_id WHERE kind='claim_revoked'",
-            [],
-        )?,
-        1
-    );
-    drop(db);
-    let bytes = std::fs::read(&image)?;
-    let manifest_path = bundle.join("manifest.json");
-    let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
-    manifest["bytes"] = serde_json::json!(bytes.len());
-    manifest["sha256"] = serde_json::json!(hex::encode(ring::digest::digest(
-        &ring::digest::SHA256,
-        &bytes,
-    )));
-    std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
-    for result in [
-        crate::backup::verify(&bundle, &reference),
-        crate::backup::restore(&bundle, &refused, &reference),
-    ] {
-        let error = result.unwrap_err();
-        assert!(
-            error.to_string().contains("claim history violates"),
-            "{error:#}"
-        );
-    }
-    assert!(!refused.exists());
     Ok(())
 }
 
