@@ -87,6 +87,20 @@ provider reports, or billing.
 - `list_shared_context` and `show_shared_context` require
   `read-shared-context`. They include only instance and shared-state items
   and work with a no-projects grant. They do not accept a project.
+- `create_project_context`, `replace_project_context`, and
+  `delete_project_context` require `manage-context` in the selected project.
+  Create takes a fresh item UUID. Replace and delete take the observed revision.
+  Create and replace take a complete item: position, name, and a typed prompt,
+  skill, repository, or environment payload. Specify a workflow state UUID for
+  state-specific context, or omit it for the entire project. Replacement does
+  not change an item's kind. Deletion tombstones the item without purging its
+  retained revisions and cannot be undone.
+- Context writes can change instructions, skill files, repository checkouts,
+  and non-secret environment settings for future launches. The adapter stores
+  the supplied text; it does not run it or fetch repositories. Do not put
+  credentials in context. After a failed or uncertain write, read the current
+  item before deciding what to do. The adapter does not retry or refresh the
+  revision.
 - `show_journal` and `list_journal_versions` require `read-journals` or
   `manage-journals` in the named project. Supply a known workflow state UUID.
   Omit `version` for the current journal. The version list contains metadata,
@@ -132,9 +146,16 @@ any project. The server checks the integration grant on every request.
   a conflict or uncertain write before deciding whether to make another change.
   Instance configuration tools do not accept a project, instance override, or key.
 
-Ordinary MCP requests retain their 32 KiB limit. Only a complete workflow
-or policy write may use a larger JSON-RPC envelope: the compact workflow JSON
-limit or the maximum JSON-escaped policy source, plus 1 KiB for the frame.
+Ordinary MCP requests retain their 32 KiB limit. These writes have larger,
+operation-specific JSON-RPC limits:
+- Workflow create and replace allow the compact workflow JSON limit plus 1 KiB.
+- Routing policy replacement and journal append or replacement allow the
+  maximum JSON-escaped source or text plus 1 KiB. The decoded limits are
+  16 KiB for policy source, 8 KiB for journal entries, and 64 KiB for full
+  journal bodies.
+- Project context create and replace allow the encoded context item limit
+  plus 1 KiB. A skill can contain up to 128 KiB of decoded paths and content
+  combined. Context deletion remains subject to the ordinary 32 KiB limit.
 
 ## Verify event delivery
 

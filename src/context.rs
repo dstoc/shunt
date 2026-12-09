@@ -10,20 +10,15 @@ use uuid::Uuid;
 
 use crate::workflow::valid_id;
 
-pub const PROMPT_BODY_LIMIT: usize = 8 * 1024;
 pub const DEFAULT_MAX_INSTRUCTION_BYTES: usize = 8 * 1024;
 pub const DEFAULT_MAX_PROMPTS: usize = 64;
-pub const SKILL_MAX_FILES: usize = 16;
-pub const SKILL_MAX_FILE_BYTES: usize = 64 * 1024;
-pub const SKILL_MAX_TOTAL_BYTES: usize = 128 * 1024;
-pub const MAX_PATH_BYTES: usize = 240;
+pub use shunt_api::context::{
+    ENV_NAME_LIMIT, ENV_VALUE_LIMIT, MAX_PATH_BYTES, NAME_LIMIT, PROMPT_BODY_LIMIT, REPO_REF_LIMIT,
+    REPO_SOURCE_LIMIT, SKILL_MAX_FILE_BYTES, SKILL_MAX_FILES, SKILL_MAX_TOTAL_BYTES,
+};
 pub const DEFAULT_MAX_SKILLS: usize = 32;
 pub const DEFAULT_MAX_SKILL_TOTAL_BYTES: usize = 512 * 1024;
-pub const REPO_SOURCE_LIMIT: usize = 1024;
-pub const REPO_REF_LIMIT: usize = 256;
 pub const DEFAULT_MAX_REPOSITORIES: usize = 16;
-pub const ENV_NAME_LIMIT: usize = 128;
-pub const ENV_VALUE_LIMIT: usize = 4 * 1024;
 pub const DEFAULT_MAX_ENV_VARS: usize = 64;
 pub const DEFAULT_MAX_ENV_TOTAL_BYTES: usize = 32 * 1024;
 pub const DEFAULT_MAX_MATCHED_CANDIDATES: usize = 256;
@@ -32,7 +27,6 @@ pub use shunt_api::journals::{
     JOURNAL_BODY_LIMIT, JOURNAL_ENTRY_LIMIT, validate_journal_entry, validate_journal_rewrite_body,
 };
 pub const ACTOR_LIMIT: usize = 128;
-pub const NAME_LIMIT: usize = 128;
 
 const RESERVED_ENV_NAMES: &[&str] = &[
     "PATH",

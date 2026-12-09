@@ -13,10 +13,15 @@ use axum::{
 use serde_json::{Value, json};
 use std::{net::SocketAddr, sync::Arc};
 use tokio::sync::Semaphore;
-const MAX_FRAME: usize = if api::knowledge::MAX_JOURNAL_FRAME > api::config::MAX_FRAME {
+const OTHER_FRAME: usize = if api::knowledge::MAX_JOURNAL_FRAME > api::config::MAX_FRAME {
     api::knowledge::MAX_JOURNAL_FRAME
 } else {
     api::config::MAX_FRAME
+};
+const MAX_FRAME: usize = if api::knowledge::MAX_CONTEXT_FRAME > OTHER_FRAME {
+    api::knowledge::MAX_CONTEXT_FRAME
+} else {
+    OTHER_FRAME
 };
 const VERSION: &str = "2025-06-18";
 #[derive(Clone)]
