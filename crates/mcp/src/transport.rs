@@ -167,6 +167,7 @@ async fn handle(State(s): State<Service>, headers: HeaderMap, request: Request) 
                 && !api::knowledge::recognized(name)
                 && !api::triage::recognized(name)
                 && !api::relations::recognized(name)
+                && !api::lifecycle::recognized(name)
             {
                 return rpc_error(id.clone(), -32602, "Unknown tool");
             }

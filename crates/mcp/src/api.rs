@@ -20,6 +20,7 @@ pub(crate) mod artifacts;
 pub(crate) mod config;
 pub(crate) mod feed;
 pub(crate) mod knowledge;
+pub(crate) mod lifecycle;
 pub(crate) mod relations;
 mod routed;
 pub(crate) mod runs;
@@ -385,6 +386,7 @@ impl Api {
                     });
                 self.send::<CommentReceipt>(request, true).await
             }
+            _ if lifecycle::recognized(name) => self.lifecycle_call(name, arguments).await,
             _ if relations::recognized(name) => self.relation_call(name, arguments).await,
             _ if triage::recognized(name) => self.triage_call(name, arguments).await,
             _ if artifacts::recognized(name) => self.artifact_read(name, arguments).await,
@@ -522,7 +524,8 @@ pub(crate) fn catalog() -> Value {
             .chain(artifacts::tools())
             .chain(knowledge::tools())
             .chain(triage::tools())
-            .chain(relations::tools()),
+            .chain(relations::tools())
+            .chain(lifecycle::tools()),
     );
     catalog
 }

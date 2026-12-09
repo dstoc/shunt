@@ -199,3 +199,23 @@ impl<T> ChangeDuplicate<T> {
         })
     }
 }
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDecision {
+    Approve,
+    Reject,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Review {
+    pub base_version: i64,
+    pub decision: ReviewDecision,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueVersion {
+    pub base_version: i64,
+}
