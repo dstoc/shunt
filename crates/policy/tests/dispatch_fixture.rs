@@ -4,7 +4,7 @@
 use shunt_policy::{Choice, evaluate_v1};
 use std::collections::BTreeSet;
 
-const BY_TASK: &str = include_str!("../../tests/fixtures/routing/dispatch-by-task.rego");
+const BY_TASK: &str = include_str!("../../../tests/fixtures/routing/dispatch-by-task.rego");
 
 #[test]
 fn one_policy_can_yield_empty_unavailable_and_eligible_results() {
