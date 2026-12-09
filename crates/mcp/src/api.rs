@@ -19,6 +19,7 @@ use shunt_api::routed::{MAX_REQUIREMENTS, PullRequestEvidence, TakeClaimAction};
 pub(crate) mod config;
 pub(crate) mod feed;
 mod routed;
+pub(crate) mod runs;
 mod sse;
 use std::{net::IpAddr, time::Duration};
 use uuid::Uuid;
@@ -380,6 +381,7 @@ impl Api {
                     });
                 self.send::<CommentReceipt>(request, true).await
             }
+            _ if runs::recognized(name) => runs::call(self, name, arguments).await,
             _ => self.config_call(name, arguments).await,
         }
     }
@@ -401,6 +403,20 @@ impl Api {
         request: reqwest::RequestBuilder,
         write: bool,
     ) -> Result<Value> {
+        bounded_json::<R>(Self::checked_response(request, write).await?).await
+    }
+
+    async fn send_projection<R: DeserializeOwned + serde::Serialize>(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<Value> {
+        let value = read_json(Self::checked_response(request, false).await?).await?;
+        let projection =
+            R::deserialize(value).map_err(|_| anyhow::anyhow!("invalid Shunt response"))?;
+        Ok(serde_json::to_value(projection)?)
+    }
+
+    async fn checked_response(request: reqwest::RequestBuilder, write: bool) -> Result<Response> {
         // One qualified operation per tool; no lookup, redirects or retries with a newer base.
         let response = request.send().await.map_err(|_| {
             anyhow::anyhow!("Shunt is unavailable; use the original arguments to retry")
@@ -416,13 +432,20 @@ impl Api {
                 response.status().as_u16()
             );
         }
-        bounded_json::<R>(response).await
+        Ok(response)
     }
 }
 fn parse<T: DeserializeOwned>(v: Value) -> Result<T> {
     serde_json::from_value(v).map_err(|_| anyhow::anyhow!("invalid tool arguments"))
 }
-async fn bounded_json<R: DeserializeOwned>(mut response: Response) -> Result<Value> {
+async fn bounded_json<R: DeserializeOwned>(response: Response) -> Result<Value> {
+    let value = read_json(response).await?;
+    // Most tools preserve future response fields after validating the current contract.
+    // The narrow run/usage projections instead serialize their allowlisted fields.
+    R::deserialize(&value).map_err(|_| anyhow::anyhow!("invalid Shunt response"))?;
+    Ok(value)
+}
+async fn read_json(mut response: Response) -> Result<Value> {
     ensure!(
         response
             .content_length()
@@ -442,10 +465,7 @@ async fn bounded_json<R: DeserializeOwned>(mut response: Response) -> Result<Val
         bytes.extend_from_slice(&chunk);
     }
     let value: Value = serde_json::from_slice(&bytes).context("invalid Shunt response")?;
-    // Validate the current contract, but pass through the original object:
-    // reserializing the DTO would discard fields from a newer Shunt server.
     ensure!(value.is_object(), "invalid Shunt response");
-    R::deserialize(&value).map_err(|_| anyhow::anyhow!("invalid Shunt response"))?;
     Ok(value)
 }
 fn schema(properties: Value, required: &[&str]) -> Value {
@@ -490,6 +510,6 @@ pub(crate) fn catalog() -> Value {
     catalog["tools"]
         .as_array_mut()
         .unwrap()
-        .extend(config::tools());
+        .extend(config::tools().into_iter().chain(runs::tools()));
     catalog
 }
