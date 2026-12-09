@@ -241,7 +241,7 @@ fn stale_in_flight_page_cannot_recreate_an_unsubscribed_or_replaced_subscription
     }
     activate(&mut store, now, "first");
     let pending = store.next_feed(now).unwrap().unwrap();
-    store.remove("sub").unwrap();
+    store.remove("sub", false).unwrap();
     activate(&mut store, now, "second");
     store
         .accept(

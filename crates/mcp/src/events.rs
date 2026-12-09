@@ -241,7 +241,7 @@ impl<A: Authority, R: Receiver> Engine<A, R> {
                 p.delivery.secret.is_none() && p.ttl_ms.is_none() && p.cursor.is_none(),
                 "unexpected unsubscribe options"
             );
-            store.remove(&id)?;
+            store.remove(&id, issue.is_some())?;
             return Ok(json!({}));
         }
         ensure!(method == "events/subscribe", "unknown event method");
@@ -257,7 +257,7 @@ impl<A: Authority, R: Receiver> Engine<A, R> {
             match self.api.feed(&project, issue, None).await? {
                 Read::Frame { cursor, events } if events.is_empty() => Some(cursor),
                 Read::Denied => {
-                    store.remove(&id)?;
+                    store.remove(&id, issue.is_some())?;
                     anyhow::bail!("project access denied")
                 }
                 _ => anyhow::bail!("invalid routed opening frame"),
@@ -378,7 +378,7 @@ impl<A: Authority, R: Receiver> Engine<A, R> {
         }
         let now = (self.now)()?;
         if job.expires <= now {
-            store.remove(&job.subscription)?;
+            store.remove(&job.subscription, job.change.is_some())?;
             return Ok(());
         }
         let url = callback::destination(&job.url, &self.origin)?;
@@ -395,7 +395,7 @@ impl<A: Authority, R: Receiver> Engine<A, R> {
         match self.receiver.post(&url, msg).await {
             Ok(reply) => match reply.status {
                 200..=299 => store.settle(&job, "received")?,
-                410 => store.remove(&job.subscription)?,
+                410 => store.remove(&job.subscription, job.change.is_some())?,
                 413 => store.settle(&job, "payload_rejected")?,
                 408 | 425 | 429 | 500..=599 => {
                     store.defer(&job, (self.now)()?.saturating_add(delay))?

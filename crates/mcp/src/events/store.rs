@@ -116,8 +116,9 @@ impl Store {
             matches,
             "event store is bound to a different connection; use a new private state file"
         );
-        // Additive tables: existing subscriptions, checkpoints, and retry IDs are untouched.
-        // The historical routed_feed/outbox tables also schedule one-issue changes.
+        // Never insert a changed subscription or job into a legacy table.
+        // A rolled-back adapter only knows those tables and would otherwise
+        // treat an issue change as a routed notification or widen its feed.
         tx.execute_batch("CREATE TABLE IF NOT EXISTS routed_feed(subscription TEXT PRIMARY KEY REFERENCES subscription(id) ON DELETE CASCADE,
             cursor TEXT NOT NULL, generation TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS routed_outbox(event_id TEXT PRIMARY KEY,
@@ -125,10 +126,19 @@ impl Store {
             issue TEXT NOT NULL,body BLOB NOT NULL,due INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,
             status TEXT NOT NULL DEFAULT 'pending');
             CREATE INDEX IF NOT EXISTS routed_jobs ON routed_outbox(subscription);
-            CREATE TABLE IF NOT EXISTS change_feed(subscription TEXT PRIMARY KEY REFERENCES routed_feed(subscription) ON DELETE CASCADE,
-            issue TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS change_outbox(event_id TEXT PRIMARY KEY REFERENCES routed_outbox(event_id) ON DELETE CASCADE,
-            after TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('created','updated')));")?;
+            CREATE TABLE IF NOT EXISTS issue_changed_subscription(
+            id TEXT PRIMARY KEY, project TEXT NOT NULL, url TEXT NOT NULL,
+            current_key BLOB NOT NULL, previous_key BLOB, previous_until INTEGER NOT NULL DEFAULT 0,
+            expires INTEGER NOT NULL, verified_at INTEGER NOT NULL,
+            issue TEXT NOT NULL, cursor TEXT NOT NULL, generation TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS issue_changed_outbox(
+            event_id TEXT PRIMARY KEY,
+            subscription TEXT NOT NULL REFERENCES issue_changed_subscription(id) ON DELETE CASCADE,
+            body BLOB NOT NULL, due INTEGER NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending',
+            after TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('created','updated')));
+            CREATE UNIQUE INDEX IF NOT EXISTS issue_changed_pending ON issue_changed_outbox(subscription)
+            WHERE status='pending';")?;
         tx.commit()?;
         Ok(Self {
             db,
@@ -155,11 +165,31 @@ impl Store {
         }
         self.db
             .execute("DELETE FROM routed_outbox WHERE status!='pending'", [])?;
+        self.db.execute(
+            "DELETE FROM issue_changed_subscription WHERE expires<=?1",
+            [now],
+        )?;
+        self.db.execute("UPDATE issue_changed_subscription SET previous_key=NULL,previous_until=0 WHERE previous_key IS NOT NULL AND previous_until<=?1", [now])?;
+        if self.db.execute(
+            "DELETE FROM issue_changed_outbox WHERE status='pending' AND attempts>=?1 AND due<=?2",
+            params![MAX_ATTEMPTS, now],
+        )? > 0
+        {
+            eprintln!("Shunt MCP: issue change delivery attempts exhausted");
+        }
+        self.db.execute(
+            "DELETE FROM issue_changed_outbox WHERE status!='pending'",
+            [],
+        )?;
         Ok(())
     }
-    pub fn remove(&self, id: &str) -> Result<()> {
-        self.db
-            .execute("DELETE FROM subscription WHERE id=?1", [id])?;
+    pub fn remove(&self, id: &str, changed: bool) -> Result<()> {
+        let query = if changed {
+            "DELETE FROM issue_changed_subscription WHERE id=?1"
+        } else {
+            "DELETE FROM subscription WHERE id=?1"
+        };
+        self.db.execute(query, [id])?;
         Ok(())
     }
     // Lack of read-issues invalidates synthetic subscriptions for the project,
@@ -169,13 +199,23 @@ impl Store {
         Ok(())
     }
     pub fn available(&self, id: &str) -> Result<bool> {
-        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM subscription WHERE id=?1) OR (SELECT count(*) FROM subscription) < ?2",params![id,MAX_SUBSCRIPTIONS],|r|r.get(0))?)
+        available(&self.db, id)
     }
     pub fn cached_verification(&self, url: &str, key: &[u8], now: i64) -> Result<Option<i64>> {
-        Ok(self.db.query_row("SELECT max(verified_at) FROM subscription WHERE url=?1 AND current_key=?2 AND verified_at>?3 AND verified_at<=?4 AND expires>?4",params![url,key,now-super::VERIFY_CACHE_MS,now],|r|r.get(0))?)
+        Ok(self.db.query_row(
+            "SELECT max(verified_at) FROM (
+            SELECT url,current_key,verified_at,expires FROM subscription
+            UNION ALL SELECT url,current_key,verified_at,expires FROM issue_changed_subscription
+        ) WHERE url=?1 AND current_key=?2 AND verified_at>?3 AND verified_at<=?4 AND expires>?4",
+            params![url, key, now - super::VERIFY_CACHE_MS, now],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn activate(&mut self, activation: Activation<'_>, now: i64) -> Result<()> {
+        if let Some(issue) = activation.issue {
+            return self.activate_changed(activation, issue, now);
+        }
         let Activation {
             id,
             project,
@@ -184,7 +224,7 @@ impl Store {
             expiration,
             verified_at,
             opening_cursor,
-            issue,
+            issue: _,
         } = activation;
         let tx = self.db.transaction()?;
         let count = tx.execute(
@@ -202,22 +242,13 @@ impl Store {
                 params![id, Uuid::new_v4().to_string()],
             )?;
         } else {
-            let n: i64 = tx.query_row("SELECT count(*) FROM subscription", [], |r| r.get(0))?;
-            if n >= MAX_SUBSCRIPTIONS {
-                bail!("event subscription capacity reached");
-            }
+            ensure!(available(&tx, id)?, "event subscription capacity reached");
             tx.execute("INSERT INTO subscription(id,project,url,current_key,expires,verified_at) VALUES(?1,?2,?3,?4,?5,?6)",params![id,project,url,key,expiration,verified_at])?;
             if let Some(cursor) = opening_cursor {
                 tx.execute(
                     "INSERT INTO routed_feed(subscription,cursor,generation) VALUES(?1,?2,?3)",
                     params![id, cursor, Uuid::new_v4().to_string()],
                 )?;
-                if let Some(issue) = issue {
-                    tx.execute(
-                        "INSERT INTO change_feed(subscription,issue) VALUES(?1,?2)",
-                        params![id, issue.to_string()],
-                    )?;
-                }
             } else {
                 let (event_id, body) =
                     envelope(super::EVENT, serde_json::json!({"project":project}), now)?;
@@ -231,12 +262,51 @@ impl Store {
         Ok(())
     }
 
+    fn activate_changed(&mut self, a: Activation<'_>, issue: Uuid, now: i64) -> Result<()> {
+        let cursor = a
+            .opening_cursor
+            .ok_or_else(|| anyhow::anyhow!("missing issue change checkpoint"))?;
+        let tx = self.db.transaction()?;
+        let generation = Uuid::new_v4().to_string();
+        let count = tx.execute(
+            "UPDATE issue_changed_subscription SET
+            previous_key=CASE WHEN current_key!=?2 THEN current_key ELSE previous_key END,
+            previous_until=CASE WHEN current_key!=?2 THEN ?3 ELSE previous_until END,
+            current_key=?2, expires=?4, verified_at=?5, generation=?6 WHERE id=?1",
+            params![
+                a.id,
+                a.key,
+                now + ROTATION_MS,
+                a.expiration,
+                a.verified_at,
+                generation
+            ],
+        )?;
+        if count == 0 {
+            ensure!(available(&tx, a.id)?, "event subscription capacity reached");
+            tx.execute(
+                "INSERT INTO issue_changed_subscription(id,project,url,current_key,expires,verified_at,issue,cursor,generation)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![a.id,a.project,a.url,a.key,a.expiration,a.verified_at,issue.to_string(),cursor,generation],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn next(&self, now: i64) -> Result<Option<Delivery>> {
-        Ok(self.db.query_row("SELECT s.id,s.project,s.url,s.current_key,s.previous_key,s.previous_until,s.expires,o.event_id,o.body,o.attempts,o.issue,c.after,c.kind FROM (
-            SELECT subscription,event_id,body,due,attempts,status,NULL AS issue FROM outbox
-            UNION ALL SELECT subscription,event_id,body,due,attempts,status,issue FROM routed_outbox
-            ) o JOIN subscription s ON s.id=o.subscription LEFT JOIN change_outbox c ON c.event_id=o.event_id
-            WHERE o.status='pending' AND o.due<=?1 AND s.expires>?1 AND o.attempts<?2 ORDER BY o.due,s.id,o.event_id LIMIT 1",params![now,MAX_ATTEMPTS],
+        Ok(self.db.query_row("SELECT id,project,url,current_key,previous_key,previous_until,expires,event_id,body,attempts,issue,after,kind FROM (
+            SELECT s.id,s.project,s.url,s.current_key,s.previous_key,s.previous_until,s.expires,
+                o.event_id,o.body,o.attempts,o.due,o.status,o.issue,NULL AS after,NULL AS kind
+            FROM (
+                SELECT subscription,event_id,body,due,attempts,status,NULL AS issue FROM outbox
+                UNION ALL SELECT subscription,event_id,body,due,attempts,status,issue FROM routed_outbox
+            ) o JOIN subscription s ON s.id=o.subscription
+            UNION ALL
+            SELECT s.id,s.project,s.url,s.current_key,s.previous_key,s.previous_until,s.expires,
+                o.event_id,o.body,o.attempts,o.due,o.status,s.issue,o.after,o.kind
+            FROM issue_changed_outbox o JOIN issue_changed_subscription s ON s.id=o.subscription
+        ) WHERE status='pending' AND due<=?1 AND expires>?1 AND attempts<?2 ORDER BY due,id,event_id LIMIT 1",params![now,MAX_ATTEMPTS],
             |r| Ok(Delivery {
                 subscription:r.get(0)?,project:r.get(1)?,url:r.get(2)?,current:r.get(3)?,previous:r.get(4)?,previous_until:r.get(5)?,
                 expires:r.get(6)?,event_id:r.get(7)?,body:r.get(8)?,attempts:r.get(9)?,
@@ -282,9 +352,14 @@ impl Store {
         Ok(())
     }
     pub fn next_feed(&mut self, now: i64) -> Result<Option<Feed>> {
-        let next=self.db.query_row("SELECT f.subscription,s.project,f.cursor,f.generation,c.issue FROM routed_feed f JOIN subscription s ON s.id=f.subscription LEFT JOIN change_feed c ON c.subscription=f.subscription
+        let next=self.db.query_row("SELECT id,project,cursor,generation,issue FROM (
+            SELECT f.subscription AS id,s.project,f.cursor,f.generation,NULL AS issue FROM routed_feed f
+            JOIN subscription s ON s.id=f.subscription
             WHERE s.expires>?1 AND NOT EXISTS (SELECT 1 FROM routed_outbox o WHERE o.subscription=f.subscription AND o.status='pending')
-            ORDER BY (f.subscription<=?2),f.subscription LIMIT 1",params![now,self.last_feed],
+            UNION ALL
+            SELECT s.id,s.project,s.cursor,s.generation,s.issue FROM issue_changed_subscription s
+            WHERE s.expires>?1 AND NOT EXISTS (SELECT 1 FROM issue_changed_outbox o WHERE o.subscription=s.id AND o.status='pending')
+        ) ORDER BY (id<=?2),id LIMIT 1",params![now,self.last_feed],
             |r|Ok(Feed{id:r.get(0)?,project:r.get(1)?,cursor:r.get(2)?,generation:r.get(3)?,issue:row_issue(r,4)?})).optional()?;
         if let Some(f) = &next {
             self.last_feed.clone_from(&f.id);
@@ -310,24 +385,32 @@ impl Store {
             "oversized issue event frame"
         );
         let tx = self.db.transaction()?;
-        if tx.execute("UPDATE routed_feed SET cursor=?4 WHERE subscription=?1 AND cursor=?2 AND generation=?3 AND EXISTS (SELECT 1 FROM subscription WHERE id=?1 AND expires>?5)",params![f.id,f.cursor,f.generation,cursor,now])?==1 {
+        let stmt = if f.issue.is_some() {
+            "UPDATE issue_changed_subscription SET cursor=?4 WHERE id=?1 AND cursor=?2 AND generation=?3 AND expires>?5"
+        } else {
+            "UPDATE routed_feed SET cursor=?4 WHERE subscription=?1 AND cursor=?2 AND generation=?3
+             AND EXISTS(SELECT 1 FROM subscription WHERE id=?1 AND expires>?5)"
+        };
+        if tx.execute(stmt, params![f.id, f.cursor, f.generation, cursor, now])? == 1 {
             for occurrence in events {
-                let (issue, kind, name, data) = match occurrence {
+                match occurrence {
                     Occurrence::Routed(issue) if f.issue.is_none() => {
-                        (issue,None,super::ROUTED,serde_json::json!({"project":f.project,"issue":issue}))
+                        let (id, body) = envelope(
+                            super::ROUTED,
+                            serde_json::json!({"project":f.project,"issue":issue}),
+                            now,
+                        )?;
+                        tx.execute("INSERT INTO routed_outbox(subscription,issue,event_id,body,due) VALUES(?1,?2,?3,?4,?5)",params![f.id,issue.to_string(),id,body,now])?;
                     }
                     Occurrence::Changed { issue, kind } if f.issue == Some(*issue) => {
-                        (issue,Some(kind),super::CHANGED,serde_json::json!({"project":f.project,"issue":issue,"kind":kind}))
+                        let (id, body) = envelope(
+                            super::CHANGED,
+                            serde_json::json!({"project":f.project,"issue":issue,"kind":kind}),
+                            now,
+                        )?;
+                        tx.execute("INSERT INTO issue_changed_outbox(subscription,event_id,body,due,after,kind) VALUES(?1,?2,?3,?4,?5,?6)",params![f.id,id,body,now,f.cursor,kind.label()])?;
                     }
                     _ => bail!("unexpected issue event occurrence"),
-                };
-                let (id,body)=envelope(name,data,now)?;
-                tx.execute("INSERT INTO routed_outbox(subscription,issue,event_id,body,due) VALUES(?1,?2,?3,?4,?5)",params![f.id,issue.to_string(),id,body,now])?;
-                if let Some(kind) = kind {
-                    tx.execute(
-                        "INSERT INTO change_outbox(event_id,after,kind) VALUES(?1,?2,?3)",
-                        params![id, f.cursor, kind.label()],
-                    )?;
                 }
             }
         }
@@ -335,7 +418,14 @@ impl Store {
         Ok(())
     }
     pub fn forget_feed(&self, f: &Feed) -> Result<()> {
-        self.db.execute("DELETE FROM subscription WHERE id=?1 AND EXISTS (SELECT 1 FROM routed_feed WHERE subscription=?1 AND cursor=?2 AND generation=?3)",params![f.id,f.cursor,f.generation])?;
+        let stmt = if f.issue.is_some() {
+            "DELETE FROM issue_changed_subscription WHERE id=?1 AND cursor=?2 AND generation=?3"
+        } else {
+            "DELETE FROM subscription WHERE id=?1 AND EXISTS
+             (SELECT 1 FROM routed_feed WHERE subscription=?1 AND cursor=?2 AND generation=?3)"
+        };
+        self.db
+            .execute(stmt, params![f.id, f.cursor, f.generation])?;
         Ok(())
     }
     #[cfg(test)]
@@ -350,6 +440,7 @@ impl Store {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Activation<'a> {
     pub id: &'a str,
     pub project: &'a str,
@@ -363,7 +454,9 @@ pub(super) struct Activation<'a> {
 
 impl Delivery {
     fn table(&self) -> &'static str {
-        if self.issue.is_some() {
+        if self.change.is_some() {
+            "issue_changed_outbox"
+        } else if self.issue.is_some() {
             "routed_outbox"
         } else {
             "outbox"
@@ -376,6 +469,17 @@ pub(super) struct Feed {
     pub cursor: String,
     generation: String,
     pub issue: Option<Uuid>,
+}
+
+fn available(db: &Connection, id: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "WITH all_subscriptions AS (
+        SELECT id FROM subscription UNION ALL SELECT id FROM issue_changed_subscription
+    ) SELECT EXISTS(SELECT 1 FROM all_subscriptions WHERE id=?1) OR
+        (SELECT count(*) FROM all_subscriptions) < ?2",
+        params![id, MAX_SUBSCRIPTIONS],
+        |r| r.get(0),
+    )?)
 }
 
 fn row_issue(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<Uuid>> {
@@ -398,4 +502,135 @@ fn envelope(name: &str, data: serde_json::Value, now: i64) -> Result<(String, Ve
         &serde_json::json!({"eventId":event_id,"timestamp":super::iso8601(now)?,"name":name,"data":data,"cursor":null}),
     )?;
     Ok((event_id, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Match the event-store reads in the last adapter without issue.changed.
+    const LEGACY_FEED: &str = "SELECT f.subscription,s.project,f.cursor,f.generation FROM routed_feed f JOIN subscription s ON s.id=f.subscription
+            WHERE s.expires>?1 AND NOT EXISTS (SELECT 1 FROM routed_outbox o WHERE o.subscription=f.subscription AND o.status='pending')
+            ORDER BY (f.subscription<=?2),f.subscription LIMIT 1";
+    const LEGACY_JOB: &str = "SELECT s.id,s.project,s.url,s.current_key,s.previous_key,s.previous_until,s.expires,o.event_id,o.body,o.attempts,o.issue FROM (
+            SELECT subscription,event_id,body,due,attempts,status,NULL AS issue FROM outbox
+            UNION ALL SELECT subscription,event_id,body,due,attempts,status,issue FROM routed_outbox
+            ) o JOIN subscription s ON s.id=o.subscription
+            WHERE o.status='pending' AND o.due<=?1 AND s.expires>?1 AND o.attempts<?2 ORDER BY o.due,s.id,o.event_id LIMIT 1";
+
+    #[test]
+    fn rollback_reader_cannot_discover_or_deliver_changed_state() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::set_permissions(
+            root.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )?;
+        let path = root.path().join("events.db");
+        let origin = "https://receiver.example";
+        let now = 1_800_000_000_000;
+        let mut store = Store::open(&path, "fixture", origin)?;
+        let issue = Uuid::new_v4();
+        let changed = Activation {
+            id: "a-changed",
+            project: "ops",
+            url: origin,
+            key: &[1; 32],
+            expiration: now + 60_000,
+            verified_at: now,
+            opening_cursor: Some("changed-start"),
+            issue: Some(issue),
+        };
+        store.activate(changed, now)?;
+        let routed = Activation {
+            id: "b-routed",
+            opening_cursor: Some("routed-start"),
+            issue: None,
+            ..changed
+        };
+        store.activate(routed, now)?;
+        store.activate(
+            Activation {
+                id: "c-test",
+                opening_cursor: None,
+                ..routed
+            },
+            now,
+        )?;
+
+        // The changed ID sorts first, so a shared table would make the old
+        // scheduler select it before the valid routed feed and deliver it as routed.
+        let old_feed: String = store
+            .db
+            .query_row(LEGACY_FEED, params![now, ""], |r| r.get(0))?;
+        assert_eq!(old_feed, "b-routed");
+        let stale = store.next_feed(now)?.unwrap();
+        assert_eq!(stale.id, "a-changed");
+        assert_eq!(stale.issue, Some(issue));
+        store.activate(
+            Activation {
+                opening_cursor: Some("must-not-replace-checkpoint"),
+                ..changed
+            },
+            now,
+        )?;
+        store.forget_feed(&stale)?;
+        let route = store.next_feed(now)?.unwrap();
+        assert_eq!(route.id, "b-routed");
+        assert!(route.issue.is_none());
+        let change = store.next_feed(now)?.unwrap();
+        assert_eq!(
+            (change.id.as_str(), change.cursor.as_str()),
+            ("a-changed", "changed-start")
+        );
+        store.accept(&route, "routed-end", &[Occurrence::Routed(issue)], now)?;
+        store.accept(
+            &change,
+            "changed-end",
+            &[Occurrence::Changed {
+                issue,
+                kind: ChangeKind::Updated,
+            }],
+            now,
+        )?;
+        drop(store);
+
+        // Reopen durable state. A simulated rollback still sees only the old
+        // job; the current adapter must route change and queue jobs differently.
+        let store = Store::open(&path, "fixture", origin)?;
+        let old_job: String = store
+            .db
+            .query_row(LEGACY_JOB, params![now, MAX_ATTEMPTS], |r| r.get(0))?;
+        assert_eq!(old_job, "b-routed");
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM subscription", [], |r| r
+                    .get::<_, i64>(0))?,
+            2,
+            "even the legacy subscription table must not contain changed state"
+        );
+
+        let job = store.next(now)?.unwrap();
+        assert_eq!(
+            (job.subscription.as_str(), job.issue),
+            ("a-changed", Some(issue))
+        );
+        let change = job.change.as_ref().unwrap();
+        assert_eq!(
+            (change.after.as_str(), change.kind),
+            ("changed-start", ChangeKind::Updated)
+        );
+        store.settle(&job, "received")?;
+        let job = store.next(now)?.unwrap();
+        assert_eq!(
+            (job.subscription.as_str(), job.issue),
+            ("b-routed", Some(issue))
+        );
+        assert!(job.change.is_none());
+        store.settle(&job, "received")?;
+        let job = store.next(now)?.unwrap();
+        assert_eq!((job.subscription.as_str(), job.issue), ("c-test", None));
+        assert!(job.change.is_none());
+        Ok(())
+    }
 }
