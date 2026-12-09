@@ -64,16 +64,7 @@ impl Api {
         } else {
             read.await?
         };
-        let id = frame
-            .id
-            .filter(|id| {
-                !id.is_empty()
-                    && id.len() <= 512
-                    && id
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-            })
-            .ok_or_else(|| anyhow::anyhow!("invalid Shunt checkpoint"))?;
+        let id = checkpoint(frame.id)?;
         let entered = match (cursor, serde_json::from_slice::<Source>(&frame.data)?) {
             (None, Source::Snapshot { issues }) => {
                 drop(issues);
@@ -95,16 +86,46 @@ impl Api {
         })
     }
     pub(crate) async fn still_routed(&self, project: &str, id: Uuid) -> Result<bool> {
-        let url = format!("{}/workflow", self.routed_issue(project, &id.to_string())?);
+        // The integration issue stream proves current route membership without
+        // running artifact/evidence preflight or requiring read-issues.
+        let url = format!("{}/activity", self.issue(project, &id.to_string())?);
         let res = self
             .request(Method::GET, url)
+            .header(ACCEPT, "text/event-stream")
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("Shunt unavailable"))?;
         match res.status().as_u16() {
-            200 => Ok(true),
+            200 => {
+                // Shunt rechecks authority before emitting this frame. A bare
+                // HTTP 200 (e.g. authorization lost during setup) is not proof.
+                let frame = sse::first_frame(res).await?;
+                checkpoint(frame.id)?;
+                let IssueSource::Snapshot { issue } = serde_json::from_slice(&frame.data)?;
+                ensure!(issue.issue_id == id, "unexpected Shunt issue snapshot");
+                Ok(true)
+            }
             401 | 403 | 404 => Ok(false),
             _ => bail!("Shunt route check unavailable"),
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum IssueSource {
+    Snapshot {
+        issue: shunt_api::routed::QualifiedActorIssue,
+    },
+}
+
+fn checkpoint(id: Option<String>) -> Result<String> {
+    id.filter(|id| {
+        !id.is_empty()
+            && id.len() <= 512
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    })
+    .ok_or_else(|| anyhow::anyhow!("invalid Shunt checkpoint"))
 }

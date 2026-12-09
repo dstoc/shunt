@@ -14,6 +14,7 @@ struct Source {
     current: AtomicBool,
     revoked: AtomicBool,
     unavailable: AtomicBool,
+    emit_issue_snapshot: AtomicBool,
 }
 const ID: &str = "6ab5eeed-9fc5-4010-af38-c6d05a56e965";
 fn response(state: &Source, req: Request<Body>) -> axum::response::Response {
@@ -26,12 +27,28 @@ fn response(state: &Source, req: Request<Body>) -> axum::response::Response {
     if req.uri().path()
         == format!("/instances/work/v1/integration/projects/ops/issues/{ID}/workflow")
     {
-        return if state.current.load(SeqCst) && !state.revoked.load(SeqCst) {
-            StatusCode::OK
-        } else {
-            StatusCode::FORBIDDEN
+        return (
+            StatusCode::CONFLICT,
+            "pull request evidence exceeds preflight limit",
+        )
+            .into_response();
+    }
+    if req.uri().path() == format!("/instances/work/v1/projects/ops/issues/{ID}/activity") {
+        assert_eq!(req.headers()["accept"], "text/event-stream");
+        assert!(req.headers().get("last-event-id").is_none());
+        if !state.current.load(SeqCst) || state.revoked.load(SeqCst) {
+            return StatusCode::FORBIDDEN.into_response();
         }
-        .into_response();
+        if !state.emit_issue_snapshot.load(SeqCst) {
+            return ([("content-type", "text/event-stream")], "").into_response();
+        }
+        let issue = json!({"issue_id":ID,"workflow_revision":1,"workflow_state":ID,"state_entry_version":1,"version":10});
+        let frame = json!({"type":"snapshot","issue":issue});
+        return (
+            [("content-type", "text/event-stream")],
+            format!("id: issue_cursor\ndata: {frame}\n\n"),
+        )
+            .into_response();
     }
     assert_eq!(
         req.uri().path(),
@@ -93,6 +110,7 @@ async fn durable_routed_subscription_resumes_rechecks_and_resets_quietly() {
         current: true.into(),
         revoked: false.into(),
         unavailable: false.into(),
+        emit_issue_snapshot: false.into(),
     });
     let state = s.clone();
     let app = Router::new().fallback(move |req: Request<Body>| {
@@ -102,6 +120,14 @@ async fn durable_routed_subscription_resumes_rechecks_and_resets_quietly() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", l.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let api = Api::new(&origin, "work", "sk-she-for-event-test".into()).unwrap();
+    assert!(
+        api.still_routed("ops", Uuid::parse_str(ID).unwrap())
+            .await
+            .is_err(),
+        "an HTTP 200 without an initial issue snapshot cannot authorize delivery"
+    );
+    s.emit_issue_snapshot.store(true, SeqCst);
     let f = Fixture::new();
     let open = || {
         let now = f.mock.now.clone();
@@ -136,7 +162,11 @@ async fn durable_routed_subscription_resumes_rechecks_and_resets_quietly() {
     e.ingest().await.unwrap();
     f.mock.delivery_status.store(503, SeqCst);
     e.pump().await.unwrap();
-    assert_eq!(f.count(), 2);
+    assert_eq!(
+        f.count(),
+        2,
+        "a current routed issue delivers despite conflicting workflow evidence"
+    );
     drop(e);
     let e = open();
     // Refresh challenges may reauthorize, but cannot reset replay state or duplicate an occurrence.
@@ -218,4 +248,86 @@ fn stale_in_flight_page_cannot_recreate_an_unsubscribed_or_replaced_subscription
     store.forget_feed(&pending).unwrap();
     assert_eq!(store.next_feed(now).unwrap().unwrap().cursor, "second");
     assert!(store.next(now).unwrap().is_none());
+}
+
+struct RefreshRace {
+    opening: AtomicUsize,
+    resumed: AtomicUsize,
+    withdrawal_observed: tokio::sync::Notify,
+    return_denial: tokio::sync::Notify,
+}
+
+impl Authority for RefreshRace {
+    fn binding(&self) -> &str {
+        "routed-refresh-race"
+    }
+    async fn allows(&self, _: &str) -> Result<bool> {
+        panic!("routed refresh does not require read-issues")
+    }
+    async fn feed(&self, project: &str, cursor: Option<&str>) -> Result<Read> {
+        assert_eq!(project, "ops");
+        Ok(match cursor {
+            None => Read::Frame {
+                cursor: if self.opening.fetch_add(1, SeqCst) == 0 {
+                    "c0"
+                } else {
+                    "refreshed_snapshot"
+                }
+                .into(),
+                entered: vec![],
+            },
+            Some("c0") if self.resumed.fetch_add(1, SeqCst) == 0 => {
+                self.withdrawal_observed.notify_one();
+                self.return_denial.notified().await;
+                Read::Denied
+            }
+            Some("c0") => Read::Frame {
+                cursor: "c1".into(),
+                entered: vec![Uuid::parse_str(ID).unwrap()],
+            },
+            other => panic!("unexpected checkpoint {other:?}"),
+        })
+    }
+    async fn current(&self, project: &str, issue: Uuid) -> Result<bool> {
+        assert_eq!((project, issue.to_string().as_str()), ("ops", ID));
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn stale_feed_denial_does_not_retire_a_verified_refresh_at_the_same_checkpoint() {
+    let f = Fixture::new();
+    let now = f.mock.now.clone();
+    let e = Engine::open(
+        &f.root.path().join("events.db"),
+        ORIGIN,
+        RefreshRace {
+            opening: 0.into(),
+            resumed: 0.into(),
+            withdrawal_observed: Default::default(),
+            return_denial: Default::default(),
+        },
+        f.mock.clone(),
+        Arc::new(move || Ok(now.load(SeqCst))),
+    )
+    .unwrap();
+    let mut p = params(0, Some(1));
+    p["name"] = json!(ROUTED);
+    let first = e.rpc(SUB, p.clone()).await.unwrap();
+    // Simulate Shunt rejecting an old in-flight read while the grant was
+    // withdrawn. Regrant and renew before the adapter handles that denial.
+    let (read, refresh) = tokio::join!(e.ingest(), async {
+        e.api.withdrawal_observed.notified().await;
+        let renewed = e.rpc(SUB, p).await;
+        e.api.return_denial.notify_one();
+        renewed
+    });
+    read.unwrap();
+    assert_eq!(refresh.unwrap()["id"], first["id"]);
+    assert_eq!(e.api.opening.load(SeqCst), 2);
+    e.ingest().await.unwrap();
+    e.pump().await.unwrap();
+    let calls = f.mock.sent.lock().unwrap();
+    assert_eq!(calls.len(), 2, "renewed subscription resumes and delivers");
+    assert!(!calls[1].verify);
 }
