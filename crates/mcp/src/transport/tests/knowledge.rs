@@ -158,3 +158,181 @@ async fn context_and_journal_reads_keep_scope_and_make_one_request() {
     );
     task.abort();
 }
+
+#[tokio::test]
+async fn journal_writes_preserve_scope_receipts_and_exact_retry_arguments() {
+    use shunt_api::journals::{JOURNAL_BODY_LIMIT, JOURNAL_ENTRY_LIMIT};
+    const REQUEST: &str = "104f7c5c-1cc7-4b00-b2f1-807a356afd9b";
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hits = seen.clone();
+    let upstream = Router::new().fallback(move |req: Request<Body>| {
+        let hits = hits.clone();
+        async move {
+            let (parts, body) = req.into_parts();
+            assert_eq!(parts.headers["authorization"], "Bearer sk-she-test");
+            assert_eq!(parts.uri.to_string(), format!("/instances/work/v1/projects/ops/states/{ITEM}/journal"));
+            let args: Value = serde_json::from_slice(&to_bytes(body,512*1024).await.unwrap()).unwrap();
+            let mut seen = hits.lock().unwrap();
+            seen.push((parts.method.to_string(), args.clone()));
+            if seen.len() == 1 {
+                // The write can have committed even if its receipt is unreadable.
+                return "private upstream text".into_response();
+            }
+            if args["base_version"] == 42 {
+                return (StatusCode::CONFLICT,"private upstream text").into_response();
+            }
+            if args["entry"] == "forbidden" {
+                return (StatusCode::FORBIDDEN,"private upstream text").into_response();
+            }
+            Json(json!({"project_id":"ops","state_id":ITEM,"version":1,
+                "activity_sequence":7,"request_id":args["request_id"],"raw":"private upstream text"})).into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let api = Api::new(&format!("http://{addr}"), "work", "sk-she-test".into()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let events = Events::open(
+        &dir.path().join("events.sqlite"),
+        "https://callback.example",
+        api.clone(),
+    )
+    .unwrap();
+    let host = "127.0.0.1:8432";
+    let app = router(host.parse().unwrap(), api, Arc::new(events));
+    let run = |name: &'static str, args: Value| {
+        frame(
+            &app,
+            "tools/call",
+            json!({"name":name,"arguments":args}),
+            true,
+            host,
+            None,
+        )
+    };
+    let catalog = frame(&app, "tools/list", json!({}), true, host, None)
+        .await
+        .1;
+    for (name, destructive) in [("append_journal", false), ("replace_journal", true)] {
+        let t = catalog["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap();
+        assert_eq!(t["annotations"]["readOnlyHint"], false);
+        assert_eq!(t["annotations"]["destructiveHint"], destructive);
+        assert_eq!(t["annotations"]["idempotentHint"], true);
+    }
+    let append =
+        |entry: &str| json!({"project":"ops","state":ITEM,"request_id":REQUEST,"entry":entry});
+    let replace = |version: i64, body: &str| json!({"project":"ops","state":ITEM,"request_id":REQUEST,"base_version":version,"body":body});
+    // Unique IDs for distinct intended operations; only exact retry shares the ID.
+    let large_entry = "\u{1}".repeat(JOURNAL_ENTRY_LIMIT);
+    let args = append(&large_entry);
+    let unknown = run("append_journal", args.clone()).await.1;
+    assert_eq!(unknown["result"]["isError"], true);
+    assert!(unknown.to_string().contains("outcome unknown"));
+    assert!(!unknown.to_string().contains("private"));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let reply = run("append_journal", args).await.1;
+    assert_eq!(
+        reply["result"]["structuredContent"],
+        json!({"project_id":"ops","state_id":ITEM,"version":1,"activity_sequence":7,"request_id":REQUEST})
+    );
+    assert!(!reply.to_string().contains("private"));
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen[0],
+            (
+                "POST".into(),
+                json!({"request_id":REQUEST,"entry":large_entry})
+            )
+        );
+        assert_eq!(seen[1], seen[0]);
+    }
+    for (i, (version, body)) in [
+        (0, "\u{1}".repeat(JOURNAL_BODY_LIMIT)),
+        (1, String::new()),
+        (42, "stale".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut args = replace(version, &body);
+        let id = uuid::Uuid::from_u128(100 + i as u128);
+        args["request_id"] = json!(id);
+        let (status, reply) = run("replace_journal", args).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["result"]["isError"], version == 42);
+        assert!(!reply.to_string().contains("private"));
+        assert_eq!(
+            seen.lock().unwrap()[2 + i],
+            (
+                "PUT".into(),
+                json!({"request_id":id,"base_version":version,"body":body})
+            )
+        );
+    }
+    let mut args = append("forbidden");
+    args["request_id"] = json!(uuid::Uuid::from_u128(500));
+    let denied = run("append_journal", args).await.1;
+    assert!(denied.to_string().contains("403"));
+    assert!(!denied.to_string().contains("private"));
+    let mut scoped = append("e");
+    scoped["instance"] = json!("other");
+    let mut bad_id = append("e");
+    bad_id["request_id"] = json!(uuid::Uuid::nil());
+    let mut bad_project = append("e");
+    bad_project["project"] = json!("work/other");
+    let mut bad_state = replace(1, "");
+    bad_state["state"] = json!("../states");
+    for (name, args) in [
+        ("append_journal", scoped),
+        ("append_journal", bad_id),
+        ("append_journal", bad_project),
+        ("replace_journal", bad_state),
+        ("append_journal", append(" \n")),
+        ("append_journal", append("x\0")),
+        (
+            "append_journal",
+            append(&"é".repeat(JOURNAL_ENTRY_LIMIT / 2 + 1)),
+        ),
+        ("replace_journal", replace(0, "")),
+        ("replace_journal", replace(-1, "x")),
+        ("replace_journal", replace(1, " \n")),
+        ("replace_journal", replace(1, "x\0")),
+        (
+            "replace_journal",
+            replace(1, &"é".repeat(JOURNAL_BODY_LIMIT / 2 + 1)),
+        ),
+    ] {
+        assert_eq!(run(name, args).await.1["result"]["isError"], true, "{name}");
+    }
+    for (name, limit) in [
+        ("show_journal", 32 * 1024),
+        ("append_journal", JOURNAL_ENTRY_LIMIT * 6 + 1024),
+        ("replace_journal", JOURNAL_BODY_LIMIT * 6 + 1024),
+    ] {
+        let mut b=serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":{}}})).unwrap();
+        b.resize(limit + 1, b' ');
+        let request = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("host", host)
+            .header("accept", "application/json")
+            .header("content-type", "application/json")
+            .body(Body::from(b))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
+    assert_eq!(seen.lock().unwrap().len(), 6);
+    task.abort();
+}

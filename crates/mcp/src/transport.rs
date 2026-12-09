@@ -13,6 +13,11 @@ use axum::{
 use serde_json::{Value, json};
 use std::{net::SocketAddr, sync::Arc};
 use tokio::sync::Semaphore;
+const MAX_FRAME: usize = if api::knowledge::MAX_JOURNAL_FRAME > api::config::MAX_FRAME {
+    api::knowledge::MAX_JOURNAL_FRAME
+} else {
+    api::config::MAX_FRAME
+};
 const VERSION: &str = "2025-06-18";
 #[derive(Clone)]
 struct Service {
@@ -33,7 +38,7 @@ pub(super) fn router(addr: SocketAddr, api: Api, events: Arc<Events>) -> Router 
     };
     Router::new()
         .route("/mcp", post(handle))
-        .layer(DefaultBodyLimit::max(api::config::MAX_FRAME))
+        .layer(DefaultBodyLimit::max(MAX_FRAME))
         .layer(middleware::from_fn_with_state(s.clone(), guard))
         .with_state(s)
 }
@@ -84,7 +89,7 @@ async fn handle(State(s): State<Service>, headers: HeaderMap, request: Request) 
     // Determine the real envelope size even with chunked transfer. Retain
     // Axum's usual JSON MIME and syntax checks.
     let (parts, body) = request.into_parts();
-    let bytes = match axum::body::to_bytes(body, api::config::MAX_FRAME).await {
+    let bytes = match axum::body::to_bytes(body, MAX_FRAME).await {
         Ok(bytes) => bytes,
         Err(_) => return rejected_frame(StatusCode::PAYLOAD_TOO_LARGE),
     };
@@ -96,7 +101,9 @@ async fn handle(State(s): State<Service>, headers: HeaderMap, request: Request) 
     };
     let limit = if frame["method"] == "tools/call" {
         frame["params"]["name"].as_str().and_then(|name| {
-            api::config::large_frame_limit(name).or_else(|| api::triage::large_frame_limit(name))
+            api::config::large_frame_limit(name)
+                .or_else(|| api::knowledge::large_frame_limit(name))
+                .or_else(|| api::triage::large_frame_limit(name))
         })
     } else {
         None

@@ -32,15 +32,7 @@ pub(crate) struct JournalRewriteRequest {
     pub body: String,
 }
 
-#[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
-pub(crate) struct JournalWriteReceipt {
-    pub project_id: String,
-    pub state_id: Uuid,
-    pub version: i64,
-    pub activity_sequence: i64,
-    pub request_id: Uuid,
-}
+pub(crate) use shunt_api::journals::JournalWriteReceipt;
 
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, ts_rs::TS)]

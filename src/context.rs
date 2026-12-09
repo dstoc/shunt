@@ -28,8 +28,9 @@ pub const DEFAULT_MAX_ENV_VARS: usize = 64;
 pub const DEFAULT_MAX_ENV_TOTAL_BYTES: usize = 32 * 1024;
 pub const DEFAULT_MAX_MATCHED_CANDIDATES: usize = 256;
 pub const DEFAULT_MAX_DECODED_PAYLOAD_BYTES: usize = 1024 * 1024;
-pub const JOURNAL_ENTRY_LIMIT: usize = 8 * 1024;
-pub const JOURNAL_BODY_LIMIT: usize = 64 * 1024;
+pub use shunt_api::journals::{
+    JOURNAL_BODY_LIMIT, JOURNAL_ENTRY_LIMIT, validate_journal_entry, validate_journal_rewrite_body,
+};
 pub const ACTOR_LIMIT: usize = 128;
 pub const NAME_LIMIT: usize = 128;
 
@@ -545,26 +546,6 @@ pub fn validate_and_canonicalize_payload(payload: &mut ContextPayload) -> Result
             Ok(())
         }
     }
-}
-
-pub fn validate_journal_entry(entry: &str) -> Result<(), &'static str> {
-    if entry.contains('\0') || entry.trim().is_empty() || entry.len() > JOURNAL_ENTRY_LIMIT {
-        return Err("expected nonblank journal entry of at most 8192 bytes");
-    }
-    Ok(())
-}
-
-pub fn validate_journal_rewrite_body(body: &str, base_version: i64) -> Result<(), &'static str> {
-    if body.contains('\0') || body.len() > JOURNAL_BODY_LIMIT {
-        return Err("journal body exceeds 65536 bytes or contains NUL");
-    }
-    if base_version == 0 && body.trim().is_empty() {
-        return Err("initial journal rewrite requires nonblank text");
-    }
-    if base_version > 0 && !body.is_empty() && body.trim().is_empty() {
-        return Err("journal rewrite body must be empty or nonblank");
-    }
-    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
