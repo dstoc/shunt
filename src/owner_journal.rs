@@ -2,8 +2,8 @@ use std::{fs::File, io::Read, path::PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use reqwest::Method;
-use serde::{Deserialize, Serialize};
 use shunt::context::{JOURNAL_BODY_LIMIT, JOURNAL_ENTRY_LIMIT};
+pub(crate) use shunt_api::journals::{Append, Rewrite};
 use uuid::Uuid;
 
 use crate::{
@@ -11,21 +11,6 @@ use crate::{
     issue_reference::{project_path, selected_project},
     print_json,
 };
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Append {
-    pub request_id: Uuid,
-    pub entry: String,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Rewrite {
-    pub request_id: Uuid,
-    pub base_version: i64,
-    pub body: String,
-}
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {

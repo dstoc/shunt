@@ -3,6 +3,10 @@
 use super::{Api, Method, Result, Value, ensure, json, parse, schema, tool};
 use reqwest::RequestBuilder;
 use serde::{Deserialize, Serialize};
+use shunt_api::journals::{
+    Append, JOURNAL_BODY_LIMIT, JOURNAL_ENTRY_LIMIT, JournalWriteReceipt, Rewrite,
+    validate_journal_entry, validate_journal_rewrite_body,
+};
 use uuid::Uuid;
 
 const LIST_CONTEXT: &str = "list_project_context";
@@ -11,12 +15,29 @@ const LIST_SHARED: &str = "list_shared_context";
 const SHOW_SHARED: &str = "show_shared_context";
 const SHOW_JOURNAL: &str = "show_journal";
 const LIST_VERSIONS: &str = "list_journal_versions";
+const APPEND: &str = "append_journal";
+const REPLACE: &str = "replace_journal";
+pub(crate) const MAX_JOURNAL_FRAME: usize = JOURNAL_BODY_LIMIT * 6 + 1024;
+pub(crate) fn large_frame_limit(name: &str) -> Option<usize> {
+    match name {
+        APPEND => Some(JOURNAL_ENTRY_LIMIT * 6 + 1024),
+        REPLACE => Some(MAX_JOURNAL_FRAME),
+        _ => None,
+    }
+}
 const MAX_CURSOR: usize = 4096;
 
 pub(crate) fn recognized(name: &str) -> bool {
     matches!(
         name,
-        LIST_CONTEXT | SHOW_CONTEXT | LIST_SHARED | SHOW_SHARED | SHOW_JOURNAL | LIST_VERSIONS
+        LIST_CONTEXT
+            | SHOW_CONTEXT
+            | LIST_SHARED
+            | SHOW_SHARED
+            | SHOW_JOURNAL
+            | LIST_VERSIONS
+            | APPEND
+            | REPLACE
     )
 }
 
@@ -54,6 +75,25 @@ struct JournalShow {
     project: String,
     state: String,
     version: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppendArgs {
+    project: String,
+    state: String,
+    request_id: String,
+    entry: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplaceArgs {
+    project: String,
+    state: String,
+    request_id: String,
+    base_version: i64,
+    body: String,
 }
 
 #[derive(Deserialize)]
@@ -262,6 +302,75 @@ impl Api {
                     self.send_projection::<Journal>(request).await
                 }
             }
+            APPEND | REPLACE => {
+                let (project, state, request_id, request) = if name == APPEND {
+                    let AppendArgs {
+                        project,
+                        state,
+                        request_id,
+                        entry,
+                    } = parse(args)?;
+                    let request_id = uuid(&request_id, "expected a journal request UUID")?;
+                    validate_journal_entry(&entry).map_err(anyhow::Error::msg)?;
+                    let request = self
+                        .request(Method::POST, self.journal(&project, &state)?)
+                        .json(&Append { request_id, entry });
+                    (project, state, request_id, request)
+                } else {
+                    let ReplaceArgs {
+                        project,
+                        state,
+                        request_id,
+                        base_version,
+                        body,
+                    } = parse(args)?;
+                    let request_id = uuid(&request_id, "expected a journal request UUID")?;
+                    ensure!(
+                        base_version >= 0,
+                        "journal base version must be nonnegative"
+                    );
+                    validate_journal_rewrite_body(&body, base_version)
+                        .map_err(anyhow::Error::msg)?;
+                    let request = self
+                        .request(Method::PUT, self.journal(&project, &state)?)
+                        .json(&Rewrite {
+                            request_id,
+                            base_version,
+                            body,
+                        });
+                    (project, state, request_id, request)
+                };
+                const UNKNOWN: &str = "Journal write outcome unknown. To recover the receipt, repeat the same tool with exactly the original arguments and request ID.";
+                let response = request.send().await.map_err(|_| anyhow::anyhow!(UNKNOWN))?;
+                let status = response.status();
+                ensure!(
+                    status != reqwest::StatusCode::CONFLICT,
+                    "Shunt rejected the journal write (HTTP 409). No retry was made. Inspect the journal before choosing a new write."
+                );
+                ensure!(!status.is_server_error(), "{UNKNOWN}");
+                ensure!(
+                    status.is_success(),
+                    "Shunt rejected the journal write (HTTP {})",
+                    status.as_u16()
+                );
+                let value = super::read_json(response)
+                    .await
+                    .map_err(|_| anyhow::anyhow!(UNKNOWN))?;
+                let receipt = JournalWriteReceipt::deserialize(value)
+                    .map_err(|_| anyhow::anyhow!(UNKNOWN))?;
+                ensure!(
+                    receipt.project_id == project
+                        && receipt.state_id.to_string().eq_ignore_ascii_case(&state)
+                        && receipt.request_id == request_id
+                        && receipt.version > 0
+                        && receipt.activity_sequence > 0,
+                    "{UNKNOWN}"
+                );
+                Ok(
+                    json!({"project_id":receipt.project_id, "state_id":receipt.state_id,
+                    "version":receipt.version, "activity_sequence":receipt.activity_sequence,"request_id":receipt.request_id}),
+                )
+            }
             LIST_VERSIONS => {
                 let JournalVersions {
                     project,
@@ -282,7 +391,7 @@ impl Api {
     }
 }
 
-pub(super) fn tools() -> [Value; 6] {
+pub(super) fn tools() -> [Value; 8] {
     let project =
         json!({"type":"string","description":"Project ID within this connection's instance."});
     let item = json!({"type":"string","format":"uuid","description":"Context item UUID."});
@@ -291,7 +400,28 @@ pub(super) fn tools() -> [Value; 6] {
     let version = json!({"type":"integer","minimum":1,"description":"A retained version. Omit for the current journal."});
     let cursor = json!({"type":"string","minLength":1,"maxLength":MAX_CURSOR,
         "description":"Pass next_cursor unchanged to continue within the same scope."});
+    let request_id = json!({"type":"string","format":"uuid","description":"Caller-chosen non-nil request UUID. Reuse only for this exact write."});
+    let mut append = tool(
+        APPEND,
+        "Append a journal entry for a project and state with manage-journals. No base version is required. On an uncertain result, repeat this exact call with the same request ID.",
+        schema(
+            json!({"project":project,"state":state,"request_id":request_id,"entry":{"type":"string","minLength":1,"maxLength":JOURNAL_ENTRY_LIMIT,"description":"Nonblank UTF-8 text, at most 8 KiB. No NUL."}}),
+            &["project", "state", "request_id", "entry"],
+        ),
+        false,
+    );
+    append["annotations"]["destructiveHint"] = json!(false);
     [
+        append,
+        tool(
+            REPLACE,
+            "Replace the entire project-state journal with manage-journals. Supply the observed base version (0 creates); an exact empty string clears an existing journal. On an uncertain result, repeat this exact call with the same request ID.",
+            schema(
+                json!({"project":project,"state":state,"request_id":request_id,"base_version":{"type":"integer","minimum":0},"body":{"type":"string","maxLength":JOURNAL_BODY_LIMIT,"description":"Complete UTF-8 journal text, at most 64 KiB. No NUL."}}),
+                &["project", "state", "request_id", "base_version", "body"],
+            ),
+            false,
+        ),
         tool(
             LIST_CONTEXT,
             "List up to 32 context records by metadata in a granted project, including project-state items and deletions. Requires read-context or manage-context; excludes shared context.",

@@ -91,6 +91,16 @@ provider reports, or billing.
   `manage-journals` in the named project. Supply a known workflow state UUID.
   Omit `version` for the current journal. The version list contains metadata,
   not journal bodies.
+- `append_journal` and `replace_journal` require `manage-journals` for the
+  selected project. Supply its workflow state UUID and your own request UUID.
+  Append takes a nonblank entry (up to 8 KiB). Replacement takes the complete
+  new body (up to 64 KiB) and the version you observed. Use base version 0
+  to create a nonblank journal, or an exact empty string to clear an existing
+  journal. Neither operation deletes retained versions.
+- If a write result is lost, repeat the same tool with the **exact same**
+  arguments and request UUID under the same grant. The adapter never retries
+  or selects a newer version. After a conflict, read the journal before deciding
+  whether to make a new write.
 
 Context lists contain metadata, including deleted items. Use the item's UUID
 with a show tool to retrieve its contents. A deleted revision has a null
@@ -99,7 +109,7 @@ revision is visible only in its own scope. For either context list or the
 journal version list, pass `next_cursor` as `cursor` to continue with the
 same scope. Each call returns one page of up to 32 records.
 
-These tools only read stored data. They do not execute prompts, skill files,
+The read tools only return stored data. They do not execute prompts, skill files,
 or journal text. Context item details can include full skill files,
 repository references, and plain environment values. Use those values only
 for non-secret settings; the adapter does not redact selected content.
