@@ -1,6 +1,8 @@
 //! Disposable named Shunt instance and real `shunt mcp` entry point. No tunnel or callback.
 #[path = "private_mcp/config.rs"]
 mod config;
+#[path = "private_mcp/runs.rs"]
+mod runs;
 use super::activity::queue_definition;
 use super::deployment::{NamedInstance, success};
 use super::integration_key::register_actor_with;

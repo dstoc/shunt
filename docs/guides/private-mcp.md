@@ -29,11 +29,27 @@ Run one adapter for **one ChatGPT user, one Shunt instance and one integration k
 | `list_routed_issues` | Requires a project grant. Returns one complete snapshot of this integration's current queue, without a live watch or resume token. Oversized and incomplete snapshots fail. |
 | `list_routed_issue_actions` | Requires a project grant and current routing. Shows permitted action IDs, versions, gates, and any exact pull request evidence exposed by the current action view. |
 | `take_routed_issue_action` | Uses the same grant and routing checks. Pass the observed issue version, workflow revision, action ID, and evidence version IDs required by that action. |
+| `list_runs`, `show_run` | Require `read-runs` in the named project. List up to 32 runs per page or show one run and up to 32 claim outcomes. |
+| `list_run_usage`, `show_run_usage` | Require `read-usage` in the named project. List up to 32 settled runs per page or show usage for one settled run. |
 | `append_issue_comment` | The project must be granted and the issue must currently be routed to the integration. `read-issues` alone is not enough. |
 
 Project and issue tools take a project ID in the configured instance, except for the instance-wide project list. The [configuration tools](#instance-configuration) operate on the whole instance. A caller cannot override the instance, credential or server. Each tool makes one Shunt request. For a comment, supply the observed issue version, a request UUID and the body. If the result is uncertain, resend the exact arguments. For an intentional new comment after a version conflict, inspect the issue first and use a fresh request ID and base version. The adapter never silently retries with a newer version.
 
 A routed transition has no replay receipt or automatic retry. After a conflict or uncertain result, inspect current state before deciding whether to take a new action. Routed tools do not require `read-issues` or grant general artifact access.
+
+## Run history and usage
+
+Run history and usage use separate grants. Neither requires the issue to be
+routed to the integration. Continue either list by passing its `next_cursor` as
+`cursor` with the same project and other arguments. The adapter returns one
+page per call. Usage windows use Unix seconds, including `since` and excluding
+`until`. Counters are null if no run-scoped usage was reported; individual
+unknown counters are also null. Run history marks claim outcomes as truncated
+when more than 32 are available.
+
+Run history does not include usage, and usage does not include run status or
+claim outcomes. Neither exposes logs, runner identities, launch inputs, raw
+provider reports, or billing.
 
 ## Instance configuration
 
