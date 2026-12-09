@@ -31,6 +31,14 @@ impl RunBriefing {
         Ok(Self { revision, body })
     }
 
+    pub fn revision(&self) -> u32 {
+        self.revision
+    }
+
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+
     pub(super) fn metadata(&self) -> ResolvedPrompt {
         ResolvedPrompt {
             name: "Shunt run briefing".into(),
@@ -67,4 +75,51 @@ fn quoted(s: &str) -> String {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_v1_with_quoted_scope_names_and_no_credentials() {
+        let briefing = RunBriefing::render(
+            CURRENT_REVISION,
+            "default",
+            "Workflow \"A\"\nline\u{2028}sep\u{2029}c1\u{0085}",
+            "Implement",
+        )
+        .unwrap();
+        assert_eq!(briefing.revision(), CURRENT_REVISION);
+        assert!(briefing.body().contains("Project ID: \"default\"\n"));
+        assert!(
+            briefing
+                .body()
+                .contains("Workflow: \"Workflow \\\"A\\\"\\nline\\u2028sep\\u2029c1\\u0085\"\n")
+        );
+        assert!(briefing.body().contains("State: \"Implement\"\n"));
+        assert!(!briefing.body().ends_with('\n'));
+        assert!(briefing.body().contains("`shunt issue queue`"));
+        let lower = briefing.body().to_ascii_lowercase();
+        for forbidden in [
+            "credential",
+            "token",
+            "api_key",
+            "shunt_agent_cli",
+            "bearer",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "unexpected {forbidden} in briefing"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_briefing_revisions() {
+        assert!(RunBriefing::render(0, "default", "Starter", "Implement").is_err());
+        assert!(
+            RunBriefing::render(CURRENT_REVISION + 1, "default", "Starter", "Implement").is_err()
+        );
+    }
 }

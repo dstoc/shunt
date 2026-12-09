@@ -55,13 +55,28 @@ fn real_runner_selects_second_issue_and_releases_exact_claim() {
     };
     instance.set_policy(1, source);
     both_routes_published("agent");
+    let expected_briefing = shunt::context::briefing::RunBriefing::render(
+        shunt::context::briefing::CURRENT_REVISION,
+        "default",
+        "Starter",
+        "Implement",
+    )
+    .unwrap();
     let harness = r#"
 import json, os, pathlib, subprocess, sys, time, uuid
 root = pathlib.Path(sys.argv[1])
+expected_briefing = sys.argv[2]
 assert pathlib.Path("source/fixture").read_text() == "committed fixture\n"
 launch = json.load(sys.stdin)
 assert "guidance" not in launch["launch"]
-assert launch["context"]["instructions"] == "state agent fixture"
+assert launch["launch"]["briefing_revision"] == 1
+assert launch["context"]["instructions"] == expected_briefing + "\n\nstate agent fixture"
+assert launch["context"]["prompts"][0]["source"] == {
+    "builtin": "run_briefing",
+    "revision": 1,
+    "scope": {"scope": "global"},
+    "position": 0,
+}
 assert launch["launch"]["workflow_revision"] == 2
 assert launch["launch"]["model"] == "local-command"
 assert launch["launch"]["harness"] == "fixture-python"
@@ -153,6 +168,7 @@ print(instruction["message"])
             "-c",
             harness,
             root.path().to_str().unwrap(),
+            expected_briefing.body(),
         ],
     };
     let runner = Process(

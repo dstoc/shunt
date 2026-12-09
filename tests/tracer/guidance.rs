@@ -17,6 +17,18 @@ fn post(route: &str, key: &str, body: &Value) -> RequestBuilder {
     http().post(route).bearer_auth(key).json(body)
 }
 
+fn expected_briefing(project: &str, workflow: &str, state: &str) -> String {
+    shunt::context::briefing::RunBriefing::render(
+        shunt::context::briefing::CURRENT_REVISION,
+        project,
+        workflow,
+        state,
+    )
+    .unwrap()
+    .body()
+    .to_string()
+}
+
 fn start_agent(url: &str, run: &str, key: &str, execution: Uuid) -> Response {
     post(
         &format!("{url}/v1/runs/{run}/start"),
@@ -129,11 +141,27 @@ fn frozen_guidance_and_live_journal_survive_transition_retries_and_offline_resto
         .unwrap();
     let launch = ok(launch_inputs(url, run, key, execution));
     assert_eq!(
-        launch["context"]["instructions"],
-        "base\n\nbroad\n\nstate one"
+        launch["launch"]["briefing_revision"],
+        shunt::context::briefing::CURRENT_REVISION
     );
     assert_eq!(
-        launch["context"]["prompts"][2]["source"]["item_id"],
+        launch["context"]["instructions"],
+        format!(
+            "{}\n\nbase\n\nbroad\n\nstate one",
+            expected_briefing("default", "Starter", "Implement")
+        )
+    );
+    assert_eq!(
+        launch["context"]["prompts"][0]["source"],
+        json!({
+            "builtin": "run_briefing",
+            "revision": shunt::context::briefing::CURRENT_REVISION,
+            "scope": {"scope": "global"},
+            "position": 0,
+        })
+    );
+    assert_eq!(
+        launch["context"]["prompts"][3]["source"]["item_id"],
         json!(scoped)
     );
     let claim = claim_fixture(url, run, key, execution);
@@ -434,7 +462,17 @@ fn expired_agent_cannot_read_its_former_live_journal() {
 fn required_text_holds_then_releases_after_prompt_retirement() {
     let (_root, _server, instance) = named_fixture();
     let state = shunt::workflow::WorkflowStateId::IMPLEMENT;
-    let exact = "é".repeat(4096);
+    let briefing = expected_briefing("default", "Starter", "Implement");
+    let remaining = shunt::context::DEFAULT_MAX_INSTRUCTION_BYTES - briefing.len() - 2;
+    let exact = format!(
+        "{}{}",
+        "é".repeat(remaining / 2),
+        if remaining % 2 == 1 { "a" } else { "" }
+    );
+    assert_eq!(
+        briefing.len() + 2 + exact.len(),
+        shunt::context::DEFAULT_MAX_INSTRUCTION_BYTES
+    );
     let broad = Uuid::new_v4();
     put_named_prompt(&instance, broad, 0, None, 0, &exact);
     let excess = Uuid::new_v4();
@@ -462,8 +500,23 @@ fn required_text_holds_then_releases_after_prompt_retirement() {
         .error_for_status()
         .unwrap();
     let launch = ok(launch_inputs(url, run, key, execution));
-    assert_eq!(launch["context"]["instructions"], exact);
-    assert_eq!(launch["context"]["prompts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        launch["context"]["instructions"],
+        format!("{briefing}\n\n{exact}")
+    );
+    assert_eq!(
+        launch["context"]["instructions"].as_str().unwrap().len(),
+        shunt::context::DEFAULT_MAX_INSTRUCTION_BYTES
+    );
+    assert_eq!(launch["context"]["prompts"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        launch["context"]["prompts"][0]["source"]["builtin"],
+        "run_briefing"
+    );
+    assert_eq!(
+        launch["context"]["prompts"][1]["source"]["item_id"],
+        json!(broad)
+    );
     assert!(
         launch["activity_cutoff"].as_i64().unwrap()
             >= retirement["activity_sequence"].as_i64().unwrap()
@@ -629,9 +682,10 @@ destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fix
         .error_for_status()
         .unwrap();
     let first_launch = ok(launch_inputs(url, run, key, execution));
+    let imported_briefing = expected_briefing("default", "Imported guidance", "Implement");
     assert_eq!(
         first_launch["context"]["instructions"],
-        "base\n\nshared context\n\nimported A"
+        format!("{imported_briefing}\n\nbase\n\nshared context\n\nimported A")
     );
     claim_fixture(url, run, key, execution);
     let journal = format!("{url}/v1/agents/{run}/journal");
@@ -711,7 +765,7 @@ destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fix
     assert!(second_launch["activity_cutoff"].as_i64().unwrap() >= cutoff);
     assert_eq!(
         second_launch["context"]["instructions"],
-        "base\n\nshared context\n\nimported B"
+        format!("{imported_briefing}\n\nbase\n\nshared context\n\nimported B")
     );
     assert_eq!(
         instance.history(run)["launch_context"],
@@ -754,7 +808,10 @@ destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fix
     ));
     assert_eq!(
         starter_launch["context"]["instructions"],
-        "base\n\nshared context\n\nstarter only"
+        format!(
+            "{}\n\nbase\n\nshared context\n\nstarter only",
+            expected_briefing("default", "Starter", "Implement")
+        )
     );
     assert_eq!(
         ok(get(
@@ -1111,7 +1168,13 @@ fn first_admission_rejects_a_registration_from_an_old_workflow_revision() {
     assert_eq!(inputs["launch"]["workflow_revision"], edited["revision"]);
     assert_eq!(inputs["context"]["state_id"], state.as_str());
     assert!(inputs["activity_cutoff"].as_i64().unwrap() >= context_b);
-    assert_eq!(inputs["context"]["instructions"], "context B");
+    assert_eq!(
+        inputs["context"]["instructions"],
+        format!(
+            "{}\n\ncontext B",
+            expected_briefing("default", "Starter", "Build")
+        )
+    );
     drop(stream);
     stop_server(server);
     let db = Connection::open(instance.database()).unwrap();

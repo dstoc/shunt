@@ -1843,4 +1843,93 @@ mod tests {
         assert_eq!(sorted.files[0].path, "a.txt");
         assert_eq!(sorted.files[1].path, "b.txt");
     }
+
+    #[test]
+    fn builtin_briefing_orders_at_global_position_zero_after_negative_and_before_tied_zero() {
+        let state_id = Uuid::from_u128(1);
+        let items = [
+            (source(1, 1, ContextScope::Global, -1), "before briefing"),
+            (source(2, 1, ContextScope::Global, 0), "tied at zero"),
+            (
+                source(
+                    3,
+                    1,
+                    ContextScope::Project {
+                        project_id: "default".into(),
+                    },
+                    -10,
+                ),
+                "project negative",
+            ),
+        ];
+        let metadata: Vec<_> = items
+            .iter()
+            .map(|(src, body)| ContextItemMetadata {
+                name: (*body).into(),
+                source: src.clone(),
+                kind: ContextKind::Prompt,
+                required: true,
+                content_bytes: body.len(),
+                payload_bytes: body.len(),
+            })
+            .collect();
+        let payloads: BTreeMap<_, _> = items
+            .iter()
+            .map(|(src, body)| {
+                (
+                    (src.item_id, src.revision),
+                    ContextPayload::Prompt(PromptSpec {
+                        body: (*body).into(),
+                        required: true,
+                    }),
+                )
+            })
+            .collect();
+        let briefing = RunBriefing::render(
+            briefing::CURRENT_REVISION,
+            "default",
+            "Starter",
+            "Implement",
+        )
+        .unwrap();
+        let expected_body = briefing.body().to_string();
+        let bounds = LaunchBounds::default();
+        let ContextPlanOutcome::Planned(plan) =
+            plan_context_resolution("default", state_id, 7, &metadata, Some(briefing), &bounds)
+                .unwrap()
+        else {
+            panic!("expected planned context");
+        };
+        let LaunchContextOutcome::Resolved(resolved) =
+            assemble_resolved_context("default", state_id, 7, plan, &payloads, &bounds).unwrap()
+        else {
+            panic!("expected resolved context");
+        };
+        assert_eq!(
+            resolved.instructions,
+            format!("before briefing\n\n{expected_body}\n\ntied at zero\n\nproject negative")
+        );
+        assert_eq!(resolved.prompts.len(), 4);
+        assert!(matches!(
+            &resolved.prompts[0].source,
+            PromptSource::Item(src) if src.item_id == Uuid::from_u128(1)
+        ));
+        assert_eq!(
+            resolved.prompts[1].source,
+            PromptSource::Builtin {
+                builtin: briefing::BuiltinPrompt::RunBriefing,
+                revision: briefing::CURRENT_REVISION,
+                scope: ContextScope::Global,
+                position: 0,
+            }
+        );
+        assert!(matches!(
+            &resolved.prompts[2].source,
+            PromptSource::Item(src) if src.item_id == Uuid::from_u128(2)
+        ));
+        assert!(matches!(
+            &resolved.prompts[3].source,
+            PromptSource::Item(src) if src.item_id == Uuid::from_u128(3)
+        ));
+    }
 }
