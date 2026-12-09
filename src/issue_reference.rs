@@ -267,3 +267,74 @@ impl ConfiguredProject<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_qualified_unqualified_and_uuid_references_and_rejects_invalid() {
+        let id = Uuid::new_v4();
+        assert!(matches!(
+            id.to_string().parse::<IssueReference>().unwrap(),
+            IssueReference::Id(parsed) if parsed == id
+        ));
+        // 32-digit numeric string is parsed as UUID, not issue number.
+        let numeric_uuid = "00000000000040008000000000000042";
+        assert!(matches!(
+            numeric_uuid.parse::<IssueReference>().unwrap(),
+            IssueReference::Id(_)
+        ));
+        assert!(matches!(
+            "42".parse::<IssueReference>().unwrap(),
+            IssueReference::Number {
+                project: None,
+                number: 42
+            }
+        ));
+        assert!(matches!(
+            "ops/7".parse::<IssueReference>().unwrap(),
+            IssueReference::Number { project: Some(ref p), number: 7 } if p == "ops"
+        ));
+        assert!(matches!(
+            "work/ops/7".parse::<IssueReference>().unwrap(),
+            IssueReference::Number { project: Some(ref p), number: 7 } if p == "work/ops"
+        ));
+
+        for invalid in [
+            "",
+            "0",
+            "-1",
+            "99999999999999999999999999999",
+            "a/b/c/1",
+            "../ops/1",
+            "ops/0",
+            "ops/abc",
+        ] {
+            assert!(
+                invalid.parse::<IssueReference>().is_err(),
+                "accepted invalid reference {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_issue_scope_rejects_cross_instance_and_mismatched_selectors() {
+        let mut scope = RunIssueScope::default();
+        let first: IssueReference = "work/ops/1".parse().unwrap();
+        let (num, proj) = scope
+            .operand_with_selector(&first, Some("work/ops"))
+            .unwrap();
+        assert_eq!((num.as_str(), proj), ("1", Some("ops")));
+
+        let mismatch: IssueReference = "work/other/2".parse().unwrap();
+        assert!(
+            scope
+                .operand_with_selector(&mismatch, Some("work/ops"))
+                .is_err()
+        );
+
+        let foreign: IssueReference = "lab/ops/3".parse().unwrap();
+        assert!(scope.operand(&foreign).is_err());
+    }
+}

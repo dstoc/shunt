@@ -59,3 +59,48 @@ fn cipher(seed: &hmac::Key, salt: &[u8]) -> LessSafeKey {
         .expect("HMAC-SHA256 produces a 32-byte AEAD key");
     LessSafeKey::new(key)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seal_and_open_enforce_scope_seed_version_and_integrity() {
+        let seed_a = hmac::Key::new(hmac::HMAC_SHA256, &[0x11; 32]);
+        let seed_b = hmac::Key::new(hmac::HMAC_SHA256, &[0x22; 32]);
+        let record = [1u8, 2, 3, 4, 5, 6, 7, 8];
+
+        let first = seal(&seed_a, b"project:ops", record).unwrap();
+        let second = seal(&seed_a, b"project:ops", record).unwrap();
+        assert_eq!(first.len(), encoded_len::<8>());
+        assert_ne!(first, second, "fresh salt/nonce must randomize ciphertext");
+        assert_eq!(open::<8>(&seed_a, b"project:ops", &first), Some(record));
+
+        // Cross-scope AAD and cross-seed isolation.
+        assert_eq!(open::<8>(&seed_a, b"project:other", &first), None);
+        assert_eq!(open::<8>(&seed_b, b"project:ops", &first), None);
+
+        // Tampered ciphertext/tag, wrong version byte, and wrong length/base64.
+        let mut raw = URL_SAFE_NO_PAD.decode(&first).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        assert_eq!(
+            open::<8>(&seed_a, b"project:ops", &URL_SAFE_NO_PAD.encode(&raw)),
+            None
+        );
+        raw[last] ^= 0x01;
+        raw[0] = VERSION + 1;
+        assert_eq!(
+            open::<8>(&seed_a, b"project:ops", &URL_SAFE_NO_PAD.encode(&raw)),
+            None
+        );
+        assert_eq!(
+            open::<8>(&seed_a, b"project:ops", &first[..first.len() - 1]),
+            None
+        );
+        assert_eq!(
+            open::<8>(&seed_a, b"project:ops", &"!".repeat(first.len())),
+            None
+        );
+    }
+}

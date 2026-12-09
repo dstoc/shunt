@@ -268,3 +268,70 @@ fn git_text_until<const N: usize>(
     ensure!(text.len() <= 8192, "Git lookup output exceeded its limit");
     Ok(text.trim().to_owned())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn local_repository_rejects_relative_paths_subdirs_bad_refs_and_non_commits() {
+        // Relative paths are rejected before invoking git.
+        assert!(Repository::local(PathBuf::from("relative/repo"), "HEAD".into()).is_err());
+        assert!(Repository::local_context(PathBuf::from("relative/repo"), "HEAD".into()).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        let sub = repo.join("nested");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("file.txt"), "hello\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "initial"]);
+
+        // Subdirectory inside a repo is rejected by local_context (requires repo root).
+        let err = Repository::local_context(sub, "HEAD".into()).err().unwrap();
+        assert!(err.to_string().contains("repository root"), "{err}");
+
+        // Option-injection and invalid ref names are rejected.
+        for bad_ref in ["--upload-pack=evil", "../escape", "bad..ref", ""] {
+            assert!(
+                Repository::local_context(repo.clone(), bad_ref.into()).is_err(),
+                "accepted bad ref {bad_ref:?}"
+            );
+        }
+
+        // Non-commit object IDs (tree hash) are rejected.
+        let tree_id = git(&repo, &["rev-parse", "HEAD^{tree}"]);
+        let err = Repository::local_context(repo.clone(), tree_id)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("not a commit"), "{err}");
+
+        // Valid HEAD resolves and passes valid_frozen_commit; uppercase commit fails.
+        let mut resolved = Repository::local_context(repo, "HEAD".into()).unwrap();
+        assert!(resolved.valid_frozen_commit());
+        resolved.commit = resolved.commit.to_ascii_uppercase();
+        assert!(!resolved.valid_frozen_commit());
+    }
+}
