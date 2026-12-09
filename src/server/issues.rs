@@ -254,6 +254,7 @@ impl From<AgentListQuery> for IssueList {
     fn from(query: AgentListQuery) -> Self {
         Self {
             claimed: query.claimed,
+            pending_proposals: false,
             number: query.number,
             search: query.search,
             state: query.state,

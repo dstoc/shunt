@@ -184,6 +184,15 @@ fn scoped_shared_reads_are_independent_and_use_current_grants() {
     update(&instance, selected(&["ops"], &["read-issues"]));
     assert_eq!(get(&instance, &integration, "/v1/projects").status(), 403);
     assert_eq!(get(&instance, &integration, &member).status(), 403);
+    assert_eq!(
+        get(
+            &instance,
+            &integration,
+            "/v1/projects/ops/issues?pending_proposals=true"
+        )
+        .status(),
+        403
+    );
     let listing = success(cli(&integration).args(["issue", "list", "--json"]));
     assert_eq!(listing["items"].as_array().unwrap().len(), 1);
     let issue = success(cli(&integration).args(["issue", "show", "1"]));

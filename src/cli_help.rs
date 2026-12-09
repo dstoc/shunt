@@ -21,7 +21,7 @@ use crate::{
     server::{AgentCommentPage, activity::Frame as WatchFrame},
     store::{
         IssueRunHistory, IssueUsage, OwnerIssueDetail,
-        agent_controls::ActiveAgentRun,
+        agent_controls::{ActiveAgentRun, SettledAgentPage},
         agent_work::Candidate,
         agents::{ActionReceipt, AgentHistory},
         context::{ContextItemRecord, ContextRevisionReceipt, owner::ContextPage},
@@ -509,6 +509,11 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             "JSON Output\nThe state entry fields are null if the issue has no entry.",
             None,
         ),
+        ("queue", Integration) => typed_help::<shunt_api::routed::RoutedQueue>(
+            command.about("List currently routed issues for the selected project and exit."),
+            "JSON Output\nUse shunt --project INSTANCE/PROJECT issue queue. An empty queue has an empty issues array.",
+            None,
+        ),
         ("watch", Owner) => command.mut_arg("queue", |arg| arg.hide(true)).mut_arg("changes", |arg| arg.hide(true)).after_long_help(format!(
             "JSON Output\nOne object per line. Only issue frames are emitted; queue variants do not apply. A snapshot has a null issue when its state does not match. Save checkpoint.through for --after.\n\n{}",
             json_types::<WatchFrame<'static>>(None),
@@ -648,7 +653,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                 let verb = verb.hide(!visible);
                 match (kind, verb.get_name()) {
                     (Integration, "list") => typed_help::<SharedRunPage>(
-                        verb.about("List runs in a project."),
+                        verb.about("List runs in a project.").mut_arg("settled", |arg| arg.hide(true)),
                         "JSON Output\nUse next_cursor to continue the same project list.", None,
                     ),
                     (Integration, "history") => typed_help::<SharedRunDetail>(verb, "JSON Output", None),
@@ -657,10 +662,9 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                         "JSON Output\nRecorded settlement usage includes the raw reporter payload.",
                         None,
                     ),
-                    (Owner, "list") => typed_help::<Vec<ActiveAgentRun>>(
-                        verb.mut_arg("cursor", |arg| arg.hide(true)),
-                        "JSON Output\nIncludes assigned runs, running agents, and runs awaiting verified stop.",
-                        Some("ActiveAgentRuns"),
+                    (Owner, "list") => with_json_help(
+                        verb.about("List occupied agent slots, or settled runs on your own runners."),
+                        format!("JSON Output\nBy default: assigned, running, or awaiting a verified stop.\n{}\nWith --settled: newest released slots first. Continue with --cursor.\n{}", json_types::<Vec<ActiveAgentRun>>(Some("ActiveAgentRuns")), json_types::<SettledAgentPage>(None)),
                     ),
                     _ => verb,
                 }
@@ -703,7 +707,8 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                     "label" | "comment-history" => matches!(kind, Owner | Integration),
                     "block" | "unblock" | "duplicate" => matches!(kind, Owner | Run | Integration),
                     "park" | "resume" => matches!(kind, Owner | Integration),
-                    "handoff" | "queue" | "claim" => kind == Run,
+                    "queue" => matches!(kind, Run | Integration),
+                    "handoff" | "claim" => kind == Run,
                     "watch" => matches!(kind, Owner | Run | Integration),
                     "actions" => matches!(kind, Owner | Run | Integration),
                     "transition" => matches!(kind, Owner | Run | Integration),
@@ -724,6 +729,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
             })
             .mut_subcommand("list", |sub| {
                 sub.mut_arg("claimed", |arg| arg.hide(kind != Run))
+                    .mut_arg("pending_proposals", |arg| arg.hide(kind != Owner))
             })
             .mut_subcommand("show", |sub| {
                 sub.mut_arg("run", |arg| arg.hide(kind != Owner))
@@ -964,6 +970,8 @@ mod tests {
                 && !run_issue.contains(&"move".into())
                 && !run_issue.contains(&"approve".into())
         );
+
+        assert!(visible_subs(Kind::Integration, &["issue"]).contains(&"queue".into()));
 
         let owner_issue = visible_subs(Kind::Owner, &["issue"]);
         assert!(
