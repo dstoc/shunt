@@ -6,9 +6,9 @@ The `shunt` binary is both the human CLI and the server, runner daemon, and exec
 
 Run `shunt --help` or `shunt <command> --help` for exact flags and JSON schemas:
 
-- **Key-aware help**: When `SHUNT_API_KEY` is set, `--help` adapts to that key's type (direct-user, integration, runner, or agent run) and shows the commands relevant to that caller.
+- **Key-aware help**: When you supply an API key directly or from a file, `--help` adapts to its type (direct-user, integration, runner, or agent run) and shows the commands relevant to that caller.
 - **Typed JSON output**: Commands that emit JSON document their exact output shape in `--help` using TypeScript-style type definitions.
-- **Offline client check**: Run `shunt config` (or `shunt config --json`) to inspect the active `SHUNT_SERVER` origin and whether `SHUNT_API_KEY` is set—without making any network request.
+- **Offline client check**: Run `shunt config` (or `shunt config --json`) to inspect the active `SHUNT_SERVER` origin and whether an API key is configured, without making a network request.
 
 ## Reference formats
 
@@ -43,9 +43,21 @@ In an agent run, the temporary run key already identifies the run's instance and
 | --- | --- | --- |
 | `SHUNT_SERVER` | CLI, runner | Loopback HTTP origin of the Shunt server (for example, `http://127.0.0.1:3000`). |
 | `SHUNT_API_KEY` | CLI, runner, executor | Typed bearer credential (direct-user, integration, runner, or agent run key). |
+| `SHUNT_API_KEY_FILE` | CLI, runner, executor | Read the bearer credential from this file instead of `SHUNT_API_KEY`. |
 | `SHUNT_INSTANCE` | CLI | Default instance ID (overridden by `--instance`). |
 | `SHUNT_PROJECT` | CLI | Default project as `INSTANCE/PROJECT` (overridden by `--project` or a qualified issue reference). |
-| `SHUNT_SERVER_SEED` | `serve`, `instance init/create/backup/verify/restore` | Private hex seed authenticating deployment digests and cursors. Keep identical across restarts. |
+| `SHUNT_SERVER_SEED` | `serve`, `instance init/create/backup/verify/restore` | Private hex seed authenticating deployment digests and cursors. Keep identical across restarts and restores. |
+| `SHUNT_SERVER_SEED_FILE` | Same server and instance commands | Read the deployment seed from this file instead of `SHUNT_SERVER_SEED`. |
+
+Use either the literal variable or its `_FILE` variant, never both. The path
+must resolve to a readable regular file on the host or inside the container
+that runs `shunt`. Put only the credential on one line. The file may end in
+LF or CRLF and must be at most 4 KiB, including that line ending. Limit who
+can read the file. If both forms are set, or the file is missing, empty, or
+invalid, Shunt reports an error instead of falling back.
+
+See [Run the server with rootless Podman](../guides/container.md) for a
+mounted-secret example.
 
 ### Runner wrapper and harness environment
 
@@ -84,4 +96,4 @@ Set automatically by Shunt when launching an executor wrapper or harness command
 | `shunt integration` | Register/show/rotate/revoke integration keys and show/set/revoke grants. | [Integrations](../guides/integrations.md) |
 | `shunt usage export` | Export settled run usage records for a project and Unix time window (`--since`, `--until`, `--cursor`). | [Runner activity](../guides/runner-activity.md#export-run-usage) |
 | `shunt restore` | Inspect a restored instance's dispatch hold (`status`) and release it after fencing (`activate`). | [Backup and restore](../guides/backup-and-restore.md) |
-| `shunt config` | Print local client configuration (`SHUNT_SERVER` and `SHUNT_API_KEY` status) offline. | This page |
+| `shunt config` | Print local client configuration (server origin and credential status) offline. | This page |
