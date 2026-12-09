@@ -1,5 +1,7 @@
 //! Explicit metadata allowlist. Never return manifests, paths or artifact bytes.
+mod attach;
 use super::{Api, Method, Result, Value, ensure, json, parse, schema, tool};
+pub(crate) use attach::large_frame_limit;
 use serde::{Deserialize, Serialize};
 use shunt_api::artifacts::{NamePage, Version, valid_artifact_name};
 
@@ -8,7 +10,7 @@ const SHOW: &str = "show_issue_artifact";
 const HISTORY: &str = "list_issue_artifact_versions";
 
 pub(crate) fn recognized(name: &str) -> bool {
-    matches!(name, LIST | SHOW | HISTORY)
+    matches!(name, LIST | SHOW | HISTORY | attach::TOOL)
 }
 
 #[derive(Deserialize)]
@@ -46,8 +48,9 @@ struct VersionMetadataPage {
 }
 
 impl Api {
-    pub(super) async fn artifact_read(&self, name: &str, arguments: Value) -> Result<Value> {
+    pub(super) async fn artifact_tool(&self, name: &str, arguments: Value) -> Result<Value> {
         match name {
+            attach::TOOL => self.attach_inline(arguments).await,
             LIST => {
                 let List {
                     project,
@@ -108,12 +111,13 @@ impl Api {
     }
 }
 
-pub(super) fn tools() -> [Value; 3] {
+pub(super) fn tools() -> [Value; 4] {
     let project =
         json!({"type":"string","description":"Project ID in this connection's instance."});
     let issue = json!({"type":"string","description":"Issue number as a string, or issue UUID."});
     let name = json!({"type":"string","description":"Exact, case-sensitive artifact name.","minLength":1,"maxLength":128});
     [
+        attach::tool_definition(),
         tool(
             LIST,
             "List attached artifact names and current version metadata. Requires read-artifacts.",

@@ -1306,9 +1306,11 @@ dependencies = [
 name = "shunt-api"
 version = "0.4.1"
 dependencies = [
+ "mime",
  "serde",
  "serde_json",
  "ts-rs",
+ "url",
  "uuid",
 ]
 

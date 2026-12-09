@@ -108,6 +108,7 @@ async fn handle(State(s): State<Service>, headers: HeaderMap, request: Request) 
         frame["params"]["name"].as_str().and_then(|name| {
             api::config::large_frame_limit(name)
                 .or_else(|| api::knowledge::large_frame_limit(name))
+                .or_else(|| api::artifacts::large_frame_limit(name))
                 .or_else(|| api::triage::large_frame_limit(name))
         })
     } else {

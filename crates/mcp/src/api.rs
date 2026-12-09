@@ -389,7 +389,7 @@ impl Api {
             _ if lifecycle::recognized(name) => self.lifecycle_call(name, arguments).await,
             _ if relations::recognized(name) => self.relation_call(name, arguments).await,
             _ if triage::recognized(name) => self.triage_call(name, arguments).await,
-            _ if artifacts::recognized(name) => self.artifact_read(name, arguments).await,
+            _ if artifacts::recognized(name) => self.artifact_tool(name, arguments).await,
             _ if knowledge::recognized(name) => self.knowledge_call(name, arguments).await,
             _ if runs::recognized(name) => self.run_read(name, arguments).await,
             _ => self.config_call(name, arguments).await,

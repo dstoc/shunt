@@ -120,3 +120,143 @@ async fn artifact_tools_perform_one_metadata_get_and_omit_all_payload_fields() {
     );
     task.abort();
 }
+
+#[tokio::test]
+async fn attach_inline_uses_one_raw_scoped_request_or_zero_for_invalid_inputs() {
+    use ring::digest::{SHA256, digest};
+    use shunt_api::artifacts::Upload;
+    const RID: &str = "a2bb73c0-cae0-40ed-b2ba-ea5e5d8214d7";
+    const VID: &str = "b10aef2c-dfc1-416e-8d52-4eb5ae00aaff";
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let captured = hits.clone();
+    let upstream=Router::new().fallback(move |req: Request<Body>| {
+        let captured=captured.clone();
+        async move {
+            let (parts, body)=req.into_parts();
+            assert_eq!(parts.method, axum::http::Method::POST);
+            assert_eq!(parts.uri.path(),"/instances/work/v1/projects/ops/issues/23/artifacts");
+            assert_eq!(parts.headers["authorization"], "Bearer sk-she-for-test");
+            let axum::extract::Query(q)=axum::extract::Query::<Upload>::try_from_uri(&parts.uri).unwrap();
+            let bytes=to_bytes(body,65536).await.unwrap();
+            assert_eq!(q.request_id.to_string(),RID);
+            assert_eq!(q.base_version,9);
+            assert_eq!(q.sha256,hex::encode(digest(&SHA256,&bytes)));
+            assert!(q.project.is_none());
+            captured.lock().unwrap().push((q.kind.as_str(),q.content_type,bytes));
+            let result = match q.name.as_str(){
+                "conflict" => (StatusCode::CONFLICT,json!({"message":"PRIVATE upstream"})),
+                "malformed" => (StatusCode::OK,json!({"version_id":"PRIVATE upstream","version":1,"issue_version":11})),
+                "server" => (StatusCode::INTERNAL_SERVER_ERROR,json!({"message":"PRIVATE upstream"})),
+                _ => (StatusCode::OK,json!({"version_id":VID,"version":1,"issue_version":10,"extra":"PRIVATE upstream"}))
+            };
+            (result.0,Json(result.1))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let api = Api::new(&format!("http://{addr}"), "work", "sk-she-for-test".into()).unwrap();
+    let events = Events::open(
+        &temp.path().join("events.sqlite"),
+        "https://callback.example",
+        api.clone(),
+    )
+    .unwrap();
+    let host = "127.0.0.1:8432";
+    let app = router(host.parse().unwrap(), api, Arc::new(events));
+    let args = |name: &str, artifact: Value| json!({"project":"ops","issue":"23","name":name,"request_id":RID,"base_version":9,"artifact":artifact});
+    let call = |tool: &'static str, args: Value| {
+        frame(
+            &app,
+            "tools/call",
+            json!({"name":tool,"arguments":args}),
+            true,
+            host,
+            None,
+        )
+    };
+    const TOOL: &str = "attach_issue_artifact";
+    for invalid in [
+        json!({"kind":"text","text":"a".repeat(65537)}),
+        json!({"kind":"text","text":"a","content_type":"foo/*"}),
+        json!({"kind":"file","path":"/none"}),
+        json!({"kind":"folder","files":[]}),
+        json!({"kind":"link","url":"https://u@example.test/"}),
+        json!({"kind":"link","url":"https:/example.test/"}),
+        json!({"kind":"pull_request","url":"http://example.test/"}),
+        json!({"kind":"link","url":"https://example.test/","content_type":"text/plain"}),
+    ] {
+        assert_eq!(
+            call(TOOL, args("proof", invalid)).await.1["result"]["isError"],
+            true
+        );
+    }
+    let oversized = args("proof", json!({"kind":"text","text":"x".repeat(35000)}));
+    assert_eq!(
+        call("show_issue_artifact", oversized).await.0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let mut cross = args("proof", json!({"kind":"text","text":"ok"}));
+    cross["project"] = json!("work/ops");
+    assert_eq!(call(TOOL, cross).await.1["result"]["isError"], true);
+    assert!(hits.lock().unwrap().is_empty());
+
+    let max = "\0".repeat(65536);
+    for (input, kind, raw, mime) in [
+        (
+            json!({"kind":"text","text":max,"content_type":"text/markdown"}),
+            "text",
+            max.as_str(),
+            Some("text/markdown"),
+        ),
+        (json!({"kind":"text","text":""}), "text", "", None),
+        (
+            json!({"kind":"link","url":"http://example.test/a?x=%2f"}),
+            "link",
+            "http://example.test/a?x=%2f",
+            None,
+        ),
+        (
+            json!({"kind":"pull_request","url":"https://example.test/pr/2"}),
+            "pull_request",
+            "https://example.test/pr/2",
+            None,
+        ),
+    ] {
+        let (status, v) = call(TOOL, args("proof & notes", input)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            v["result"]["structuredContent"],
+            json!({"version_id":VID,"version":1,"issue_version":10}),
+            "{v}"
+        );
+        assert!(!v.to_string().contains("PRIVATE"));
+        let history = hits.lock().unwrap();
+        let h = history.last().unwrap();
+        assert_eq!(
+            (h.0, h.1.as_deref(), h.2.as_ref()),
+            (kind, mime, raw.as_bytes())
+        );
+    }
+    for (name, expected) in [
+        ("conflict", "409"),
+        ("server", "outcome unknown"),
+        ("malformed", "outcome unknown"),
+    ] {
+        let v = call(TOOL, args(name, json!({"kind":"text","text":"proof"})))
+            .await
+            .1;
+        assert_eq!(v["result"]["isError"], true);
+        assert!(
+            v["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(expected)
+        );
+        assert!(!v.to_string().contains("PRIVATE"));
+    }
+    assert_eq!(hits.lock().unwrap().len(), 7); // Never preflight, fetch submitted URLs or retry.
+    server.abort();
+}

@@ -381,7 +381,7 @@ async fn qualified_loopback_snapshot_resume_scope_and_restore() -> anyhow::Resul
 
 #[tokio::test]
 async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> anyhow::Result<()> {
-    use crate::artifacts::Upload;
+    use crate::artifacts::{CheckUpload, Upload};
     use ring::digest::{SHA256, digest};
     use shunt::{
         workflow::{WORKFLOW_REVISION, WorkflowStateId},
