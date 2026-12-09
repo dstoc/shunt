@@ -67,6 +67,31 @@ Run history does not include usage, and usage does not include run status or
 claim outcomes. Neither exposes logs, runner identities, launch inputs, raw
 provider reports, or billing.
 
+## Context and journals
+
+- `list_project_context` and `show_project_context` require `read-context` or
+  `manage-context` in the named project. They include project-state items but
+  exclude shared items.
+- `list_shared_context` and `show_shared_context` require
+  `read-shared-context`. They include only instance and shared-state items
+  and work with a no-projects grant. They do not accept a project.
+- `show_journal` and `list_journal_versions` require `read-journals` or
+  `manage-journals` in the named project. Supply a known workflow state UUID.
+  Omit `version` for the current journal. The version list contains metadata,
+  not journal bodies.
+
+Context lists contain metadata, including deleted items. Use the item's UUID
+with a show tool to retrieve its contents. A deleted revision has a null
+payload; pass a retained `revision` to retrieve earlier contents. Every
+revision is visible only in its own scope. For either context list or the
+journal version list, pass `next_cursor` as `cursor` to continue with the
+same scope. Each call returns one page of up to 32 records.
+
+These tools only read stored data. They do not execute prompts, skill files,
+or journal text. Context item details can include full skill files,
+repository references, and plain environment values. Use those values only
+for non-secret settings; the adapter does not redact selected content.
+
 ## Instance configuration
 
 A dedicated administration connection can manage configuration without access to
