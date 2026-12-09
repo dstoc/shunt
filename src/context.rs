@@ -746,11 +746,7 @@ pub fn plan_context_resolution(
         .iter()
         .filter(|candidate| candidate.source.scope.matches(project_id, state_id))
         .collect();
-    if ordered
-        .len()
-        .saturating_add(usize::from(briefing.is_some()))
-        > bounds.max_matched_candidates
-    {
+    if ordered.len() > bounds.max_matched_candidates {
         return Ok(ContextPlanOutcome::Held(
             LaunchContextHold::LaunchInputExceedsBound {
                 detail: "matching context items exceed launch candidate limit".into(),
@@ -1842,6 +1838,41 @@ mod tests {
         };
         assert_eq!(sorted.files[0].path, "a.txt");
         assert_eq!(sorted.files[1].path, "b.txt");
+    }
+
+    #[test]
+    fn builtin_briefing_does_not_count_as_a_stored_candidate() {
+        let state_id = Uuid::from_u128(1);
+        let bounds = LaunchBounds::default();
+        let metadata: Vec<_> = (1..=bounds.max_matched_candidates)
+            .map(|id| ContextItemMetadata {
+                name: format!("prompt-{id}"),
+                source: source(id as u128, 1, ContextScope::Global, 0),
+                kind: ContextKind::Prompt,
+                required: false,
+                content_bytes: 1,
+                payload_bytes: 1,
+            })
+            .collect();
+        let briefing = RunBriefing::render(
+            briefing::CURRENT_REVISION,
+            "default",
+            "Starter",
+            "Implement",
+        )
+        .unwrap();
+
+        let ContextPlanOutcome::Planned(plan) =
+            plan_context_resolution("default", state_id, 7, &metadata, Some(briefing), &bounds)
+                .unwrap()
+        else {
+            panic!("the briefing must not count against the stored candidate limit");
+        };
+        assert_eq!(plan.included_prompts.len(), bounds.max_prompts - 1);
+        assert_eq!(
+            plan.omitted_prompts.len(),
+            metadata.len() - plan.included_prompts.len()
+        );
     }
 
     #[test]
