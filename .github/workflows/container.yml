@@ -5,6 +5,7 @@ on:
     paths:
       - Containerfile
       - scripts/build-container.sh
+      - scripts/verify-public-image.sh
       - scripts/container-smoke.sh
       - docs/guides/container.md
       - .github/workflows/container.yml
@@ -23,7 +24,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: Build without publishing and exercise a disposable server
+      - name: Build once and test persistence with rootless Podman
         run: |
-          bash scripts/build-container.sh shunt:smoke
-          bash scripts/container-smoke.sh shunt:smoke
+          bash scripts/build-container.sh localhost/shunt:smoke
+          bash scripts/container-smoke.sh localhost/shunt:smoke

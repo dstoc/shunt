@@ -1,4 +1,4 @@
-FROM ubuntu:24.04
+FROM docker.io/library/ubuntu:24.04
 
 # Package the same GNU/Linux binary as the release archive. Git resolves local
 # repository context; runners and model harnesses do not belong in this image.

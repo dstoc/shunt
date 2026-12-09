@@ -73,11 +73,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           umask 077
-          export DOCKER_CONFIG
-          DOCKER_CONFIG=$(mktemp -d)
-          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
-          printf '{"auths":{"ghcr.io":{}}}\n' > "$DOCKER_CONFIG/config.json"
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          auth=$(mktemp -d)
+          trap 'rm -rf -- "$auth"' EXIT
+          printf '%s' "$GH_TOKEN" | podman login --authfile "$auth/auth.json" \
+            ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
           # An OCI "not found" is distinct from denied, unavailable or an existing tag.
           token=$(curl -fsS --user "$GITHUB_ACTOR:$GH_TOKEN" --get \
@@ -93,8 +92,8 @@ jobs:
             echo "::error::Cannot establish that $IMAGE:$VERSION is absent (HTTP $status); will not push."
             exit 1
           fi
-          docker push "$IMAGE:$VERSION" | tee "$RUNNER_TEMP/push.log"
-          digest=$(sed -nE 's/^[^ ]+: digest: (sha256:[0-9a-f]{64}) size: [0-9]+$/\1/p' "$RUNNER_TEMP/push.log")
+          podman push --authfile "$auth/auth.json" --digestfile "$RUNNER_TEMP/pushed.digest" "$IMAGE:$VERSION"
+          digest=$(cat "$RUNNER_TEMP/pushed.digest")
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           printf '%s@%s\n' "$IMAGE" "$digest" > "$RUNNER_TEMP/image.txt"
 
@@ -110,13 +109,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # A first GHCR package may still be private. Leave the draft intact if so.
-          config=$(mktemp -d)
-          trap 'rm -rf -- "$config"' EXIT
-          printf '{"auths":{"ghcr.io":{}}}\n' > "$config/config.json"
-          pinned=$(cat "$RUNNER_TEMP/image.txt")
-          docker --config "$config" pull --platform linux/amd64 "$pinned"
-          docker image inspect "$pinned" | jq -e --arg sha "$SOURCE_SHA" --arg version "$VERSION" \
-            '.[0] | .Os == "linux" and .Architecture == "amd64" and
-             .Config.Labels["org.opencontainers.image.revision"] == $sha and
-             .Config.Labels["org.opencontainers.image.version"] == $version'
+          bash scripts/verify-public-image.sh "$(cat "$RUNNER_TEMP/image.txt")" "$SOURCE_SHA" "$VERSION"
           gh release edit "$TAG" --draft=false

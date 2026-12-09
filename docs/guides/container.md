@@ -1,93 +1,100 @@
-# Run the Shunt server in a container
+# Run the Shunt server with rootless Podman
 
-Download `image.txt` from the [Shunt release](https://github.com/dstoc/shunt/releases)
-you want to run. It contains a digest-pinned `ghcr.io/dstoc/shunt@sha256:…`
-reference for Linux x86-64. The same release provides the matching `shunt`
-CLI archive. These commands use Docker on Linux; run them on the server host.
+Download `image.txt` and the matching Linux x86-64 CLI archive from the
+[Shunt release](https://github.com/dstoc/shunt/releases) you want to run.
+Install the CLI on the host. `image.txt` contains the exact image digest.
+Run the following commands as the same **non-root user** on a Linux host with
+Podman, Bash, OpenSSL and jq. The image runs as UID/GID 10001; Podman manages
+the data volume in your user namespace.
 
 ## Initialize once
 
-Install the matching CLI on the host. Create a private directory for the
-owner key and the server seed. Keep a separate, secure backup of both.
+Choose a new secrets directory and a new volume for each deployment. This
+block stops if either name already exists. Back up the seed and owner key
+separately from the data volume; do not generate a new seed on restart.
 
 ```bash
-image=$(cat image.txt)
-docker pull --platform linux/amd64 "$image"
-umask 077
-mkdir -m 700 shunt-secrets
-openssl rand -hex 32 > shunt-secrets/server.seed
-fingerprint=$(shunt member key --key-file shunt-secrets/owner.key | jq -er .fingerprint)
+(
+  set -euo pipefail
+  umask 077
+  image=$(cat image.txt)
+  podman pull --platform linux/amd64 "$image"
+  mkdir -m 700 shunt-secrets
+  podman volume create shunt-data
+  openssl rand -hex 32 > shunt-secrets/server.seed
+  fingerprint=$(shunt member key --key-file shunt-secrets/owner.key | jq -er .fingerprint)
 
-docker volume create shunt-data
-export SHUNT_SERVER_SEED="$(cat shunt-secrets/server.seed)"
-docker run --rm --network none -e SHUNT_SERVER_SEED \
-  --mount type=volume,source=shunt-data,target=/var/lib/shunt \
-  "$image" instance init --deployment /var/lib/shunt/deployment \
-  --user owner --fingerprint "$fingerprint" --initial-instance work
+  SHUNT_SERVER_SEED="$(cat shunt-secrets/server.seed)" \
+    podman run --rm --network none --env SHUNT_SERVER_SEED \
+    --volume shunt-data:/var/lib/shunt "$image" instance init \
+    --deployment /var/lib/shunt/deployment --user owner \
+    --fingerprint "$fingerprint" --initial-instance work
+)
 ```
 
-Only the fingerprint of the owner key is needed for initialization. The key is for clients;
-do not mount it in the server. Supply the **same** seed whenever you open the
-deployment, including after replacing the container. It is not in the volume
-backup or the image. Restrict access to the container engine: its administrators
-can inspect the container environment.
+Only the fingerprint is needed for initialization. The owner key stays on
+the host. Supply the same seed whenever you open the deployment. Podman
+users with access to this container can inspect its configured environment.
 
-## Start, connect, and restart
+## Start and connect
 
 ```bash
-docker run -d --name shunt-server --network host -e SHUNT_SERVER_SEED \
-  --mount type=volume,source=shunt-data,target=/var/lib/shunt "$image"
-unset SHUNT_SERVER_SEED
+SHUNT_SERVER_SEED="$(cat shunt-secrets/server.seed)" \
+  podman run -d --name shunt-server --network host --env SHUNT_SERVER_SEED \
+  --volume shunt-data:/var/lib/shunt "$(cat image.txt)"
 curl --fail http://127.0.0.1:3000/readyz
 SHUNT_SERVER=http://127.0.0.1:3000 SHUNT_API_KEY="$(cat shunt-secrets/owner.key)" \
   shunt instance list
 ```
 
-The default command starts only the server and listens on `127.0.0.1:3000`.
-Shunt refuses a non-loopback listener. Linux host networking makes that
-loopback available to the host CLI; publishing a port from a bridge network
-does **not** expose the container's loopback. To change the port, append, for
-example, `serve --deployment /var/lib/shunt/deployment --listen 127.0.0.1:3010`.
+The server listens on `127.0.0.1:3000`. Host networking shares the Linux
+engine host’s loopback with the container. With **Podman Machine**, that host
+is the Linux VM, not your physical computer; use the CLI inside the VM for
+these instructions. Publishing a bridge port does not make a loopback-only
+listener reachable. To change the port, append, for example,
+`serve --deployment /var/lib/shunt/deployment --listen 127.0.0.1:3010`.
 
-`docker restart shunt-server` retains its configured seed and volume. To
-replace the container, stop it cleanly, remove only the container, then repeat
-the start command with the original seed and volume. Keep only one server on
-that volume. Use Shunt's [offline backup procedure](backup-and-restore.md);
-check the target version's database compatibility before upgrading. Do not
-delete the volume or initialize it again.
+`podman restart shunt-server` retains the seed and volume. To replace the
+container, run `podman stop shunt-server`, then `podman rm shunt-server`.
+Repeat the start command, not initialization. Keep only one server on the
+volume, and use Shunt’s [offline backup procedure](backup-and-restore.md)
+before upgrading. Check that the new version supports your database.
 
-Run [runners and executors](runners.md) separately. If you declare local
-repository context, the server must be able to read each Git repository at
-the **same absolute path** as its executor. For example, add
-`--mount type=bind,source=/srv/git/app,target=/srv/git/app,readonly` to the
-server start command. UID 10001 must be able to read the repo and Git must
-trust its ownership. Linked worktrees also need their backing Git directory
-at its original path. No repository mount is needed when no checkout is
-declared.
+Run [runners and executors](runners.md) separately. For local repository
+context, the server and executor must see each Git repository at the same
+absolute path. For example, add `--volume /srv/git/app:/srv/git/app:ro` to
+the server command. The image’s UID 10001 must have read access under the
+host’s user-namespace mapping, and Git must trust the repository’s ownership.
+Linked worktrees also need their backing Git directory at its original path.
+Runs without repository context need no repository mounts.
 
-## Release artifacts
+## Release and first-publish recovery
 
-Merging a Release Please release PR creates a source tag and draft release.
-The release job builds the locked binary for Linux x86-64, packages that
-binary in both the archive and the image, and checks that an initialized
-deployment survives replacing the container. It publishes only
-`ghcr.io/dstoc/shunt:X.Y.Z`, never `latest`, and attaches the digest as
-`image.txt` beside the CLI archive before publishing the draft.
+A release packages the same Linux x86-64 binary in the archive and the
+image. It pushes only `ghcr.io/dstoc/shunt:X.Y.Z` (no `latest`) and attaches
+`image.txt` beside the archive. Before publishing the draft, the job fetches
+the entire digest-pinned image **anonymously from GHCR** into an empty
+directory and verifies its platform, version and source revision.
 
-Give the release workflow package write access. A newly created GHCR package
-starts private. The workflow checks that the **exact digest** can be pulled
-without authentication and keeps the GitHub release in draft if it cannot.
-For the first release, the package administrator must make `shunt` public to
-distribute the image. The workflow does not change package visibility.
+Give the release workflow package-write access. A first GHCR package starts
+private. If anonymous verification is the only failure, the release stays
+in draft. After the package administrator makes it public, use Skopeo and
+rootless Podman to verify the existing artifacts; do not rebuild or push.
+Download the existing `image.txt` and matching archive from the draft. From
+a checkout of the release tag, run:
 
-If the only failure was the anonymous pull, leave the existing version and
-assets untouched. After confirming public visibility, download `image.txt`
-from the draft, pull that digest with a clean Docker configuration, and check
-its revision and version labels against the source tag. Then run
-`bash scripts/container-smoke.sh "$(cat image.txt)"` from that checkout.
-Publish the existing draft only after these checks and the CLI archive have
-been verified. For any other failure, inspect the job, draft and registry;
-do not push over a tag, replace an asset or move a source tag to retry.
-Keep the release workflow the only writer: the registry existence check
-does not serialize unrelated writers. Use the digest, not a tag, to pin a
-deployment.
+```bash
+(
+  set -euo pipefail
+  tag=$(git describe --exact-match --tags HEAD)
+  image=$(cat image.txt)
+  bash scripts/verify-public-image.sh "$image" "$(git rev-parse HEAD)" "${tag#v}"
+  podman pull --platform linux/amd64 "$image"
+  bash scripts/container-smoke.sh "$image"
+)
+```
+
+Verify the matching CLI archive before publishing the existing draft.
+For any other failure, inspect the job, draft and registry; do not overwrite
+a version tag, replace assets or move the source tag. Keep the release
+workflow the only writer of version tags.

@@ -36,6 +36,7 @@ Read the full principles in the [Shunt manifesto](manifesto.md).
 | --- | --- |
 | [Core concepts](docs/guides/concepts.md) | Resource hierarchy, key types, workflows, routing, consent, and glossary |
 | [Quickstart](docs/guides/quickstart.md) | Install `shunt`, initialize an instance, and run your first issue |
+| [Container installation](docs/guides/container.md) | Run the server with rootless Podman and preserve its deployment across restarts |
 | [Issues and workflows](docs/guides/issues-and-workflows.md) | Create, search, comment, label, link, transition, attach evidence, and edit workflows |
 | [Routing policies](docs/guides/routing.md) | Write Rego destination policies to route ready issues to agents, integrations, or people |
 | [Runners](docs/guides/runners.md) | Configure `runner.toml` profiles, slot limits, executor wrappers, and harness commands |

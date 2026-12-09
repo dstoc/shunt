@@ -12,7 +12,7 @@ version=$("$context/shunt" --version)
 version=${version#shunt }
 [[ -n "$version" && "$version" == "${2:-$version}" ]]
 # Only the built executable crosses the container build boundary.
-docker build --platform linux/amd64 --file Containerfile \
+podman build --platform linux/amd64 --file Containerfile \
   --label org.opencontainers.image.source=https://github.com/dstoc/shunt \
   --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
   --label "org.opencontainers.image.version=$version" --tag "$image" "$context"
