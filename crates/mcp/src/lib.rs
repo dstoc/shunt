@@ -31,6 +31,15 @@ pub async fn serve(config: Config, server: &str, instance: &str, key: String) ->
     )?);
     let app = transport::router(address, api, Arc::clone(&events));
     eprintln!("Shunt MCP listening on http://{address}/mcp");
+    let source = Arc::clone(&events);
+    let ingestion = async move {
+        loop {
+            source.ingest().await?;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
     let dispatcher = async move {
         loop {
             events.pump().await?;
@@ -41,6 +50,7 @@ pub async fn serve(config: Config, server: &str, instance: &str, key: String) ->
     };
     tokio::select! {
         result=axum::serve(listener,app).into_future()=>{result?;Ok(())}
+        result=ingestion=>{result.map_err(|_| anyhow::anyhow!("MCP event source stopped"))}
         result=dispatcher=>{result.map_err(|_| anyhow::anyhow!("MCP event dispatcher stopped"))}
     }
 }
