@@ -146,9 +146,16 @@ any project. The server checks the integration grant on every request.
   a conflict or uncertain write before deciding whether to make another change.
   Instance configuration tools do not accept a project, instance override, or key.
 
-Ordinary MCP requests retain their 32 KiB limit. Only a complete workflow
-or policy write may use a larger JSON-RPC envelope: the compact workflow JSON
-limit or the maximum JSON-escaped policy source, plus 1 KiB for the frame.
+Ordinary MCP requests retain their 32 KiB limit. These writes have larger,
+operation-specific JSON-RPC limits:
+- Workflow create and replace allow the compact workflow JSON limit plus 1 KiB.
+- Routing policy replacement and journal append or replacement allow the
+  maximum JSON-escaped source or text plus 1 KiB. The decoded limits are
+  16 KiB for policy source, 8 KiB for journal entries, and 64 KiB for full
+  journal bodies.
+- Project context create and replace allow the encoded context item limit
+  plus 1 KiB. A skill can contain up to 128 KiB of decoded paths and content
+  combined. Context deletion remains subject to the ordinary 32 KiB limit.
 
 ## Verify event delivery
 
