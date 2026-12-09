@@ -1,0 +1,182 @@
+use crate::{
+    api::{self, Api},
+    events::Events,
+};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use serde_json::{Value, json};
+use std::{net::SocketAddr, sync::Arc};
+use tokio::sync::Semaphore;
+const VERSION: &str = "2025-06-18";
+#[derive(Clone)]
+struct Service {
+    authority: String,
+    origin: String,
+    api: Api,
+    events: Arc<Events>,
+    slots: Arc<Semaphore>,
+}
+pub(super) fn router(addr: SocketAddr, api: Api, events: Arc<Events>) -> Router {
+    let authority = addr.to_string();
+    let s = Service {
+        origin: format!("http://{authority}"),
+        authority,
+        api,
+        events,
+        slots: Arc::new(Semaphore::new(32)),
+    };
+    Router::new()
+        .route("/mcp", post(handle))
+        .layer(DefaultBodyLimit::max(32 * 1024))
+        .layer(middleware::from_fn_with_state(s.clone(), guard))
+        .with_state(s)
+}
+async fn guard(State(s): State<Service>, req: Request, next: Next) -> Response {
+    let h = req.headers();
+    if !single_header(h, "host", |v| v == s.authority)
+        || (h.contains_key(header::ORIGIN) && !single_header(h, "origin", |v| v == s.origin))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if h.contains_key("mcp-protocol-version")
+        && !single_header(h, "mcp-protocol-version", |v| v == VERSION)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Ok(_permit) = s.slots.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let mut res = next.run(req).await;
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    res
+}
+fn single_header(h: &HeaderMap, k: &str, matches: impl FnOnce(&str) -> bool) -> bool {
+    let values = h.get_all(k);
+    let mut values = values.iter();
+    values
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(matches)
+        && values.next().is_none()
+}
+async fn handle(
+    State(s): State<Service>,
+    headers: HeaderMap,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    if !headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|v| matches!(v.trim().split(';').next(), Some("application/json" | "*/*")))
+    {
+        return StatusCode::NOT_ACCEPTABLE.into_response();
+    }
+    let frame=match body{Ok(Json(v))=>v,Err(e)=>return (e.status(),Json(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Expected a JSON request"}}))).into_response()};
+    if frame["jsonrpc"] != "2.0" || !frame.is_object() {
+        return rpc_error(Value::Null, -32600, "Invalid JSON-RPC request");
+    }
+    let Some(id) = frame.get("id") else {
+        // Notifications cannot trigger tool calls or mutate subscriptions.
+        if frame["method"].is_string() {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        return rpc_error(Value::Null, -32600, "Invalid JSON-RPC request");
+    };
+    if !(id.is_string() || id.is_i64() || id.is_u64()) {
+        return rpc_error(Value::Null, -32600, "Invalid request ID");
+    }
+    let Some(method) = frame["method"].as_str() else {
+        if frame.get("result").is_some() || frame.get("error").is_some() {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        return rpc_error(id.clone(), -32600, "Missing method");
+    };
+    let params = match frame.get("params") {
+        None => json!({}),
+        Some(Value::Null) if matches!(method, "ping" | "tools/list" | "events/list") => json!({}),
+        Some(value) => value.clone(),
+    };
+    if !params.is_object() {
+        return rpc_error(id.clone(), -32602, "Invalid parameters");
+    }
+    let result = match method {
+        "initialize" => {
+            if !params["protocolVersion"].is_string()
+                || !params["capabilities"].is_object()
+                || !params["clientInfo"]["name"].is_string()
+                || !params["clientInfo"]["version"].is_string()
+            {
+                return rpc_error(id.clone(), -32602, "Invalid initialization parameters");
+            }
+            json!({"protocolVersion":VERSION,"capabilities":{"tools":{},"events":{}},"serverInfo":{"name":"shunt-mcp","version":env!("CARGO_PKG_VERSION")}})
+        }
+        "ping" => json!({}),
+        "tools/list" => api::catalog(),
+        "tools/call" => {
+            let Some(name) = params["name"].as_str() else {
+                return rpc_error(id.clone(), -32602, "Missing tool name");
+            };
+            if !matches!(name, "list_issues" | "show_issue" | "append_issue_comment") {
+                return rpc_error(id.clone(), -32602, "Unknown tool");
+            }
+            match s
+                .api
+                .call(
+                    name,
+                    params
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
+                )
+                .await
+            {
+                Ok(v) => {
+                    json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":false})
+                }
+                Err(e) => json!({"content":[{"type":"text","text":e.to_string()}],"isError":true}),
+            }
+        }
+        "events/list" | "events/subscribe" | "events/unsubscribe" => {
+            let mut params = params;
+            params
+                .as_object_mut()
+                .expect("checked object")
+                .remove("_meta");
+            match s.events.rpc(method, params).await {
+                Ok(v) => v,
+                Err(e) => {
+                    if e.is::<crate::events::Busy>() {
+                        return rpc_error(
+                            id.clone(),
+                            -32000,
+                            "Event service is busy; retry shortly",
+                        );
+                    }
+                    if let Some(callback) = e.downcast_ref::<crate::events::CallbackError>() {
+                        return Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32015,"message":"Callback endpoint error","data":{"reason":callback.reason}}})).into_response();
+                    }
+                    return rpc_error(id.clone(), -32602, "Event request rejected");
+                }
+            }
+        }
+        _ => return rpc_error(id.clone(), -32601, "Method not found"),
+    };
+    Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+}
+fn rpc_error(id: Value, code: i32, message: &str) -> Response {
+    Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})).into_response()
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,41 @@
+# Connect a private Shunt integration to ChatGPT
+
+Run one adapter for **one ChatGPT user, one Shunt instance and one integration key**. The adapter exposes a loopback Streamable HTTP endpoint at `/mcp` for the [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels). The integration's ordinary Shunt grants determine access. Do not expose this endpoint on the public internet or share it between users.
+
+## Start the adapter
+
+1. Use an integration key for the selected Shunt instance. Configure `SHUNT_API_KEY` and the numeric loopback HTTP origin in `SHUNT_SERVER` as for the [integration CLI](integrations.md). A member, runner or run key does not work.
+2. Create a private directory owned by the adapter user (mode `0700`) for its SQLite subscription file. Each connection needs its own file. The adapter requires a regular file, mode `0600` or stricter, and holds an exclusive lock while running. Protect it like a secret: it contains callback signing keys. Do not use a Shunt database or share state across connections.
+3. Create `mcp.toml` with these three fields:
+
+   ```toml
+   listen = "127.0.0.1:8787"
+   state_file = "/absolute/private/shunt-mcp/subscriptions.sqlite"
+   callback_origin = "https://receiver.example"
+   ```
+
+   Replace the example callback origin with the exact HTTPS origin approved for your ChatGPT event receiver. Subscription requests can select a path on that origin, not another origin. Do not put signing keys or the Shunt bearer in this file.
+
+4. Start `shunt --instance work mcp --config mcp.toml`, replacing `work` with your instance ID. Configure your private tunnel client to reach the reported loopback URL, including `/mcp`. Keep the tunnel and adapter within the same isolated host or network namespace. Host and Origin checks are not proof of a ChatGPT user's identity: another local process able to reach the loopback port could act as this integration. No public listener or OAuth fallback is provided.
+
+## Tools and access
+
+| Tool | Required authority |
+| --- | --- |
+| `list_issues` | `read-issues` in the named project. Optional limit and cursor paginate results. |
+| `show_issue` | `read-issues` in the named project. Identify the issue by number (as a string) or UUID. |
+| `append_issue_comment` | The project must be granted and the issue must currently be routed to the integration. `read-issues` alone is not enough. |
+
+All tools take a project ID in the configured instance. A caller cannot override the instance, credential or server. Each tool makes one Shunt request. For a comment, supply the observed issue version, a request UUID and the body. If the result is uncertain, resend the exact arguments. For an intentional new comment after a version conflict, inspect the issue first and use a fresh request ID and base version. The adapter never silently retries with a newer version.
+
+## Verify event delivery
+
+The adapter advertises one [OpenAI MCP event](https://developers.openai.com/plugins/build/mcp-events): `shunt.test`. It requires `read-issues` on the subscribed project. Each new subscription creates **one synthetic occurrence**, containing only the project ID. Refreshing it does not create another. It does not stream real issue activity or offer source replay; its protocol cursor is always null.
+
+Callback verification and delivery use HTTPS, signed requests and the approved origin. The private outbox retains the event ID, occurrence timestamp and body across restart. A retry has a fresh signature timestamp, so receivers must deduplicate by event ID. A subscription may live for up to 24 hours. Each adapter admits at most 64 subscriptions and attempts a delivery at most eight times. Unsubscribe, expiration or loss of project access suppresses subsequent sends; a receiver's HTTP 410 removes the subscription, and 413 ends delivery of that event.
+
+The adapter checks Shunt authority before starting each send. It cannot recall an in-flight request or observe a ChatGPT connection being unlinked through the tunnel. To disconnect, unsubscribe when possible, then stop the adapter and revoke its Shunt key. Protect or securely remove its private state according to your retention policy.
+
+## Before enabling a real connection
+
+Automated tests exercise the Shunt entry point with a disposable server and rehearse callback verification, retry, restart, key rotation and revocation with a mock receiver. They do not establish account isolation on ChatGPT. Before granting a real integration access, verify two distinct users in the same ChatGPT workspace cannot list, invoke, refresh or receive each other's private connection; then disconnect/revoke one and verify the other still works. Start with synthetic data only.

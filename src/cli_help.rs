@@ -540,6 +540,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
             let visible = match sub.get_name() {
                 "config" | "help" => true,
                 "execute" => false,
+                "mcp" => kind == Integration,
                 "agent" | "usage" => matches!(kind, Owner | Integration),
                 "issue" => matches!(kind, Owner | Run | Integration),
                 "workflow" | "routing" => matches!(kind, Owner | Integration),

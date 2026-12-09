@@ -12,6 +12,7 @@
 - [Runners](guides/runners.md) — Register runners, configure `runner.toml` profiles and slot caps, wrap the executor, and write harness commands.
 - [Context and journals](guides/context-and-journals.md) — Manage frozen launch context (prompts, pinned Git repositories, skills, env) and live per-state journals.
 - [Integrations](guides/integrations.md) — Manage integration credentials, scoped project grants and capabilities, queue streams, and workflow actions.
+- [Private MCP adapter](guides/private-mcp.md) — Use a single integration connection for ChatGPT tools and signed synthetic events.
 - [Issue activity](guides/issue-activity.md) — Stream per-issue changes with checkpoints from member or agent run shells.
 - [Runner activity and controls](guides/runner-activity.md) — Pause or archive projects, pause runners, cancel runs, revoke claims, read private runner logs, and export usage.
 - [Deployments and access](guides/deployments.md) — Provision named instances, manage projects, enroll members, rotate personal keys, and manage execution consent.

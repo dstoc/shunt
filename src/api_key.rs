@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 
 pub(crate) const ENV: &str = "SHUNT_API_KEY";
 pub(crate) const EXTERNAL_PREFIX: &str = "sk-she-";
@@ -41,7 +41,11 @@ impl Kind {
 }
 
 pub(crate) fn read() -> Result<String> {
-    let key = std::env::var(ENV).with_context(|| format!("configure {ENV} in the environment"))?;
+    let key = match std::env::var(ENV) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => anyhow::bail!("configure {ENV} in the environment"),
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("{ENV} must be a typed bearer"),
+    };
     ensure!(Kind::of(&key).is_some(), "{ENV} must be a typed bearer");
     Ok(key)
 }
