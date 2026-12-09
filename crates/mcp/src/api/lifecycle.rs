@@ -92,6 +92,10 @@ impl Api {
                     base_version > 0,
                     "expected an observed positive issue version"
                 );
+                ensure!(
+                    !state.is_nil() && !workflow_id.is_some_and(|id| id.is_nil()),
+                    "expected non-nil destination state and workflow UUIDs"
+                );
                 self.request(
                     Method::POST,
                     format!("{}/move", self.issue(&project, &issue)?),

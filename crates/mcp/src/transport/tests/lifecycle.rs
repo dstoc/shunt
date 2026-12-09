@@ -140,6 +140,8 @@ async fn known_issue_lifecycle_makes_one_fenced_request_or_none() {
     for (key, value) in [
         ("state", json!("Ready")),
         ("workflow_id", json!("default")),
+        ("state", json!("00000000-0000-0000-0000-000000000000")),
+        ("workflow_id", json!("00000000-0000-0000-0000-000000000000")),
         ("base_version", json!(0)),
         ("workflow_revision", json!(1)),
         ("issue", json!("other/3")),
