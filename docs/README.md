@@ -3,6 +3,7 @@
 ## Getting started
 
 - [Core concepts](guides/concepts.md) — Mental model of deployments, instances, projects, workflows, routing, keys, and consent.
+- [Container installation](guides/container.md) — Run the Shunt server with rootless Podman.
 - [Quickstart](guides/quickstart.md) — Install Shunt on Linux, initialize one named instance, and complete your first issue.
 
 ## User guides
