@@ -92,15 +92,24 @@ impl Api {
 }
 
 pub(super) fn tools() -> [Value; 3] {
-    [(PARK,"Park an established issue at its observed version. Withdraws any active claim without a strike. Requires park-issue."), (RESUME,"Resume eligible work at its observed version. This does not bypass other blockers or guarantee a run. Requires park-issue."), (REVIEW,"Approve or reject a known pending issue proposal at its observed version. This records a decision, not a proposal search. Requires review-proposals.")].map(|(name,description)| {
-        let mut props = json!({"project":{"type":"string","description":"Project ID within this connection's instance."},"issue":{"type":"string","description":"Bare issue number as a string, or issue UUID."},"base_version":{"type":"integer","minimum":1,"description":"Observed issue version."}});
-        let mut required = vec!["project","issue","base_version"];
+    [
+        (PARK, "Park an established issue at its observed version. Withdraws any active claim without a strike. Requires park-issue."),
+        (RESUME, "Resume eligible work at its observed version. This does not bypass other blockers or guarantee a run. Requires park-issue."),
+        (REVIEW, "Approve or reject a known pending issue proposal at its observed version. This records a decision, not a proposal search. Requires review-proposals."),
+    ]
+    .map(|(name, description)| {
+        let mut props = json!({
+            "project": {"type":"string","description":"Project ID within this connection's instance."},
+            "issue": {"type":"string","description":"Bare issue number as a string, or issue UUID."},
+            "base_version": {"type":"integer","minimum":1,"description":"Observed issue version."}
+        });
+        let mut required = vec!["project", "issue", "base_version"];
         if name == REVIEW {
-            props["decision"]=json!({"type":"string","enum":["approve","reject"]});
+            props["decision"] = json!({"type":"string","enum":["approve","reject"]});
             required.push("decision");
         }
-        let mut t = tool(name,description,schema(props,&required),false);
-        t["annotations"]["idempotentHint"]=json!(false);
+        let mut t = tool(name, description, schema(props, &required), false);
+        t["annotations"]["idempotentHint"] = json!(false);
         t
     })
 }
