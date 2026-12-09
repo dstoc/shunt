@@ -78,14 +78,14 @@ Select a project and set `state` to its workflow state UUID. `read-journals` per
 ```sh
 shunt --project work/default journal show --state "$state"
 shunt --project work/default journal append --state "$state" \
-    --request-id "$append_id" --file entry.txt
+    --file entry.txt
 shunt --project work/default journal history --state "$state"
 shunt --project work/default journal show --state "$state" --version 1
 shunt --project work/default journal rewrite --state "$state" \
-    --request-id "$rewrite_id" --base-version "$version" --file replacement.txt
+    --base-version "$version" --file replacement.txt
 ```
 
-Choose separate UUIDs for the append and rewrite. The first append creates version 1. Read the current version before rewriting; use version 0 to create a new journal by rewriting with nonblank text. Prior bodies stay readable. Pass the returned `next_cursor` to `history --cursor` to continue the same history scan. Retry a lost response with the same request ID and text as the same authenticated writer.
+The first append creates version 1. Read the current version before rewriting; use version 0 to create a new journal by rewriting with nonblank text. Prior bodies stay readable. Pass the returned `next_cursor` to `history --cursor` to continue the same history scan. If the outcome is uncertain, repeat the same command and text as the same authenticated writer, adding `--request-id UUID` with the ID from stderr.
 
 For writes from an admitted run, use `POST` (append) or `PUT` (rewrite) on `/v1/agents/{run}/journal` at the deployment origin. Send the run key as the bearer and the execution UUID as `execution_id` in the JSON body. An append also sends `request_id` and `entry`; a rewrite sends `request_id`, `base_version`, and `body`.
 

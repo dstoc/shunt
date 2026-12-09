@@ -38,7 +38,7 @@ pub(crate) enum Command {
         #[arg(long)]
         state: Uuid,
         /// Reuse this ID to retry the same write.
-        #[arg(long)]
+        #[arg(long, default_value_t = Uuid::new_v4(), hide_default_value = true)]
         request_id: Uuid,
         /// UTF-8 file containing the new entry.
         #[arg(long)]
@@ -50,7 +50,7 @@ pub(crate) enum Command {
         #[arg(long)]
         state: Uuid,
         /// Reuse this ID to retry the same write.
-        #[arg(long)]
+        #[arg(long, default_value_t = Uuid::new_v4(), hide_default_value = true)]
         request_id: Uuid,
         /// Current version from journal show.
         #[arg(long)]
