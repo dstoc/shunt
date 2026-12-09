@@ -112,10 +112,11 @@ fn mcp_entry_point_uses_current_integration_reads_and_routed_comments() {
             .iter()
             .any(|t| t["name"] == "list_routed_issues")
     );
-    assert_eq!(
-        rpc(&url, 2, "events/list", json!({}))["result"]["events"][0]["name"],
-        "shunt.test"
-    );
+    let catalog = rpc(&url, 2, "events/list", json!({}));
+    let events = catalog["result"]["events"].as_array().unwrap();
+    assert!(events.iter().any(|event| event["name"] == "shunt.test"));
+    let routed = events.iter().find(|e| e["name"] == "issue.routed").unwrap();
+    assert_eq!(routed["inputSchema"]["required"], json!(["project"]));
     let select = json!({"project":"default","issue":"1"});
     assert_eq!(call(&url, "show_issue", select.clone())["isError"], true);
     assert_eq!(call(&url, "list_projects", json!({}))["isError"], true);

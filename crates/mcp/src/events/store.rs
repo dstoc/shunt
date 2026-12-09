@@ -16,10 +16,12 @@ pub(super) struct Store {
     // sqlite's record locks are separate from this process-wide advisory file lock.
     // Hold it until the connection closes so separate adapters never race deliveries.
     _exclusive: File,
+    last_feed: String,
 }
 
 pub(super) struct Delivery {
     pub subscription: String,
+    pub issue: Option<Uuid>,
     pub project: String,
     pub url: String,
     pub current: Vec<u8>,
@@ -107,10 +109,19 @@ impl Store {
             matches,
             "event store is bound to a different connection; use a new private state file"
         );
+        // Additive tables: existing synthetic subscriptions and their retry IDs are untouched.
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS routed_feed(subscription TEXT PRIMARY KEY REFERENCES subscription(id) ON DELETE CASCADE,
+            cursor TEXT NOT NULL, generation TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS routed_outbox(event_id TEXT PRIMARY KEY,
+            subscription TEXT NOT NULL REFERENCES routed_feed(subscription) ON DELETE CASCADE,
+            issue TEXT NOT NULL,body BLOB NOT NULL,due INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'pending');
+            CREATE INDEX IF NOT EXISTS routed_jobs ON routed_outbox(subscription);")?;
         tx.commit()?;
         Ok(Self {
             db,
             _exclusive: file,
+            last_feed: String::new(),
         })
     }
 
@@ -119,6 +130,19 @@ impl Store {
             .execute("DELETE FROM subscription WHERE expires<=?1", [now])?;
         self.db.execute("UPDATE subscription SET previous_key=NULL, previous_until=0 WHERE previous_key IS NOT NULL AND previous_until<=?1", [now])?;
         self.db.execute("UPDATE outbox SET status='attempts_exhausted' WHERE status='pending' AND attempts>=?1 AND due<=?2",params![MAX_ATTEMPTS,now])?;
+        // Routed rows can accumulate indefinitely over the life of a subscription;
+        // report exhausted delivery attempts without logging issue, cursor or receiver.
+        if self.db.execute(
+            "DELETE FROM routed_outbox WHERE status='pending' AND attempts>=?1 AND due<=?2",
+            params![MAX_ATTEMPTS, now],
+        )? > 0
+        {
+            eprintln!(
+                "Shunt MCP: routed delivery attempts exhausted; reconcile with list_routed_issues"
+            );
+        }
+        self.db
+            .execute("DELETE FROM routed_outbox WHERE status!='pending'", [])?;
         Ok(())
     }
     pub fn remove(&self, id: &str) -> Result<()> {
@@ -126,9 +150,10 @@ impl Store {
             .execute("DELETE FROM subscription WHERE id=?1", [id])?;
         Ok(())
     }
-    pub fn forget_project(&self, project: &str) -> Result<()> {
-        self.db
-            .execute("DELETE FROM subscription WHERE project=?1", [project])?;
+    // Lack of read-issues invalidates synthetic subscriptions for the project,
+    // but it says nothing about authority to receive routed work there.
+    pub fn forget_synthetic_project(&self, project: &str) -> Result<()> {
+        self.db.execute("DELETE FROM subscription WHERE project=?1 AND NOT EXISTS(SELECT 1 FROM routed_feed f WHERE f.subscription=subscription.id)",[project])?;
         Ok(())
     }
     pub fn available(&self, id: &str) -> Result<bool> {
@@ -146,6 +171,7 @@ impl Store {
             key,
             expiration,
             verified_at,
+            opening_cursor,
         } = activation;
         let tx = self.db.transaction()?;
         let count = tx.execute(
@@ -155,50 +181,104 @@ impl Store {
             current_key=?2, expires=?4, verified_at=?5 WHERE id=?1",
             params![id, key, now + ROTATION_MS, expiration, verified_at],
         )?;
-        if count == 0 {
+        if count != 0 {
+            // A verified refresh retains the replay cursor and pending jobs,
+            // but supersedes any source read started before it.
+            tx.execute(
+                "UPDATE routed_feed SET generation=?2 WHERE subscription=?1",
+                params![id, Uuid::new_v4().to_string()],
+            )?;
+        } else {
             let n: i64 = tx.query_row("SELECT count(*) FROM subscription", [], |r| r.get(0))?;
             if n >= MAX_SUBSCRIPTIONS {
                 bail!("event subscription capacity reached");
             }
             tx.execute("INSERT INTO subscription(id,project,url,current_key,expires,verified_at) VALUES(?1,?2,?3,?4,?5,?6)",params![id,project,url,key,expiration,verified_at])?;
-            let event_id = format!("evt_{}", Uuid::new_v4());
-            let body = serde_json::to_vec(&serde_json::json!({
-                "eventId":event_id, "timestamp":super::iso8601(now)?, "name":super::EVENT,
-                "data":{"project":project}, "cursor":null
-            }))?;
-            tx.execute(
-                "INSERT INTO outbox(subscription,event_id,body,due) VALUES(?1,?2,?3,?4)",
-                params![id, event_id, body, now],
-            )?;
+            if let Some(cursor) = opening_cursor {
+                tx.execute(
+                    "INSERT INTO routed_feed(subscription,cursor,generation) VALUES(?1,?2,?3)",
+                    params![id, cursor, Uuid::new_v4().to_string()],
+                )?;
+            } else {
+                let (event_id, body) =
+                    envelope(super::EVENT, serde_json::json!({"project":project}), now)?;
+                tx.execute(
+                    "INSERT INTO outbox(subscription,event_id,body,due) VALUES(?1,?2,?3,?4)",
+                    params![id, event_id, body, now],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(())
     }
 
     pub fn next(&self, now: i64) -> Result<Option<Delivery>> {
-        Ok(self.db.query_row("SELECT s.id,s.project,s.url,s.current_key,s.previous_key,s.previous_until,s.expires,o.event_id,o.body,o.attempts FROM outbox o JOIN subscription s ON s.id=o.subscription
-            WHERE o.status='pending' AND o.due<=?1 AND s.expires>?1 AND o.attempts<?2 ORDER BY o.due,s.id LIMIT 1",params![now,MAX_ATTEMPTS],
-            |r| Ok(Delivery {subscription:r.get(0)?,project:r.get(1)?,url:r.get(2)?,current:r.get(3)?,previous:r.get(4)?,previous_until:r.get(5)?,expires:r.get(6)?,event_id:r.get(7)?,body:r.get(8)?,attempts:r.get(9)?})).optional()?)
+        Ok(self.db.query_row("SELECT s.id,s.project,s.url,s.current_key,s.previous_key,s.previous_until,s.expires,o.event_id,o.body,o.attempts,o.issue FROM (
+            SELECT subscription,event_id,body,due,attempts,status,NULL AS issue FROM outbox
+            UNION ALL SELECT subscription,event_id,body,due,attempts,status,issue FROM routed_outbox
+            ) o JOIN subscription s ON s.id=o.subscription
+            WHERE o.status='pending' AND o.due<=?1 AND s.expires>?1 AND o.attempts<?2 ORDER BY o.due,s.id,o.event_id LIMIT 1",params![now,MAX_ATTEMPTS],
+            |r| Ok(Delivery {subscription:r.get(0)?,project:r.get(1)?,url:r.get(2)?,current:r.get(3)?,previous:r.get(4)?,previous_until:r.get(5)?,expires:r.get(6)?,event_id:r.get(7)?,body:r.get(8)?,attempts:r.get(9)?,issue:r.get::<_,Option<String>>(10)?.map(|s|Uuid::parse_str(&s)).transpose().map_err(|e|rusqlite::Error::FromSqlConversionFailure(10,rusqlite::types::Type::Text,Box::new(e)))?})).optional()?)
     }
 
     // Charge an attempt *before* network I/O. If the process stops after a
     // receiver accepts but before local acknowledgement, retry the same ID.
-    pub fn begin_attempt(&self, id: &str, due: i64) -> Result<()> {
-        self.db.execute("UPDATE outbox SET attempts=attempts+1,due=?2 WHERE subscription=?1 AND status='pending'",params![id,due])?;
-        Ok(())
-    }
-    pub fn defer(&self, id: &str, due: i64) -> Result<()> {
+    pub fn begin_attempt(&self, job: &Delivery, due: i64) -> Result<()> {
         self.db.execute(
-            "UPDATE outbox SET due=?2 WHERE subscription=?1 AND status='pending'",
-            params![id, due],
+            &format!(
+                "UPDATE {} SET attempts=attempts+1,due=?2 WHERE event_id=?1 AND status='pending'",
+                job.table()
+            ),
+            params![job.event_id, due],
         )?;
         Ok(())
     }
-    pub fn settle(&self, id: &str, status: &'static str) -> Result<()> {
+    pub fn defer(&self, job: &Delivery, due: i64) -> Result<()> {
         self.db.execute(
-            "UPDATE outbox SET status=?2 WHERE subscription=?1",
-            params![id, status],
+            &format!(
+                "UPDATE {} SET due=?2 WHERE event_id=?1 AND status='pending'",
+                job.table()
+            ),
+            params![job.event_id, due],
         )?;
+        Ok(())
+    }
+    pub fn settle(&self, job: &Delivery, status: &'static str) -> Result<()> {
+        self.db.execute(
+            &format!("UPDATE {} SET status=?2 WHERE event_id=?1", job.table()),
+            params![job.event_id, status],
+        )?;
+        Ok(())
+    }
+    pub fn next_feed(&mut self, now: i64) -> Result<Option<Feed>> {
+        let next=self.db.query_row("SELECT f.subscription,s.project,f.cursor,f.generation FROM routed_feed f JOIN subscription s ON s.id=f.subscription
+            WHERE s.expires>?1 AND NOT EXISTS (SELECT 1 FROM routed_outbox o WHERE o.subscription=f.subscription AND o.status='pending')
+            ORDER BY (f.subscription<=?2),f.subscription LIMIT 1",params![now,self.last_feed],
+            |r|Ok(Feed{id:r.get(0)?,project:r.get(1)?,cursor:r.get(2)?,generation:r.get(3)?})).optional()?;
+        if let Some(f) = &next {
+            self.last_feed.clone_from(&f.id);
+        }
+        Ok(next)
+    }
+    // Compare both the previous cursor and activation generation. A verified
+    // refresh can keep the same cursor but supersedes pre-refresh source reads.
+    pub fn accept(&mut self, f: &Feed, cursor: &str, entries: &[Uuid], now: i64) -> Result<()> {
+        ensure!(
+            entries.len() <= crate::api::feed::PAGE_LIMIT,
+            "oversized routed page"
+        );
+        let tx = self.db.transaction()?;
+        if tx.execute("UPDATE routed_feed SET cursor=?4 WHERE subscription=?1 AND cursor=?2 AND generation=?3 AND EXISTS (SELECT 1 FROM subscription WHERE id=?1 AND expires>?5)",params![f.id,f.cursor,f.generation,cursor,now])?==1 {
+            for issue in entries {
+                let (id,body)=envelope(super::ROUTED,serde_json::json!({"project":f.project,"issue":issue}),now)?;
+                tx.execute("INSERT INTO routed_outbox(subscription,issue,event_id,body,due) VALUES(?1,?2,?3,?4,?5)",params![f.id,issue.to_string(),id,body,now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn forget_feed(&self, f: &Feed) -> Result<()> {
+        self.db.execute("DELETE FROM subscription WHERE id=?1 AND EXISTS (SELECT 1 FROM routed_feed WHERE subscription=?1 AND cursor=?2 AND generation=?3)",params![f.id,f.cursor,f.generation])?;
         Ok(())
     }
     #[cfg(test)]
@@ -220,4 +300,29 @@ pub(super) struct Activation<'a> {
     pub key: &'a [u8],
     pub expiration: i64,
     pub verified_at: i64,
+    pub opening_cursor: Option<&'a str>,
+}
+
+impl Delivery {
+    fn table(&self) -> &'static str {
+        if self.issue.is_some() {
+            "routed_outbox"
+        } else {
+            "outbox"
+        }
+    }
+}
+pub(super) struct Feed {
+    pub id: String,
+    pub project: String,
+    pub cursor: String,
+    generation: String,
+}
+
+fn envelope(name: &str, data: serde_json::Value, now: i64) -> Result<(String, Vec<u8>)> {
+    let event_id = format!("evt_{}", Uuid::new_v4());
+    let body = serde_json::to_vec(
+        &serde_json::json!({"eventId":event_id,"timestamp":super::iso8601(now)?,"name":name,"data":data,"cursor":null}),
+    )?;
+    Ok((event_id, body))
 }

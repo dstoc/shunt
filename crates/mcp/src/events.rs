@@ -1,8 +1,8 @@
-//! Synthetic webhook rehearsal. No real Shunt feed or replay cursor is used.
+//! Signed webhook delivery for setup verification and project-qualified routed work.
 mod callback;
 mod store;
 
-use crate::api::{Api, valid_project};
+use crate::api::{Api, feed::Read, valid_project};
 use anyhow::{Result, ensure};
 use callback::{Https, Post, Receiver};
 use serde::Deserialize;
@@ -15,8 +15,10 @@ use std::{
 use store::{Activation, Store};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Mutex;
+use uuid::Uuid;
 
 const EVENT: &str = "shunt.test";
+const ROUTED: &str = "issue.routed";
 const MAX_SUBSCRIPTIONS: i64 = 64;
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 #[derive(Debug)]
@@ -70,13 +72,26 @@ fn project_schema() -> Value {
     json!({"type":"object","properties":{"project":{"type":"string","description":"Project ID within this connection's instance."}},"required":["project"],"additionalProperties":false})
 }
 fn catalog() -> Value {
-    json!({"events":[{"name":EVENT,"description":"Receive one synthetic event to verify this private connection. No issue data is included.","delivery":["webhook"],"inputSchema":project_schema(),"payloadSchema":project_schema()}]})
+    json!({"events":[{"name":EVENT,"description":"Receive one synthetic event to verify this private connection. No issue data is included.","delivery":["webhook"],"inputSchema":project_schema(),"payloadSchema":project_schema()},
+    {"name":ROUTED,"description":"Receive a notification when an issue enters this integration's queue in the named project. Opening queue contents are not delivered.","delivery":["webhook"],"inputSchema":project_schema(),"payloadSchema":{"type":"object","properties":{"project":{"type":"string"},"issue":{"type":"string","format":"uuid"}},"required":["project","issue"],"additionalProperties":false}}]})
 }
 trait Authority: Send + Sync {
     fn binding(&self) -> &str;
+    fn feed(
+        &self,
+        project: &str,
+        cursor: Option<&str>,
+    ) -> impl Future<Output = Result<Read>> + Send;
+    fn current(&self, project: &str, issue: Uuid) -> impl Future<Output = Result<bool>> + Send;
     fn allows(&self, project: &str) -> impl Future<Output = Result<bool>> + Send;
 }
 impl Authority for Api {
+    async fn feed(&self, project: &str, cursor: Option<&str>) -> Result<Read> {
+        self.routed_frame(project, cursor).await
+    }
+    async fn current(&self, project: &str, issue: Uuid) -> Result<bool> {
+        self.still_routed(project, issue).await
+    }
     fn binding(&self) -> &str {
         self.binding_id()
     }
@@ -124,6 +139,9 @@ impl Events {
     pub(crate) async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
         self.0.rpc(method, params).await
     }
+    pub(crate) async fn ingest(&self) -> Result<()> {
+        self.0.ingest().await
+    }
     pub(crate) async fn pump(&self) -> Result<()> {
         self.0.pump().await
     }
@@ -160,13 +178,16 @@ impl<A: Authority, R: Receiver> Engine<A, R> {
         let p: Params = serde_json::from_value(params)
             .map_err(|_| anyhow::anyhow!("invalid event arguments"))?;
         ensure!(
-            p.name == EVENT && valid_project(&p.arguments.project) && p.delivery.mode == "webhook",
+            matches!(p.name.as_str(), EVENT | ROUTED)
+                && valid_project(&p.arguments.project)
+                && p.delivery.mode == "webhook",
             "unknown event or filter"
         );
         let url = callback::destination(&p.delivery.url, &self.origin)
             .map_err(|_| CallbackError::destination())?;
         let project = p.arguments.project;
-        let identity = serde_json::to_vec(&(self.api.binding(), EVENT, url.as_str(), &project))?;
+        let identity =
+            serde_json::to_vec(&(self.api.binding(), p.name.as_str(), url.as_str(), &project))?;
         let id = format!(
             "sub_{}",
             hex::encode(ring::digest::digest(&ring::digest::SHA256, &identity))
@@ -189,16 +210,28 @@ impl<A: Authority, R: Receiver> Engine<A, R> {
         ensure!(method == "events/subscribe", "unknown event method");
         ensure!(
             p.cursor.is_none(),
-            "this synthetic event has no replay cursor"
+            "client replay cursors are not supported"
         );
         let ttl = p.ttl_ms.unwrap_or(MAX_TTL_MS);
         ensure!(ttl > 0, "expected a positive subscription lifetime");
         let key = callback::key(p.delivery.secret.as_deref().unwrap_or(""))?;
         // Never contact a subscriber-provided destination before checking Shunt.
-        if !self.api.allows(&project).await? {
-            store.forget_project(&project)?;
-            anyhow::bail!("project access denied");
-        }
+        let opening = if p.name == ROUTED {
+            match self.api.feed(&project, None).await? {
+                Read::Frame { cursor, entered } if entered.is_empty() => Some(cursor),
+                Read::Denied => {
+                    store.remove(&id)?;
+                    anyhow::bail!("project access denied")
+                }
+                _ => anyhow::bail!("invalid routed opening frame"),
+            }
+        } else {
+            if !self.api.allows(&project).await? {
+                store.forget_synthetic_project(&project)?;
+                anyhow::bail!("project access denied")
+            }
+            None
+        };
         ensure!(store.available(&id)?, "event subscription capacity reached");
         let verified_at = if let Some(t) = store.cached_verification(url.as_str(), &key, now)? {
             t
@@ -218,30 +251,66 @@ impl<A: Authority, R: Receiver> Engine<A, R> {
                 key: &key,
                 expiration,
                 verified_at,
+                opening_cursor: opening.as_deref(),
             },
             now,
         )?;
         Ok(json!({"id":id,"refreshBefore":iso8601(expiration)?,"cursor":null,"truncated":false}))
     }
 
+    async fn ingest(&self) -> Result<()> {
+        let Some(feed) = self.store.lock().await.next_feed((self.now)()?)? else {
+            return Ok(());
+        };
+        // No SQLite lock while a resumed SSE connection waits for its first page.
+        // Invalid checkpoints get a quiet opening; transient errors leave the cursor untouched.
+        let read = match self.api.feed(&feed.project, Some(&feed.cursor)).await {
+            Ok(Read::Reset) => {
+                let fresh = self.api.feed(&feed.project, None).await;
+                if matches!(&fresh, Ok(Read::Frame { .. })) {
+                    eprintln!(
+                        "Shunt MCP: rejected routed checkpoint; restarting from a quiet snapshot"
+                    );
+                }
+                fresh
+            }
+            other => other,
+        };
+        let mut store = self.store.lock().await;
+        match read {
+            Ok(Read::Frame { cursor, entered }) => {
+                store.accept(&feed, &cursor, &entered, (self.now)()?)
+            }
+            Ok(Read::Denied) => store.forget_feed(&feed),
+            _ => Ok(()),
+        }
+    }
     async fn pump(&self) -> Result<()> {
         let store = self.store.lock().await;
         let now = (self.now)()?;
         store.cleanup(now)?;
-        let Some(job) = store.next(now)? else {
+        let Some(mut job) = store.next(now)? else {
             return Ok(());
         };
         // Charge the bounded retry before I/O so process death does not reset it.
         let delay = 1000_i64 << job.attempts.min(7);
-        store.begin_attempt(&job.subscription, now.saturating_add(delay))?;
-        match self.api.allows(&job.project).await {
+        store.begin_attempt(&job, now.saturating_add(delay))?;
+        match if let Some(issue) = job.issue {
+            self.api.current(&job.project, issue).await
+        } else {
+            self.api.allows(&job.project).await
+        } {
             Ok(true) => {}
             Ok(false) => {
-                store.forget_project(&job.project)?;
+                if job.issue.is_some() {
+                    store.settle(&job, "no_longer_routed")?
+                } else {
+                    store.forget_synthetic_project(&job.project)?
+                }
                 return Ok(());
             }
             Err(_) => {
-                store.defer(&job.subscription, (self.now)()?.saturating_add(delay))?;
+                store.defer(&job, (self.now)()?.saturating_add(delay))?;
                 return Ok(());
             }
         }
@@ -253,28 +322,28 @@ impl<A: Authority, R: Receiver> Engine<A, R> {
         let url = callback::destination(&job.url, &self.origin)?;
         let previous = job.previous.as_deref().filter(|_| job.previous_until > now);
         let msg = Post::signed(
-            job.event_id,
+            job.event_id.clone(),
             &job.subscription,
             now,
-            job.body,
+            std::mem::take(&mut job.body),
             &job.current,
             previous,
             false,
         );
         match self.receiver.post(&url, msg).await {
             Ok(reply) => match reply.status {
-                200..=299 => store.settle(&job.subscription, "received")?,
+                200..=299 => store.settle(&job, "received")?,
                 410 => store.remove(&job.subscription)?,
-                413 => store.settle(&job.subscription, "payload_rejected")?,
+                413 => store.settle(&job, "payload_rejected")?,
                 408 | 425 | 429 | 500..=599 => {
-                    store.defer(&job.subscription, (self.now)()?.saturating_add(delay))?
+                    store.defer(&job, (self.now)()?.saturating_add(delay))?
                 }
-                _ => store.settle(&job.subscription, "rejected")?,
+                _ => store.settle(&job, "rejected")?,
             },
             Err(e) if e.reason == "invalid_destination" => {
-                store.settle(&job.subscription, "destination_rejected")?
+                store.settle(&job, "destination_rejected")?
             }
-            Err(_) => store.defer(&job.subscription, (self.now)()?.saturating_add(delay))?,
+            Err(_) => store.defer(&job, (self.now)()?.saturating_add(delay))?,
         }
         Ok(())
     }
