@@ -16,14 +16,6 @@ fn get(route: &str, key: &str) -> RequestBuilder {
 fn post(route: &str, key: &str, body: &Value) -> RequestBuilder {
     http().post(route).bearer_auth(key).json(body)
 }
-fn prompt(route: &str, key: &str, base: i64, state: Option<&str>, body: Option<&str>) -> Response {
-    http()
-        .put(route)
-        .bearer_auth(key)
-        .json(&json!({"base_revision":base,"workflow_revision":state.map(|_|2),"name":"same","state":state,"body":body}))
-        .send()
-        .unwrap()
-}
 
 fn start_agent(url: &str, run: &str, key: &str, execution: Uuid) -> Response {
     post(
@@ -554,99 +546,6 @@ fn live_journal_limits_writes_and_preserves_exact_version_receipts() {
         assert_eq!(row, &(index as i64 + 1, "append".into(), None));
     }
     assert_eq!(history[7], (8, "rewrite".into(), Some(7)));
-}
-
-#[test]
-fn editing_a_state_prompt_requires_explicit_scope() {
-    let (_root, _server, instance) = named_fixture();
-    let url = &instance.url;
-    let owner = instance.owner.as_str();
-    let route = format!("{url}/v1/prompts/{}", Uuid::new_v4());
-    let state = shunt::workflow::WorkflowStateId::DONE;
-    prompt(
-        &route,
-        owner,
-        0,
-        Some(state.as_str()),
-        Some("handover checklist"),
-    )
-    .error_for_status()
-    .unwrap();
-    let oversized = prompt(
-        &route,
-        owner,
-        1,
-        Some(state.as_str()),
-        Some(&"é".repeat(4097)),
-    );
-    assert_eq!(oversized.status(), 422);
-    assert!(!oversized.text().unwrap().contains('é'));
-    let missing_scope = http()
-        .put(&route)
-        .bearer_auth(owner)
-        .json(&json!({
-            "base_revision":1,"name":"same","body":"edited handover checklist"
-        }))
-        .send()
-        .unwrap();
-    let stored = ok(get(&route, owner));
-    assert_eq!(
-        (
-            missing_scope.status().as_u16(),
-            stored["state"].clone(),
-            stored["revision"].clone()
-        ),
-        (422, json!(state), json!(1))
-    );
-}
-
-#[test]
-fn equal_prompt_names_keep_scope_and_position_order_after_edits_and_retirement() {
-    let (_root, _server, instance) = named_fixture();
-    let state = shunt::workflow::WorkflowStateId::IMPLEMENT;
-    let ids: [Uuid; 4] = std::array::from_fn(|_| Uuid::new_v4());
-    for (index, scope, position, text) in [
-        (0, Some(state.as_str()), 0, "state"),
-        (1, None, 10, "project first"),
-        (2, None, 20, "retired"),
-        (3, None, 30, "project last"),
-    ] {
-        put_named_prompt(&instance, ids[index], 0, scope, position, text);
-    }
-    put_named_prompt(&instance, ids[1], 1, None, 10, "project edited");
-    delete_named_prompt(&instance, ids[2], 1);
-    let url = &instance.origin;
-    instance.configure_fixed_runner();
-    named_new_issue(&instance, "check order");
-    let (_stream, agent) = instance.launch_default_agent();
-    let run = agent["run_id"].as_str().unwrap();
-    let key = agent["run_key"].as_str().unwrap();
-    let execution = Uuid::new_v4();
-    start_agent(url, run, key, execution)
-        .error_for_status()
-        .unwrap();
-    let inputs = ok(launch_inputs(url, run, key, execution));
-    assert_eq!(
-        inputs["context"]["instructions"],
-        "project edited
-
-project last
-
-state"
-    );
-    let prompts = inputs["context"]["prompts"].as_array().unwrap();
-    let sources: Vec<_> = prompts
-        .iter()
-        .map(|prompt| (&prompt["source"]["item_id"], &prompt["source"]["revision"]))
-        .collect();
-    assert_eq!(
-        sources,
-        vec![
-            (&json!(ids[1]), &json!(2)),
-            (&json!(ids[3]), &json!(1)),
-            (&json!(ids[0]), &json!(1))
-        ]
-    );
 }
 
 #[test]

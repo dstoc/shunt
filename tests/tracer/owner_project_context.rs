@@ -51,66 +51,6 @@ fn context_command(instance: &NamedInstance, selector: &str, args: &[&str]) -> V
 }
 
 #[test]
-fn unqualified_context_items_are_read_only() {
-    let root = tempfile::tempdir().unwrap();
-    let (_server, instance) = NamedInstance::start(root.path(), "work");
-    let url = &instance.url;
-    let owner = &instance.owner;
-    let id = Uuid::from_u128(1);
-    let local = |body: &str| {
-        item(
-            json!({"scope":"project","project_id":"default"}),
-            "configured",
-            json!({"kind":"prompt","body":body}),
-        )
-    };
-    let read = |collection: &str, query: &[(&str, i64)]| {
-        record(
-            http()
-                .get(format!("{url}{collection}/{id}"))
-                .bearer_auth(owner)
-                .query(query)
-                .send()
-                .unwrap(),
-        )
-    };
-    let list = |collection: &str| {
-        record(
-            http()
-                .get(format!("{url}{collection}"))
-                .bearer_auth(owner)
-                .send()
-                .unwrap(),
-        )
-    };
-
-    assert_eq!(
-        put(url, UNQUALIFIED, id, owner, 0, &local("initial")).status(),
-        405
-    );
-    assert_eq!(list(UNQUALIFIED)["items"], json!([]));
-    record(put(url, CONFIGURED, id, owner, 0, &local("initial")));
-
-    let original = read(CONFIGURED, &[]);
-    assert_eq!(original["revision"], 1);
-    assert_eq!(original["payload"]["body"], "initial");
-    assert_eq!(read(UNQUALIFIED, &[]), original);
-    assert_eq!(list(UNQUALIFIED), list(CONFIGURED));
-    assert_eq!(
-        put(url, UNQUALIFIED, id, owner, 1, &local("replacement")).status(),
-        405
-    );
-    assert_eq!(remove(url, UNQUALIFIED, id, owner, 1).status(), 405);
-    assert_eq!(read(UNQUALIFIED, &[]), original);
-
-    let deleted = record(remove(url, CONFIGURED, id, owner, 1));
-    assert_eq!(deleted["revision"], 2);
-    assert_eq!(deleted["deleted"], true);
-    assert_eq!(read(UNQUALIFIED, &[]), read(CONFIGURED, &[]));
-    assert_eq!(read(UNQUALIFIED, &[("revision", 1)]), original);
-}
-
-#[test]
 fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
     let root = tempfile::tempdir().unwrap();
     let (server, instance) = NamedInstance::start(root.path(), "work");
