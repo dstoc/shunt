@@ -1,5 +1,8 @@
 //! Transport-independent scoped launch context and live journal rules.
 
+pub mod briefing;
+use briefing::RunBriefing;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -634,9 +637,21 @@ pub struct OmittedPrompt {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(untagged)]
+pub enum PromptSource {
+    Item(ContextSource),
+    Builtin {
+        builtin: briefing::BuiltinPrompt,
+        revision: u32,
+        scope: ContextScope,
+        position: i64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub struct ResolvedPrompt {
     pub name: String,
-    pub source: ContextSource,
+    pub source: PromptSource,
     pub required: bool,
     pub bytes: usize,
 }
@@ -699,6 +714,7 @@ pub enum LaunchContextOutcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextResolutionPlan {
+    briefing: Option<RunBriefing>,
     pub included_prompts: Vec<ContextItemMetadata>,
     pub omitted_prompts: Vec<OmittedPrompt>,
     pub skills: Vec<ContextItemMetadata>,
@@ -717,6 +733,7 @@ pub fn plan_context_resolution(
     state_id: Uuid,
     activity_sequence: i64,
     candidates: &[ContextItemMetadata],
+    briefing: Option<RunBriefing>,
     bounds: &LaunchBounds,
 ) -> Result<ContextPlanOutcome, &'static str> {
     validate_id(project_id, "invalid project ID")?;
@@ -729,7 +746,11 @@ pub fn plan_context_resolution(
         .iter()
         .filter(|candidate| candidate.source.scope.matches(project_id, state_id))
         .collect();
-    if ordered.len() > bounds.max_matched_candidates {
+    if ordered
+        .len()
+        .saturating_add(usize::from(briefing.is_some()))
+        > bounds.max_matched_candidates
+    {
         return Ok(ContextPlanOutcome::Held(
             LaunchContextHold::LaunchInputExceedsBound {
                 detail: "matching context items exceed launch candidate limit".into(),
@@ -744,8 +765,8 @@ pub fn plan_context_resolution(
         )
     });
 
-    let mut required_bytes = 0usize;
-    let mut required_prompt_count = 0usize;
+    let mut required_bytes = briefing.as_ref().map_or(0, |prompt| prompt.body.len());
+    let mut required_prompt_count = usize::from(briefing.is_some());
     let mut prompt_candidates = Vec::new();
     let mut skills_map: BTreeMap<&str, &ContextItemMetadata> = BTreeMap::new();
     let mut repos_map: BTreeMap<&str, &ContextItemMetadata> = BTreeMap::new();
@@ -893,6 +914,7 @@ pub fn plan_context_resolution(
     }
 
     Ok(ContextPlanOutcome::Planned(ContextResolutionPlan {
+        briefing,
         included_prompts,
         omitted_prompts,
         skills,
@@ -915,8 +937,11 @@ pub fn assemble_resolved_context(
         return Err("invalid activity sequence cutoff");
     }
 
-    let mut instructions = String::new();
-    let mut prompts = Vec::with_capacity(plan.included_prompts.len());
+    let boundary = plan.included_prompts.partition_point(|meta| {
+        meta.source.scope == ContextScope::Global && meta.source.position < 0
+    });
+    let mut ordered =
+        Vec::with_capacity(plan.included_prompts.len() + usize::from(plan.briefing.is_some()));
     for meta in plan.included_prompts {
         let Some(ContextPayload::Prompt(spec)) =
             payloads.get(&(meta.source.item_id, meta.source.revision))
@@ -926,17 +951,21 @@ pub fn assemble_resolved_context(
         if spec.required != meta.required || spec.body.len() != meta.content_bytes {
             return Err("stored prompt metadata mismatch");
         }
-        if !instructions.is_empty() {
-            instructions.push_str("\n\n");
-        }
-        instructions.push_str(&spec.body);
-        prompts.push(ResolvedPrompt {
-            name: meta.name,
-            source: meta.source,
-            required: spec.required,
-            bytes: spec.body.len(),
-        });
+        ordered.push((
+            spec.body.as_str(),
+            ResolvedPrompt {
+                name: meta.name,
+                source: PromptSource::Item(meta.source),
+                required: spec.required,
+                bytes: spec.body.len(),
+            },
+        ));
     }
+    if let Some(ref briefing) = plan.briefing {
+        ordered.insert(boundary, (briefing.body.as_str(), briefing.metadata()));
+    }
+    let (bodies, prompts): (Vec<_>, Vec<_>) = ordered.into_iter().unzip();
+    let instructions = bodies.join("\n\n");
     if instructions.len() > bounds.max_instruction_bytes {
         return Ok(LaunchContextOutcome::Held(
             LaunchContextHold::RequiredInstructionsExceedBound {
@@ -1068,7 +1097,14 @@ pub fn resolve_context(
         );
     }
 
-    match plan_context_resolution(project_id, state_id, activity_sequence, &metadata, bounds)? {
+    match plan_context_resolution(
+        project_id,
+        state_id,
+        activity_sequence,
+        &metadata,
+        None,
+        bounds,
+    )? {
         ContextPlanOutcome::Held(hold) => Ok(LaunchContextOutcome::Held(hold)),
         ContextPlanOutcome::Planned(plan) => assemble_resolved_context(
             project_id,
@@ -1287,7 +1323,10 @@ mod tests {
             resolved
                 .prompts
                 .iter()
-                .map(|p| (p.source.item_id.as_u128(), p.source.revision))
+                .filter_map(|p| match &p.source {
+                    PromptSource::Item(s) => Some((s.item_id.as_u128(), s.revision)),
+                    _ => None,
+                })
                 .collect::<Vec<_>>(),
             vec![(4, 1), (20, 1), (5, 1), (6, 1), (7, 1), (10, 2)]
         );
@@ -1429,7 +1468,7 @@ mod tests {
             ..LaunchBounds::default()
         };
         assert_eq!(
-            plan_context_resolution("p1", state_id, 1, &too_many, &tight_candidates).unwrap(),
+            plan_context_resolution("p1", state_id, 1, &too_many, None, &tight_candidates).unwrap(),
             ContextPlanOutcome::Held(LaunchContextHold::LaunchInputExceedsBound {
                 detail: "matching context items exceed launch candidate limit".into(),
             })
@@ -1441,7 +1480,7 @@ mod tests {
             ..LaunchBounds::default()
         };
         assert_eq!(
-            plan_context_resolution("p1", state_id, 1, &too_many, &tight_prompts).unwrap(),
+            plan_context_resolution("p1", state_id, 1, &too_many, None, &tight_prompts).unwrap(),
             ContextPlanOutcome::Held(LaunchContextHold::LaunchInputExceedsBound {
                 detail: "required prompts exceed launch count limit".into(),
             })
@@ -1475,10 +1514,15 @@ mod tests {
             max_decoded_payload_bytes: 512,
             ..LaunchBounds::default()
         };
-        let ContextPlanOutcome::Planned(plan) =
-            plan_context_resolution("p1", state_id, 1, &overridden_skills, &tight_skill_bytes)
-                .unwrap()
-        else {
+        let ContextPlanOutcome::Planned(plan) = plan_context_resolution(
+            "p1",
+            state_id,
+            1,
+            &overridden_skills,
+            None,
+            &tight_skill_bytes,
+        )
+        .unwrap() else {
             panic!("expected winning small skill to pass plan bounds");
         };
         assert_eq!(plan.skills.len(), 1);
@@ -1490,7 +1534,8 @@ mod tests {
             ..LaunchBounds::default()
         };
         assert_eq!(
-            plan_context_resolution("p1", state_id, 1, &overridden_skills, &payload_over).unwrap(),
+            plan_context_resolution("p1", state_id, 1, &overridden_skills, None, &payload_over)
+                .unwrap(),
             ContextPlanOutcome::Held(LaunchContextHold::LaunchInputExceedsBound {
                 detail: "resolved payloads exceed launch decode byte limit".into(),
             })

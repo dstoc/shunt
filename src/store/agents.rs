@@ -2,6 +2,7 @@
 use super::*;
 use rusqlite::TransactionBehavior;
 use shunt::claim_lifecycle::{Claim, ClaimEnd, ClaimOutcome, StrikeChange};
+use shunt::context::briefing::{CURRENT_REVISION, RunBriefing};
 use shunt::context::{
     ContextSource, LaunchBounds, LaunchContextOutcome, ResolvedLaunchContext, ResolvedRepository,
 };
@@ -16,6 +17,9 @@ pub(crate) struct AgentLaunch {
     pub effort: String,
     pub workflow_revision: u32,
     pub admitted_at: Option<i64>,
+    // Missing on pending runs and on stored admissions from before the briefing existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub briefing_revision: Option<u32>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize, ts_rs::TS)]
@@ -79,13 +83,17 @@ pub(super) fn assignment_names(
     } else {
         "local".into()
     };
-    let (workflow_name, state_name) = db.query_row(
+    let (workflow_name, state_name) = archived_names(db, state, definition)?;
+    Ok((format!("{instance}/{project}"), workflow_name, state_name))
+}
+
+fn archived_names(db: &Connection, state: &str, definition: u32) -> Result<(String, String)> {
+    Ok(db.query_row(
         "SELECT d.name,s.name FROM workflow_definitions d
          JOIN workflow_states s ON s.revision=d.revision WHERE d.revision=?1 AND s.id=?2",
         params![definition, state],
         |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    Ok((format!("{instance}/{project}"), workflow_name, state_name))
+    )?)
 }
 
 impl AgentLaunch {
@@ -235,14 +243,17 @@ pub(crate) fn verify_repository_context(
             pre_start_high_water == Some(cutoff),
             "inconsistent frozen repository activity cutoff"
         );
-        let context = resolve_inputs(db, run, cutoff)?;
+        let context = resolve_inputs(db, run, cutoff, launch)?;
         anyhow::ensure!(
             matches_repositories(local_repositories(&context)?, &launch.repositories),
             "inconsistent frozen repository context"
         );
     } else {
         anyhow::ensure!(
-            launch.admitted_at.is_none() && cutoff.is_none() && launch.repositories.is_empty(),
+            launch.admitted_at.is_none()
+                && cutoff.is_none()
+                && launch.repositories.is_empty()
+                && launch.briefing_revision.is_none(),
             "inconsistent frozen repository context"
         );
     }
@@ -312,8 +323,23 @@ pub(super) fn agent_scope(db: &Connection, run: &str) -> Result<(String, Uuid)> 
     Ok((project, parse_id(&state)?))
 }
 
-fn resolve_inputs(db: &Connection, run: &str, cutoff: i64) -> Result<ResolvedLaunchContext> {
+fn resolve_inputs(
+    db: &Connection,
+    run: &str,
+    cutoff: i64,
+    launch: &AgentLaunch,
+) -> Result<ResolvedLaunchContext> {
     let (project_id, state_id) = agent_scope(db, run)?;
+    // Project and state belong to the immutable run scope. Names come from the
+    // archived definition pinned by this launch, never the current head.
+    let briefing = launch
+        .briefing_revision
+        .map(|revision| -> Result<_> {
+            let (workflow, state) =
+                archived_names(db, &state_id.to_string(), launch.workflow_revision)?;
+            RunBriefing::render(revision, &project_id, &workflow, &state).map_err(Error::Invalid)
+        })
+        .transpose()?;
     let resolved = context::resolve_launch_context(
         db,
         &context::LaunchContextQuery {
@@ -322,8 +348,23 @@ fn resolve_inputs(db: &Connection, run: &str, cutoff: i64) -> Result<ResolvedLau
             activity_sequence: cutoff,
             bounds: LaunchBounds::default(),
         },
+        briefing,
     )?;
     match resolved {
+        LaunchContextOutcome::Held(
+            shunt::context::LaunchContextHold::RequiredInstructionsExceedBound {
+                limit_bytes,
+                required_bytes,
+            },
+        ) => Err(Error::LaunchInstructionLimit {
+            limit_bytes,
+            required_bytes,
+        }),
+        LaunchContextOutcome::Held(
+            shunt::context::LaunchContextHold::LaunchInputExceedsBound { detail },
+        ) if detail == "required prompts exceed launch count limit" => Err(Error::Conflict(
+            "required launch context exceeds the prompt count limit",
+        )),
         LaunchContextOutcome::Held(_) => Err(Error::Conflict(
             "required launch context exceeds its supported bounds",
         )),
@@ -517,6 +558,7 @@ impl Store {
             effort: pair.effort.into(),
             workflow_revision,
             admitted_at: None,
+            briefing_revision: None,
         })?;
         tx.execute(
             "INSERT INTO runs(id,runner,seed_id,launch,assignment_deadline,agent_launch_request,agent_workflow,agent_state,agent_project,capacity_group,runner_user,runner_credential)
@@ -586,7 +628,8 @@ impl Store {
         let id = run.to_string();
         runner_registry::active_user(&self.db, runner_registry::run_runner(&self.db, &id)?)?;
         runner_registry::require_live_generation(&self.db, &id)?;
-        let (cutoff, _) = pending_admission(&self.db, &id, self.keys.fingerprint(), execution)?;
+        let (cutoff, stored) =
+            pending_admission(&self.db, &id, self.keys.fingerprint(), execution)?;
         if let Some(cutoff) = cutoff {
             return Ok(Admission::Replay(cutoff));
         }
@@ -595,7 +638,9 @@ impl Store {
         runner_pickup::allow_pickup(&self.db, runner)?;
         runner_backoff::allow_launch(&self.db, runner, self.runner_backoff_now())?;
         check_fresh(&self.db, &id)?;
-        let context = resolve_inputs(&self.db, &id, activity::high_water(&self.db)?)?;
+        let mut launch: AgentLaunch = serde_json::from_str(&stored)?;
+        launch.briefing_revision = Some(CURRENT_REVISION);
+        let context = resolve_inputs(&self.db, &id, activity::high_water(&self.db)?, &launch)?;
         Ok(Admission::Pending(Box::new(AdmissionPlan {
             run,
             execution,
@@ -647,7 +692,8 @@ impl Store {
         }
         check(&tx)?;
         let cutoff = activity::high_water(&tx)?;
-        let resolved = resolve_inputs(&tx, &id, cutoff)?;
+        launch.briefing_revision = Some(CURRENT_REVISION);
+        let resolved = resolve_inputs(&tx, &id, cutoff, &launch)?;
         if local_repositories(&resolved)? != plan.repositories {
             return Err(Error::Conflict(
                 "repository context changed during admission",
@@ -1299,7 +1345,7 @@ impl Store {
         execution: Uuid,
     ) -> Result<AgentInputs> {
         self.with_agent_launch(run, key, execution, |tx, launch, cutoff| {
-            let context = resolve_inputs(tx, &run.to_string(), cutoff)?;
+            let context = resolve_inputs(tx, &run.to_string(), cutoff, &launch)?;
             Ok(AgentInputs {
                 launch,
                 activity_cutoff: cutoff,
@@ -1468,7 +1514,7 @@ impl Store {
         ) = run_record;
         let launch: AgentLaunch = serde_json::from_str(&launch)?;
         let launch_context = cutoff
-            .map(|cutoff| resolve_inputs(&self.db, &id, cutoff))
+            .map(|cutoff| resolve_inputs(&self.db, &id, cutoff, &launch))
             .transpose()?;
         let mut query = self.db.prepare(
             "SELECT c.id,c.issue_id,c.state_entry,c.outcome,h.base_version,h.blockers

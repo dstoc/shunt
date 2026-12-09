@@ -403,6 +403,7 @@ fn resolve_launch_context_inner(
     db: &Connection,
     query: &LaunchContextQuery,
     kind: Option<ContextKind>,
+    briefing: Option<shunt::context::briefing::RunBriefing>,
 ) -> Result<(LaunchContextOutcome, usize)> {
     validate_id(&query.project_id, "invalid project ID").map_err(Error::Invalid)?;
     validate_state_id(query.state_id).map_err(Error::Invalid)?;
@@ -501,6 +502,7 @@ fn resolve_launch_context_inner(
         query.state_id,
         query.activity_sequence,
         &candidates,
+        briefing,
         &query.bounds,
     )
     .map_err(Error::Invalid)?
@@ -553,8 +555,9 @@ fn resolve_launch_context_inner(
 pub(crate) fn resolve_launch_context(
     db: &Connection,
     query: &LaunchContextQuery,
+    briefing: Option<shunt::context::briefing::RunBriefing>,
 ) -> Result<LaunchContextOutcome> {
-    resolve_launch_context_inner(db, query, None).map(|(outcome, _)| outcome)
+    resolve_launch_context_inner(db, query, None, briefing).map(|(outcome, _)| outcome)
 }
 
 pub(super) fn resolve_repository_context(
@@ -569,7 +572,7 @@ pub(super) fn resolve_repository_context(
         activity_sequence: cutoff,
         bounds: LaunchBounds::default(),
     };
-    resolve_launch_context_inner(db, &query, Some(ContextKind::Repository))
+    resolve_launch_context_inner(db, &query, Some(ContextKind::Repository), None)
         .map(|(outcome, _)| outcome)
 }
 
@@ -738,7 +741,7 @@ impl Store {
         &self,
         query: &LaunchContextQuery,
     ) -> Result<LaunchContextOutcome> {
-        resolve_launch_context(&self.db, query)
+        resolve_launch_context(&self.db, query, None)
     }
 
     #[cfg(test)]
@@ -746,7 +749,7 @@ impl Store {
         &self,
         query: &LaunchContextQuery,
     ) -> Result<(LaunchContextOutcome, usize)> {
-        resolve_launch_context_inner(&self.db, query, None)
+        resolve_launch_context_inner(&self.db, query, None, None)
     }
 
     #[allow(dead_code)]
@@ -1083,7 +1086,10 @@ mod tests {
             resolved
                 .prompts
                 .iter()
-                .map(|p| (&p.source.scope, p.source.revision))
+                .filter_map(|p| match &p.source {
+                    shunt::context::PromptSource::Item(s) => Some((&s.scope, s.revision)),
+                    _ => None,
+                })
                 .collect::<Vec<_>>(),
             vec![
                 (&ContextScope::Global, 1),
@@ -1445,7 +1451,9 @@ mod tests {
             panic!("expected resolved ctx1");
         };
         assert_eq!(ctx1.instructions, "v1 body");
-        assert_eq!(ctx1.prompts[0].source.revision, 1);
+        assert!(
+            matches!(&ctx1.prompts[0].source, shunt::context::PromptSource::Item(item) if item.revision == 1)
+        );
         assert_eq!(ctx1.env[0].value, "proj-override");
         assert_eq!(ctx1.env[0].source.item_id, env_project);
 
@@ -1462,7 +1470,9 @@ mod tests {
             panic!("expected resolved ctx2");
         };
         assert_eq!(ctx2.instructions, "v2 body");
-        assert_eq!(ctx2.prompts[0].source.revision, 2);
+        assert!(
+            matches!(&ctx2.prompts[0].source, shunt::context::PromptSource::Item(item) if item.revision == 2)
+        );
         assert_eq!(ctx2.env[0].value, "global");
         assert_eq!(ctx2.env[0].source.item_id, env_global);
 

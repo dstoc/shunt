@@ -1708,6 +1708,7 @@ fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects(
                 activity_sequence: cutoff,
                 bounds: LaunchBounds::default(),
             },
+            None,
         )?
         else {
             panic!("context did not resolve")
