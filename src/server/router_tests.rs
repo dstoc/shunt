@@ -67,10 +67,14 @@ impl TestRouter {
             .await
             .unwrap();
         let status = response.status();
-        let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
-            .await
-            .unwrap()
-            .to_vec();
+        let bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            to_bytes(response.into_body(), 2 * 1024 * 1024),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("timed out reading response body (status {status}) for {uri}"))
+        .unwrap()
+        .to_vec();
         (status, bytes)
     }
 
@@ -1033,4 +1037,425 @@ async fn equal_prompt_names_keep_scope_and_position_order_after_edits_and_retire
     assert_eq!(find(second)["deleted"], true);
     assert_eq!(find(first)["deleted"], false);
     assert_eq!(find(state_prompt)["deleted"], false);
+}
+
+#[tokio::test]
+async fn issue_discovery_bounds_sparse_pages_filters_numbers_and_denies_nonowners() {
+    let srv = TestRouter::new();
+    for i in 1..=129 {
+        let title = if i == 129 { "rare word" } else { "ordinary" };
+        srv.create_issue(title).await;
+    }
+
+    // Default issue list is bounded to 32 items.
+    let (status, default_page) = srv
+        .json(
+            Method::GET,
+            "/v1/projects/default/issues",
+            Some(OWNER),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{default_page}");
+    assert_eq!(default_page["items"].as_array().unwrap().len(), 32);
+
+    // Sparse search over 129 issues returns empty page 1 with a continuation cursor,
+    // and page 2 returns issue #129 with null next_cursor.
+    let (status, first) = srv
+        .json(
+            Method::GET,
+            "/v1/projects/default/issues?search=rare",
+            Some(OWNER),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["items"], json!([]));
+    let cursor = first["next_cursor"].as_str().unwrap();
+
+    let (status, tail) = srv
+        .json(
+            Method::GET,
+            &format!("/v1/projects/default/issues?search=rare&cursor={cursor}"),
+            Some(OWNER),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{tail}");
+    assert_eq!(tail["items"].as_array().unwrap().len(), 1);
+    assert_eq!(tail["items"][0]["number"], 129);
+    assert!(tail["next_cursor"].is_null());
+
+    // Project-scoped issue numbers resolve cleanly on show and blocker links.
+    let (status, by_num) = srv
+        .json(
+            Method::GET,
+            "/v1/projects/default/issues/129",
+            Some(OWNER),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{by_num}");
+    assert_eq!(by_num["number"], 129);
+
+    let (status, _) = srv
+        .json(
+            Method::GET,
+            "/v1/projects/default/issues/0",
+            Some(OWNER),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Non-owner credentials are denied on owner discovery endpoints.
+    for denied in [None, Some(RUNNER), Some(EXTERNAL)] {
+        let (status, _) = srv
+            .json(Method::GET, "/v1/projects/default/issues", denied, None)
+            .await;
+        assert!(
+            matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+            "expected auth denial for {denied:?}, got {status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_actor_activity_oversized_snapshot_returns_conflict_and_rejects_nonactors() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("activity.sqlite");
+    let srv = TestRouter::with_path(&db_path);
+    let (status, provisioned) = srv
+        .json(
+            Method::PUT,
+            "/v1/integrations/queue-actor/key",
+            Some(OWNER),
+            Some(json!({"expected": null, "operation": "register"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{provisioned}");
+    let actor_key = provisioned["bearer"].as_str().unwrap().to_owned();
+
+    let (status, grant_view) = srv
+        .json(
+            Method::GET,
+            "/v1/integrations/queue-actor/grant",
+            Some(OWNER),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grant_view}");
+    let (status, granted) = srv
+        .json(
+            Method::PUT,
+            "/v1/integrations/queue-actor/grant",
+            Some(OWNER),
+            Some(json!({"expected": grant_view["version"], "grant": {"scope": "all", "capabilities": []}})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{granted}");
+
+    let (status, policy) = srv
+        .json(
+            Method::PUT,
+            "/v1/policy",
+            Some(OWNER),
+            Some(json!({
+                "base_revision": 1,
+                "source": "package shunt.routing\ndestination := {\"kind\":\"any_actor\"}",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{policy}");
+
+    // Seed 129 issues and populate their agent_routes projections so legacy actor
+    // snapshot exceeds its 128-issue bound.
+    for i in 0..129 {
+        srv.create_issue(&format!("queue fixture {i}")).await;
+    }
+    drop(srv);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    conn.execute(
+        "INSERT INTO agent_routes
+         SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
+                h.revision,p.revision,i.id,'any_actor',NULL,NULL
+         FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let srv = TestRouter::with_path(&db_path);
+
+    // Legacy /v1/activity?snapshot=true fails closed with 409 Conflict once >128 routed issues exist.
+    let (status, raw) = srv
+        .send(
+            Method::GET,
+            "/v1/activity?snapshot=true",
+            Some(&actor_key),
+            None,
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "{}",
+        String::from_utf8_lossy(&raw)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&raw),
+        shunt::activity::ACTOR_SNAPSHOT_LIMIT_CONFLICT
+    );
+
+    // Unauthenticated and runner credentials cannot subscribe to actor activity.
+    for denied in [None, Some(RUNNER)] {
+        let (status, _) = srv
+            .send(
+                Method::GET,
+                "/v1/activity?snapshot=true",
+                denied,
+                None,
+                Vec::new(),
+            )
+            .await;
+        assert!(
+            matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+            "expected auth denial for {denied:?}, got {status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn duplicate_mixed_cycles_and_self_links_are_rejected_atomically() {
+    let srv = TestRouter::new();
+    let a = srv.create_issue("Issue A").await["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let b = srv.create_issue("Issue B").await["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Self-duplicate is rejected.
+    let (status, _) = srv
+        .json(
+            Method::POST,
+            &format!("/v1/projects/default/issues/{a}/duplicate"),
+            Some(OWNER),
+            Some(json!({"action": "add", "target": a})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Block B on A, then trying to mark A as a duplicate of B forms a mixed cycle and must fail.
+    let (status, _) = srv
+        .json(
+            Method::PUT,
+            &format!("/v1/issues/{b}/blockers/{a}"),
+            Some(OWNER),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _) = srv
+        .json(
+            Method::POST,
+            &format!("/v1/projects/default/issues/{a}/duplicate"),
+            Some(OWNER),
+            Some(json!({"action": "add", "target": b})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Verify A remains non-duplicate after the rejected cycle write.
+    let (status, detail_a) = srv
+        .json(
+            Method::GET,
+            &format!("/v1/projects/default/issues/{a}"),
+            Some(OWNER),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(detail_a["duplicate_of"].is_null());
+}
+
+#[tokio::test]
+async fn named_integrations_isolate_grants_and_enforce_actor_transition_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("integrations.sqlite");
+    let srv = TestRouter::with_path(&db_path);
+    let wf_id = Uuid::new_v4();
+    let s1 = Uuid::new_v4();
+    let s2 = Uuid::new_v4();
+
+    // Create a workflow where only named external actor "alpha" can take "complete".
+    let (status, wf) = srv
+        .json(
+            Method::POST,
+            "/v1/workflows",
+            Some(OWNER),
+            Some(json!({
+                "id": wf_id,
+                "name": "Actor Isolation Flow",
+                "initial_state_id": s1,
+                "states": [
+                    {"id": s1, "name": "Build", "category": "active", "position": 0},
+                    {"id": s2, "name": "Done", "category": "terminal", "position": 1},
+                ],
+                "transitions": [{
+                    "id": Uuid::new_v4(),
+                    "action": "complete",
+                    "source_state_id": s1,
+                    "destination_state_id": s2,
+                    "actors": [{"kind": "external", "name": "alpha"}],
+                    "requirements": [],
+                }],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{wf}");
+
+    let (status, pickup) = srv
+        .json(
+            Method::GET,
+            "/v1/projects/default/pickup",
+            Some(OWNER),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = srv
+        .json(
+            Method::PUT,
+            "/v1/projects/default/default-workflow",
+            Some(OWNER),
+            Some(json!({"base_revision": pickup["revision"], "workflow_id": wf_id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Route to any_actor so both integrations can see the route, while workflow restricts transition to "alpha".
+    let (status, _) = srv
+        .json(
+            Method::PUT,
+            "/v1/policy",
+            Some(OWNER),
+            Some(json!({
+                "base_revision": 1,
+                "source": "package shunt.routing\ndestination := {\"kind\":\"any_actor\"}",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Register two named integrations: "alpha" (granted default) and "beta" (granted default).
+    let mut keys = std::collections::BTreeMap::new();
+    for actor in ["alpha", "beta"] {
+        let (status, p) = srv
+            .json(
+                Method::PUT,
+                &format!("/v1/integrations/{actor}/key"),
+                Some(OWNER),
+                Some(json!({"expected": null, "operation": "register"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{p}");
+        keys.insert(actor, p["bearer"].as_str().unwrap().to_owned());
+
+        let (status, gv) = srv
+            .json(
+                Method::GET,
+                &format!("/v1/integrations/{actor}/grant"),
+                Some(OWNER),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{gv}");
+        let (status, g) = srv
+            .json(
+                Method::PUT,
+                &format!("/v1/integrations/{actor}/grant"),
+                Some(OWNER),
+                Some(json!({
+                    "expected": gv["version"],
+                    "grant": {"scope": "selected", "project_ids": ["default"], "capabilities": []},
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{g}");
+    }
+
+    let issue = srv.create_issue("Actor scoped work").await;
+    let id = issue["issue_id"].as_str().unwrap().to_owned();
+    drop(srv);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    conn.execute(
+        "INSERT INTO agent_routes
+         SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
+                h.revision,p.revision,i.id,'any_actor',NULL,NULL
+         FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let srv = TestRouter::with_path(&db_path);
+
+    // "beta" observes no available actions and is rejected on the transition.
+    let (status, beta_wf) = srv
+        .json(
+            Method::GET,
+            &format!("/v1/integration/projects/default/issues/{id}/workflow"),
+            Some(&keys["beta"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{beta_wf}");
+    assert_eq!(beta_wf["available_actions"], json!([]));
+
+    let (status, _) = srv
+        .json(
+            Method::POST,
+            &format!("/v1/integration/projects/default/issues/{id}/transition/complete"),
+            Some(&keys["beta"]),
+            Some(json!({
+                "base_version": beta_wf["version"],
+                "workflow_revision": beta_wf["workflow_revision"],
+            })),
+        )
+        .await;
+    assert!(
+        matches!(status, StatusCode::FORBIDDEN | StatusCode::CONFLICT),
+        "expected beta transition denial, got {status}"
+    );
+
+    // "alpha" observes "complete" and succeeds.
+    let (status, alpha_wf) = srv
+        .json(
+            Method::GET,
+            &format!("/v1/integration/projects/default/issues/{id}/workflow"),
+            Some(&keys["alpha"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{alpha_wf}");
+    assert_eq!(alpha_wf["available_actions"], json!(["complete"]));
+
+    let (status, done) = srv
+        .json(
+            Method::POST,
+            &format!("/v1/integration/projects/default/issues/{id}/transition/complete"),
+            Some(&keys["alpha"]),
+            Some(json!({
+                "base_version": alpha_wf["version"],
+                "workflow_revision": alpha_wf["workflow_revision"],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["workflow_state"], s2.to_string());
 }

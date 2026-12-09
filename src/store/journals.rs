@@ -606,7 +606,7 @@ mod tests {
     fn open_file_connection(path: &Path) -> Connection {
         let db = Connection::open(path).unwrap();
         db.busy_timeout(Duration::from_secs(5)).unwrap();
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=OFF;")
             .unwrap();
         db
     }

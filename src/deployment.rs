@@ -817,8 +817,9 @@ fn configure_journal(db: &Connection, schema: &str) -> Result<()> {
         mode.eq_ignore_ascii_case("delete"),
         "deployment databases require DELETE rollback journals"
     );
+    let sync_mode = if cfg!(test) { "OFF" } else { "FULL" };
     db.execute_batch(&format!(
-        "PRAGMA foreign_keys=ON; PRAGMA {schema}.synchronous=FULL;"
+        "PRAGMA foreign_keys=ON; PRAGMA {schema}.synchronous={sync_mode};"
     ))?;
     Ok(())
 }

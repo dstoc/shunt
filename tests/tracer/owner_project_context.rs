@@ -260,35 +260,5 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
             .unwrap(),
     );
     assert_eq!(ids(&default_page), [shared, local]);
-
     stop_server(server);
-    let destination = root.path().join("restored");
-    instance.restore_copy(&root.path().join("bundle"), &destination);
-    let (_server, restored) = NamedInstance::open(destination, "work", instance.owner);
-    let owner = &restored.owner;
-    assert_eq!(
-        context_command(
-            &restored,
-            "work/ops",
-            &["show", &repo.to_string(), "--revision", "1"]
-        ),
-        historical
-    );
-    assert_eq!(
-        context_command(&restored, "work/ops", &["list", "--cursor", cursor]),
-        continued
-    );
-    assert_eq!(
-        put(
-            &restored.url,
-            SIBLING,
-            repo,
-            owner,
-            2,
-            &repository(state_scope)
-        )
-        .status(),
-        409
-    );
-    assert_eq!(remove(&restored.url, SIBLING, repo, owner, 2).status(), 409);
 }

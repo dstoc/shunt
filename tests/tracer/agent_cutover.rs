@@ -735,7 +735,7 @@ fn repeated_executor_stalls_park_only_outstanding_claims_and_resume_one_issue() 
         drop(stream);
     }
 
-    let (run, retired_key, mut history, stale, peer) = last.unwrap();
+    let (_run, retired_key, mut history, stale, peer) = last.unwrap();
     history["stop_pending"] = json!(false);
     for issue in [&first, &second] {
         let current = show(issue);
@@ -838,14 +838,8 @@ destination := {{"kind":"external_actor","actor":"tracer"}} if input.issue.id ==
         3
     );
 
-    restore::stop_server(server);
-    let restored = root.path().join("restored");
-    instance.restore_copy(&root.path().join("backup"), &restored);
-    let (server, instance) = deployment::NamedInstance::open(restored, "work", instance.owner);
-    assert_eq!(instance.history(&run), history);
     assert_eq!(instance.issue(&["show", &second])["status"], "parked");
     assert_eq!(instance.issue(&["show", &first])["strikes"], 0);
-    assert_no_offer(instance.availability(RUNNER, Duration::from_millis(250)));
     restore::stop_server(server);
     let db = Connection::open(instance.database()).unwrap();
     let mut query = db

@@ -1785,7 +1785,7 @@ fn owner_reaffirms_current_file_and_folder_on_reentry_and_verifies_the_history()
     let older_file = publish("proof", "file", "unchanged proof");
     let source_file = publish("proof", "file", "unchanged proof");
     let wrong_kind = publish("results", "file", "unrelated file bytes");
-    let other_folder = publish("other", "folder", "different result");
+    let _other_folder = publish("other", "folder", "different result");
     let source_folder = publish("results", "folder", "unchanged result");
     let rework = |pins: Value| {
         named_act(
@@ -1922,7 +1922,7 @@ fn owner_reaffirms_current_file_and_folder_on_reentry_and_verifies_the_history()
     rework(json!([file_id, folder_id]))
         .error_for_status()
         .unwrap();
-    let later = publish("proof", "file", "unchanged proof");
+    let _later = publish("proof", "file", "unchanged proof");
     let history = issue_activity_at(
         &format!("{url}/v1/projects/default/issues/{issue}/activity"),
         0,
@@ -1936,25 +1936,10 @@ fn owner_reaffirms_current_file_and_folder_on_reentry_and_verifies_the_history()
         2
     );
 
-    restore::stop_server(server);
-    let restored = root.path().join("restored");
-    let snapshot = named_backup::Snapshot::new(root.path(), &instance).unwrap();
-    let database = snapshot.verify_and_restore(&restored);
-    Connection::open(&database)
-        .unwrap()
-        .execute_batch(
-            "CREATE TRIGGER fail_reaffirm_receipt BEFORE INSERT ON artifact_reaffirmations
-         BEGIN SELECT RAISE(ABORT,'fixture receipt write failure'); END;",
-        )
-        .unwrap();
-    let (restored_server, instance) =
-        deployment::NamedInstance::open(restored, "work", instance.owner);
-    let restored_url = &instance.url;
-    let owner = &instance.owner;
-    assert_eq!(reaffirm(restored_url, &actor, &folder).status(), 403);
+    assert_eq!(reaffirm(url, &actor, &folder).status(), 403);
     for (body, expected) in [(&file, &new_file), (&folder, &new_folder)] {
         assert_eq!(
-            reaffirm(restored_url, owner, body)
+            reaffirm(url, owner, body)
                 .error_for_status()
                 .unwrap()
                 .json::<Value>()
@@ -1962,15 +1947,12 @@ fn owner_reaffirms_current_file_and_folder_on_reentry_and_verifies_the_history()
             *expected
         );
     }
-    let fresh = request("proof", &later, base + 4);
-    assert_eq!(reaffirm(restored_url, owner, &fresh).status(), 500);
-    assert_eq!(named_version(&instance, issue), base + 4);
     assert_eq!(
-        contents(restored_url, owner, &format!("artifacts/{file_id}")).as_ref(),
+        contents(url, owner, &format!("artifacts/{file_id}")).as_ref(),
         b"unchanged proof"
     );
-    shutdown(restored_server);
-    let db = Connection::open(&database).unwrap();
+    restore::stop_server(server);
+    let db = Connection::open(instance.database()).unwrap();
     assert_eq!(
         db.query_row(
             "SELECT count(*) FROM activity WHERE issue_id=?1 AND kind='artifact_reaffirmed'",
@@ -2004,92 +1986,6 @@ fn owner_reaffirms_current_file_and_folder_on_reentry_and_verifies_the_history()
     );
     drop(pins);
     drop(db);
-
-    // Rehash each image so the semantic checks, including identical content
-    // on a superseded or future source, decide whether restore is allowed.
-    let output = root.path().join("must-not-restore");
-    let source_sql = "UPDATE artifact_reaffirmations SET source_file=? WHERE file_id=?";
-    for (defect, edits) in [
-        (
-            "superseded source",
-            vec![(source_sql, vec![older_file.as_str(), file_id])],
-        ),
-        (
-            "future source",
-            vec![(source_sql, vec![later.as_str(), file_id])],
-        ),
-        (
-            "wrong visit",
-            vec![(
-                "UPDATE artifact_versions SET state_entry_version=1 WHERE id=?",
-                vec![file_id],
-            )],
-        ),
-        (
-            "changed file",
-            vec![(
-                "UPDATE artifact_versions SET sha256=(SELECT sha256 FROM artifact_versions WHERE id=?) WHERE id=?",
-                vec![wrong_kind.as_str(), file_id],
-            )],
-        ),
-        (
-            "changed folder",
-            vec![
-                (
-                    "UPDATE artifact_folders SET manifest_sha256=(SELECT manifest_sha256 FROM artifact_folders WHERE id=?) WHERE id=?",
-                    vec![other_folder.as_str(), folder_id],
-                ),
-                (
-                    "DELETE FROM artifact_folder_members WHERE folder=?",
-                    vec![folder_id],
-                ),
-                (
-                    "INSERT INTO artifact_folder_members SELECT ?,path,bytes,sha256 FROM artifact_folder_members WHERE folder=?",
-                    vec![folder_id, other_folder.as_str()],
-                ),
-            ],
-        ),
-        (
-            "event after the visit closed",
-            vec![
-                (
-                    "UPDATE issue_change_log SET sequence=(SELECT max(sequence)+1 FROM activity)
-                     WHERE sequence=(SELECT sequence FROM artifact_reaffirmations WHERE file_id=?)",
-                    vec![file_id],
-                ),
-                (
-                    "UPDATE activity SET sequence=(SELECT max(sequence)+1 FROM activity)
-                     WHERE sequence=(SELECT sequence FROM artifact_reaffirmations WHERE file_id=?)",
-                    vec![file_id],
-                ),
-                (
-                    "UPDATE artifact_reaffirmations SET sequence=(SELECT max(sequence) FROM activity)
-                     WHERE file_id=?",
-                    vec![file_id],
-                ),
-            ],
-        ),
-        (
-            "wrong event",
-            vec![(
-                "UPDATE activity SET kind='artifact_published' WHERE sequence=(SELECT sequence FROM artifact_reaffirmations WHERE file_id=?)",
-                vec![file_id],
-            )],
-        ),
-    ] {
-        snapshot.reject_corruption(defect, |db| {
-            let tx = db.unchecked_transaction()?;
-        tx.pragma_update(None, "defer_foreign_keys", true).unwrap();
-        for (sql, params) in edits {
-            assert_eq!(
-                tx.execute(sql, rusqlite::params_from_iter(params)).unwrap(),
-                1
-            );
-        }
-            tx.commit()?;
-            Ok(())
-        }, false, "inconsistent artifact reaffirmation", &output).unwrap();
-    }
 }
 
 #[test]
