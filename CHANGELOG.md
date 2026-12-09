@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/dstoc/shunt/compare/v0.4.0...v0.4.1) (2026-12-09)
+
+
+### Features
+
+* support file-mounted credentials ([#327](https://github.com/dstoc/shunt/issues/327)) ([a314450](https://github.com/dstoc/shunt/commit/a314450f3f66b0b59a579ccb091e12741ce70b6c))
+
 ## [0.4.0](https://github.com/dstoc/shunt/compare/v0.3.0...v0.4.0) (2026-12-09)
 
 
