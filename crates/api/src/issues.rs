@@ -1,5 +1,6 @@
 //! Qualified project issue list, integration detail, and comment contracts.
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 pub const MAX_PAGE: usize = 32;
@@ -103,4 +104,70 @@ pub fn validate_comment_body(body: &str) -> Result<(), &'static str> {
 pub struct CommentReceipt {
     pub issue_version: i64,
     pub sequence: i64,
+}
+
+/// Maximum UTF-8 bytes in an issue description.
+pub const ISSUE_DESCRIPTION_LIMIT: usize = 8192;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateIssue<T: Ord = Uuid> {
+    pub request_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<Uuid>,
+    pub title: String,
+    pub description: Option<String>,
+    #[serde(default)]
+    pub blocked_by: BTreeSet<T>,
+    #[serde(default)]
+    pub blocks: BTreeSet<T>,
+    pub duplicate_of: Option<T>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+pub struct Created {
+    pub issue_id: Uuid,
+}
+
+const MAX_LABEL_BYTES: usize = 64;
+
+pub fn valid_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= MAX_LABEL_BYTES
+        && label.trim() == label
+        && !label.chars().any(char::is_control)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabelChange {
+    pub base_version: i64,
+    pub label: String,
+    pub operation: LabelOperation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelOperation {
+    Add,
+    Remove,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+pub struct LabelChangeReceipt {
+    pub version: i64,
+    pub changed: bool,
+}
+
+pub const ISSUE_TITLE_LIMIT: usize = 8192;
+pub fn valid_title(title: &str) -> bool {
+    !title.trim().is_empty() && title.len() <= ISSUE_TITLE_LIMIT
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditIssue {
+    pub task: String,
+    pub base_version: i64,
 }

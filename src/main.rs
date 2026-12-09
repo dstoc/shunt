@@ -349,7 +349,7 @@ enum Issue {
         /// Issue UUID, instance/project/number, or number in scope.
         id: IssueReference,
         #[command(flatten)]
-        edit: issue_edit::EditIssue,
+        edit: issue_edit::EditArgs,
     },
     /// Move an issue to another workflow state.
     ///
@@ -1081,8 +1081,11 @@ fn main() -> Result<()> {
                 }
                 Issue::Edit { id, edit } => {
                     let path = project.owner_show_path(&id, cli.project.as_deref())?;
-                    client::request(api.request(reqwest::Method::PATCH, &path, &key).json(&edit))
-                        .context(
+                    client::request(
+                        api.request(reqwest::Method::PATCH, &path, &key)
+                            .json(&issue_edit::EditIssue::from(edit)),
+                    )
+                    .context(
                         "edit failed. Inspect the same project-qualified issue before retrying",
                     )?;
                     return Ok(());

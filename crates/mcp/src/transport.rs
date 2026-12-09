@@ -95,9 +95,9 @@ async fn handle(State(s): State<Service>, headers: HeaderMap, request: Request) 
         Err(err) => return rejected_frame(err.status()),
     };
     let limit = if frame["method"] == "tools/call" {
-        frame["params"]["name"]
-            .as_str()
-            .and_then(api::config::large_frame_limit)
+        frame["params"]["name"].as_str().and_then(|name| {
+            api::config::large_frame_limit(name).or_else(|| api::triage::large_frame_limit(name))
+        })
     } else {
         None
     }
@@ -165,6 +165,7 @@ async fn handle(State(s): State<Service>, headers: HeaderMap, request: Request) 
                 && !api::runs::recognized(name)
                 && !api::artifacts::recognized(name)
                 && !api::knowledge::recognized(name)
+                && !api::triage::recognized(name)
             {
                 return rpc_error(id.clone(), -32602, "Unknown tool");
             }
