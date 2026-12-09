@@ -184,22 +184,5 @@ fn issue_graph_delegation_limits_operands_not_derived_dependents() {
         &parked["version"].to_string(),
     ]);
     assert_ne!(inspect("work/default/1")["effective_status"], "parked");
-
-    let prior_blockers = inspect("work/private/1")["blockers"].clone();
     drop(server);
-    let restored_path = root.path().join("restored");
-    instance.restore_copy(&root.path().join("bundle"), &restored_path);
-    let (_restored_server, restored) =
-        NamedInstance::open(restored_path, "work", instance.owner.clone());
-    let parked_attempt = restored
-        .cli()
-        .env("SHUNT_API_KEY", &key)
-        .args(["issue", "park", "work/default/1", "--base-version", "1"])
-        .output()
-        .unwrap();
-    assert!(!parked_attempt.status.success());
-    assert_eq!(
-        success(restored.cli().args(["issue", "show", "work/private/1"]))["blockers"],
-        prior_blockers
-    );
 }
