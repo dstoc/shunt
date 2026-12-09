@@ -264,10 +264,18 @@ impl<A: Authority, R: Receiver> Engine<A, R> {
         };
         // No SQLite lock while a resumed SSE connection waits for its first page.
         // Invalid checkpoints get a quiet opening; transient errors leave the cursor untouched.
-        let mut read = self.api.feed(&feed.project, Some(&feed.cursor)).await;
-        if matches!(read, Ok(Read::Reset)) {
-            read = self.api.feed(&feed.project, None).await;
-        }
+        let read = match self.api.feed(&feed.project, Some(&feed.cursor)).await {
+            Ok(Read::Reset) => {
+                let fresh = self.api.feed(&feed.project, None).await;
+                if matches!(&fresh, Ok(Read::Frame { .. })) {
+                    eprintln!(
+                        "Shunt MCP: rejected routed checkpoint; restarting from a quiet snapshot"
+                    );
+                }
+                fresh
+            }
+            other => other,
+        };
         let mut store = self.store.lock().await;
         match read {
             Ok(Read::Frame { cursor, entered }) => {

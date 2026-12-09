@@ -16,6 +16,7 @@ pub(super) struct Store {
     // sqlite's record locks are separate from this process-wide advisory file lock.
     // Hold it until the connection closes so separate adapters never race deliveries.
     _exclusive: File,
+    last_feed: String,
 }
 
 pub(super) struct Delivery {
@@ -110,7 +111,7 @@ impl Store {
         );
         // Additive tables: existing synthetic subscriptions and their retry IDs are untouched.
         tx.execute_batch("CREATE TABLE IF NOT EXISTS routed_feed(subscription TEXT PRIMARY KEY REFERENCES subscription(id) ON DELETE CASCADE,
-            cursor TEXT NOT NULL, turn INTEGER NOT NULL DEFAULT 0);
+            cursor TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS routed_outbox(event_id TEXT PRIMARY KEY,
             subscription TEXT NOT NULL REFERENCES routed_feed(subscription) ON DELETE CASCADE,
             issue TEXT NOT NULL,body BLOB NOT NULL,due INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,
@@ -120,6 +121,7 @@ impl Store {
         Ok(Self {
             db,
             _exclusive: file,
+            last_feed: String::new(),
         })
     }
 
@@ -128,10 +130,19 @@ impl Store {
             .execute("DELETE FROM subscription WHERE expires<=?1", [now])?;
         self.db.execute("UPDATE subscription SET previous_key=NULL, previous_until=0 WHERE previous_key IS NOT NULL AND previous_until<=?1", [now])?;
         self.db.execute("UPDATE outbox SET status='attempts_exhausted' WHERE status='pending' AND attempts>=?1 AND due<=?2",params![MAX_ATTEMPTS,now])?;
-        self.db.execute(
-            "DELETE FROM routed_outbox WHERE status!='pending' OR (attempts>=?1 AND due<=?2)",
+        // Routed rows can accumulate indefinitely over the life of a subscription;
+        // report exhausted delivery attempts without logging issue, cursor or receiver.
+        if self.db.execute(
+            "DELETE FROM routed_outbox WHERE status='pending' AND attempts>=?1 AND due<=?2",
             params![MAX_ATTEMPTS, now],
-        )?;
+        )? > 0
+        {
+            eprintln!(
+                "Shunt MCP: routed delivery attempts exhausted; reconcile with list_routed_issues"
+            );
+        }
+        self.db
+            .execute("DELETE FROM routed_outbox WHERE status!='pending'", [])?;
         Ok(())
     }
     pub fn remove(&self, id: &str) -> Result<()> {
@@ -227,12 +238,13 @@ impl Store {
         Ok(())
     }
     pub fn next_feed(&mut self, now: i64) -> Result<Option<Feed>> {
-        let tx = self.db.transaction()?;
-        let next=tx.query_row("SELECT f.subscription,s.project,f.cursor FROM routed_feed f JOIN subscription s ON s.id=f.subscription WHERE s.expires>?1 AND NOT EXISTS (SELECT 1 FROM routed_outbox o WHERE o.subscription=f.subscription AND o.status='pending') ORDER BY f.turn,f.subscription LIMIT 1",[now],|r|Ok(Feed{id:r.get(0)?,project:r.get(1)?,cursor:r.get(2)?})).optional()?;
+        let next=self.db.query_row("SELECT f.subscription,s.project,f.cursor FROM routed_feed f JOIN subscription s ON s.id=f.subscription
+            WHERE s.expires>?1 AND NOT EXISTS (SELECT 1 FROM routed_outbox o WHERE o.subscription=f.subscription AND o.status='pending')
+            ORDER BY (f.subscription<=?2),f.subscription LIMIT 1",params![now,self.last_feed],
+            |r|Ok(Feed{id:r.get(0)?,project:r.get(1)?,cursor:r.get(2)?})).optional()?;
         if let Some(f) = &next {
-            tx.execute("UPDATE routed_feed SET turn=(SELECT MAX(turn)+1 FROM routed_feed) WHERE subscription=?1",[&f.id])?;
+            self.last_feed.clone_from(&f.id);
         }
-        tx.commit()?;
         Ok(next)
     }
     // Guard with the previous cursor. Unsubscribe + resubscribe while a read was

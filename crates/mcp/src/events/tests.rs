@@ -10,25 +10,13 @@ use std::sync::{
 const ORIGIN: &str = "https://receiver.example";
 const SUB: &str = "events/subscribe";
 const UNSUB: &str = "events/unsubscribe";
-struct Auth(
-    Arc<AtomicBool>,
-    Arc<std::sync::Mutex<std::collections::VecDeque<Read>>>,
-);
+struct Auth(Arc<AtomicBool>);
 impl Authority for Auth {
-    async fn feed(&self, p: &str, c: Option<&str>) -> Result<Read> {
-        if !self.allows(p).await? {
-            return Ok(Read::Denied);
-        }
-        if c.is_none() {
-            return Ok(Read::Frame {
-                cursor: format!("s{}", Uuid::new_v4().simple()),
-                entered: Vec::new(),
-            });
-        }
-        Ok(self.1.lock().unwrap().pop_front().unwrap_or(Read::Idle))
+    async fn feed(&self, _: &str, _: Option<&str>) -> Result<Read> {
+        panic!("synthetic event must not read feed")
     }
-    async fn current(&self, p: &str, _: Uuid) -> Result<bool> {
-        self.allows(p).await
+    async fn current(&self, _: &str, _: Uuid) -> Result<bool> {
+        panic!("synthetic event must not inspect an issue")
     }
     fn binding(&self) -> &str {
         "test-principal"
@@ -69,7 +57,6 @@ impl Receiver for Arc<Mock> {
 struct Fixture {
     root: tempfile::TempDir,
     mock: Arc<Mock>,
-    frames: Arc<std::sync::Mutex<std::collections::VecDeque<Read>>>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -77,7 +64,6 @@ impl Fixture {
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         Self {
             root,
-            frames: Default::default(),
             mock: Arc::new(Mock {
                 allowed: Arc::new(AtomicBool::new(true)),
                 now: Arc::new(AtomicI64::new(1_800_000_000_000)),
@@ -93,7 +79,7 @@ impl Fixture {
         Engine::open(
             &self.root.path().join("events.db"),
             ORIGIN,
-            Auth(Arc::clone(&self.mock.allowed), self.frames.clone()),
+            Auth(Arc::clone(&self.mock.allowed)),
             Arc::clone(&self.mock),
             Arc::new(move || Ok(now.load(SeqCst))),
         )
@@ -289,3 +275,5 @@ async fn subscription_capacity_and_mutex_wait_are_bounded() {
     e.rpc(UNSUB, params(0, None)).await.unwrap();
     assert!(e.rpc(SUB, params(90, Some(0))).await.is_ok());
 }
+
+mod routed;
