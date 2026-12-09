@@ -1,5 +1,7 @@
 use super::*;
-use crate::artifacts::{CheckUpload, FindVersion, ListNames, Reaffirm, Receipt, ShowVersions, Upload, Version};
+use crate::artifacts::{
+    CheckUpload, FindVersion, ListNames, Reaffirm, Receipt, ShowVersions, Upload, Version,
+};
 use crate::store::artifacts::AttachmentAuthority;
 use axum::{
     extract::{FromRequest, Request, rejection::QueryRejection},

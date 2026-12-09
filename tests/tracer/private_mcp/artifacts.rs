@@ -34,21 +34,6 @@ fn mcp_entry_point_reads_artifact_metadata_without_content_or_other_grants() {
     );
     let (_mcp, url) = start(&instance, root.path(), &key);
 
-    let grant = |capabilities: &[&str]| {
-        let path = format!("{}/v1/integrations/ci/grant", instance.url);
-        let observed: Value = http()
-            .get(&path)
-            .bearer_auth(&instance.owner)
-            .send()
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .unwrap();
-        http().put(&path).bearer_auth(&instance.owner)
-            .json(&json!({"expected":observed["version"],"grant":{"scope":"selected","project_ids":["default"],"capabilities":capabilities}}))
-            .send().unwrap().error_for_status().unwrap();
-    };
     let read = |tool, args| {
         let result = call(&url, tool, args);
         assert_eq!(result["isError"], false, "{result}");
@@ -64,12 +49,12 @@ fn mcp_entry_point_reads_artifact_metadata_without_content_or_other_grants() {
         result["structuredContent"].clone()
     };
     let args = json!({"project":"default","issue":"1"});
-    grant(&["read-issues"]);
+    grant_artifacts(&instance, &["read-issues"]);
     assert_eq!(
         call(&url, "list_issue_artifacts", args.clone())["isError"],
         true
     );
-    grant(&["read-artifacts"]);
+    grant_artifacts(&instance, &["read-artifacts"]);
 
     let names = read("list_issue_artifacts", args.clone());
     assert_eq!(names["items"][0]["name"], name);
@@ -109,6 +94,76 @@ fn mcp_entry_point_reads_artifact_metadata_without_content_or_other_grants() {
         )["isError"],
         true
     );
-    grant(&[]);
+    grant_artifacts(&instance, &[]);
     assert_eq!(call(&url, "list_issue_artifacts", args)["isError"], true);
+}
+
+fn grant_artifacts(instance: &NamedInstance, capabilities: &[&str]) {
+    let path = format!("{}/v1/integrations/ci/grant", instance.url);
+    let observed: Value = http()
+        .get(&path)
+        .bearer_auth(&instance.owner)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    http().put(&path).bearer_auth(&instance.owner)
+            .json(&json!({"expected":observed["version"],"grant":{"scope":"selected","project_ids":["default"],"capabilities":capabilities}}))
+            .send().unwrap().error_for_status().unwrap();
+}
+
+#[test]
+fn mcp_attaches_inline_evidence_only_under_current_route_and_grant() {
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let mut definition = queue_definition();
+    definition["transitions"][0]["actors"][0]["name"] = json!("ci");
+    instance.install_default_workflow(definition);
+    let (_, key) = register_actor_with(
+        instance.instance_cli(),
+        &instance.url,
+        &instance.owner,
+        "ci",
+        &root.path().join("ci.key"),
+    );
+    let _issue = instance.issue(&["create", "--title", "Inline evidence"]);
+    let (_mcp, url) = start(&instance, root.path(), &key);
+    grant_artifacts(&instance, &["attach-artifacts"]);
+    instance.set_policy(
+        1,
+        "package shunt.routing\ndestination := {\"kind\":\"external_actor\",\"actor\":\"ci\"}",
+    );
+    let mut version = 0;
+    wait_until(|| {
+        let action = call(
+            &url,
+            "list_routed_issue_actions",
+            json!({"project":"default","issue":"1"}),
+        );
+        if let Some(v) = action["structuredContent"]["version"].as_i64() {
+            version = v;
+            true
+        } else {
+            false
+        }
+    });
+    let args = json!({"project":"default","issue":"1","base_version":version,"name":"Review","request_id":Uuid::new_v4(),"artifact":{"kind":"pull_request","url":"https://example.test/pull/42"}});
+    let tool = "attach_issue_artifact";
+    let first = call(&url, tool, args.clone());
+    assert_eq!(first["isError"], false, "{first}");
+    assert_eq!(first["structuredContent"]["issue_version"], version + 1);
+    assert_eq!(first["structuredContent"]["version"], 1);
+    assert_eq!(call(&url, tool, args.clone()), first);
+    assert_eq!(
+        call(
+            &url,
+            "show_issue_artifact",
+            json!({"project":"default","issue":"1","name":"Review"})
+        )["isError"],
+        true
+    );
+    grant_artifacts(&instance, &[]);
+    assert_eq!(call(&url, tool, args)["isError"], true);
 }

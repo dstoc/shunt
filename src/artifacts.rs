@@ -16,8 +16,8 @@ use crate::issue_reference::{ConfiguredProject, IssueReference, RunIssueScope};
 
 use crate::{client, store::Error};
 
-pub use shunt_api::artifacts::{LIMIT, Upload, Receipt};
 use shunt_api::artifacts::valid_url;
+pub use shunt_api::artifacts::{LIMIT, Receipt, Upload};
 
 pub struct Checked {
     pub(crate) upload: Upload,

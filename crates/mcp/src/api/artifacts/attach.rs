@@ -1,6 +1,9 @@
 use super::*;
 use ring::digest::{SHA256, digest};
-use shunt_api::{artifacts::{LIMIT, Receipt, Upload, valid_media_type, valid_url}, config::ArtifactKind};
+use shunt_api::{
+    artifacts::{LIMIT, Receipt, Upload, valid_media_type, valid_url},
+    config::ArtifactKind,
+};
 use uuid::Uuid;
 
 pub(super) const TOOL: &str = "attach_issue_artifact";
@@ -25,54 +28,122 @@ struct Args {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Inline {
-    Text { text: String, content_type: Option<String> },
-    Link { url: String },
-    PullRequest { url: String },
+    Text {
+        text: String,
+        content_type: Option<String>,
+    },
+    Link {
+        url: String,
+    },
+    PullRequest {
+        url: String,
+    },
 }
 
 impl Api {
     pub(super) async fn attach_inline(&self, args: Value) -> Result<Value> {
-        let Args {project, issue, name, request_id, base_version, artifact} = parse(args)?;
-        let path = format!("{}/artifacts", self.issue(&project,&issue)?);
+        let Args {
+            project,
+            issue,
+            name,
+            request_id,
+            base_version,
+            artifact,
+        } = parse(args)?;
+        let path = format!("{}/artifacts", self.issue(&project, &issue)?);
         ensure!(valid_artifact_name(&name), "invalid artifact name");
-        ensure!(base_version > 0, "expected a positive observed issue version");
+        ensure!(
+            base_version > 0,
+            "expected a positive observed issue version"
+        );
         let (kind, bytes, content_type) = match artifact {
-            Inline::Text{text, content_type} => {
-                ensure!(content_type.as_deref().is_none_or(valid_media_type), "invalid text content type");
+            Inline::Text { text, content_type } => {
+                ensure!(
+                    content_type.as_deref().is_none_or(valid_media_type),
+                    "invalid text content type"
+                );
                 (ArtifactKind::Text, text, content_type)
             }
-            Inline::Link{url} => (ArtifactKind::Link, url, None),
-            Inline::PullRequest{url} => (ArtifactKind::PullRequest, url, None),
+            Inline::Link { url } => (ArtifactKind::Link, url, None),
+            Inline::PullRequest { url } => (ArtifactKind::PullRequest, url, None),
         };
         ensure!(bytes.len() <= LIMIT, "inline artifact exceeds 64 KiB");
         if kind != ArtifactKind::Text {
-            ensure!(valid_url(&bytes, kind == ArtifactKind::PullRequest), "invalid artifact URL");
+            ensure!(
+                valid_url(&bytes, kind == ArtifactKind::PullRequest),
+                "invalid artifact URL"
+            );
         }
-        let query=Upload{name,request_id,base_version,sha256:hex::encode(digest(&SHA256,bytes.as_bytes())),kind,content_type,project:None};
-        let response = self.request(Method::POST,path).query(&query).body(bytes).send().await.map_err(|_| anyhow::anyhow!(UNKNOWN))?;
-        let status=response.status();
+        let query = Upload {
+            name,
+            request_id,
+            base_version,
+            sha256: hex::encode(digest(&SHA256, bytes.as_bytes())),
+            kind,
+            content_type,
+            project: None,
+        };
+        let response = self
+            .request(Method::POST, path)
+            .query(&query)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!(UNKNOWN))?;
+        let status = response.status();
         if status == reqwest::StatusCode::CONFLICT {
-            anyhow::bail!("Shunt rejected the attachment (HTTP 409). Inspect the current issue before deciding on a new write; never change the base version on a replay.");
+            anyhow::bail!(
+                "Shunt rejected the attachment (HTTP 409). Inspect the current issue before deciding on a new write; never change the base version on a replay."
+            );
         }
         ensure!(!status.is_server_error(), "{UNKNOWN}");
-        ensure!(status.is_success(), "Shunt rejected the attachment (HTTP {})",status.as_u16());
-        let raw=super::super::read_json(response).await.map_err(|_| anyhow::anyhow!(UNKNOWN))?;
-        let receipt=Receipt::deserialize(raw).map_err(|_| anyhow::anyhow!(UNKNOWN))?;
-        ensure!(Uuid::parse_str(&receipt.version_id).is_ok_and(|id| !id.is_nil() && id.to_string() == receipt.version_id) && receipt.version > 0 && base_version.checked_add(1) == Some(receipt.issue_version), "{UNKNOWN}");
+        ensure!(
+            status.is_success(),
+            "Shunt rejected the attachment (HTTP {})",
+            status.as_u16()
+        );
+        let raw = super::super::read_json(response)
+            .await
+            .map_err(|_| anyhow::anyhow!(UNKNOWN))?;
+        let receipt = Receipt::deserialize(raw).map_err(|_| anyhow::anyhow!(UNKNOWN))?;
+        ensure!(
+            Uuid::parse_str(&receipt.version_id)
+                .is_ok_and(|id| !id.is_nil() && id.to_string() == receipt.version_id)
+                && receipt.version > 0
+                && base_version.checked_add(1) == Some(receipt.issue_version),
+            "{UNKNOWN}"
+        );
         Ok(serde_json::to_value(receipt)?)
     }
 }
 
 pub(super) fn tool_definition() -> Value {
-    let data=json!({"type":"string","maxLength":LIMIT,"description":"Exact UTF-8 content, at most 64 KiB."});
-    let shape=|kind:&str, key:&str, extra:bool| {
-        let mut props=json!({"kind":{"type":"string","const":kind},(key):data});
-        if extra {props["content_type"]=json!({"type":"string","maxLength":128,"description":"Optional concrete media type. Defaults to text/plain."});}
-        schema(props,&["kind",key])
+    let data = json!({"type":"string","maxLength":LIMIT,"description":"Exact UTF-8 content, at most 64 KiB."});
+    let shape = |kind: &str, key: &str, extra: bool| {
+        let mut props = json!({"kind":{"type":"string","const":kind},(key):data});
+        if extra {
+            props["content_type"] = json!({"type":"string","maxLength":128,"description":"Optional concrete media type. Defaults to text/plain."});
+        }
+        schema(props, &["kind", key])
     };
-    tool(TOOL,"Attach a new immutable named version of inline text, a link, or an HTTPS pull request URL. URLs are not fetched. Requires attach-artifacts and the current actionable route. For an uncertain result, reuse exactly the original request and ID.",schema(json!({
-        "project":{"type":"string"},"issue":{"type":"string","description":"Issue number as a string, or UUID."},
-        "name":{"type":"string","minLength":1,"maxLength":128},"base_version":{"type":"integer","minimum":1},
-        "request_id":{"type":"string","format":"uuid"},"artifact":{"oneOf":[shape("text","text",true),shape("link","url",false),shape("pull_request","url",false)]}
-    }), &["project","issue","name","base_version","request_id","artifact"]),false)
+    tool(
+        TOOL,
+        "Attach a new immutable named version of inline text, a link, or an HTTPS pull request URL. URLs are not fetched. Requires attach-artifacts and the current actionable route. For an uncertain result, reuse exactly the original request and ID.",
+        schema(
+            json!({
+                "project":{"type":"string"},"issue":{"type":"string","description":"Issue number as a string, or UUID."},
+                "name":{"type":"string","minLength":1,"maxLength":128},"base_version":{"type":"integer","minimum":1},
+                "request_id":{"type":"string","format":"uuid"},"artifact":{"oneOf":[shape("text","text",true),shape("link","url",false),shape("pull_request","url",false)]}
+            }),
+            &[
+                "project",
+                "issue",
+                "name",
+                "base_version",
+                "request_id",
+                "artifact",
+            ],
+        ),
+        false,
+    )
 }

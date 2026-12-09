@@ -1,8 +1,8 @@
 //! Artifact upload wire types, inline input validation and bounded metadata views.
 use crate::config::ArtifactKind;
+use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use uuid::Uuid;
-use serde::{Deserialize, Serialize};
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Deserialize, Serialize)]
@@ -63,14 +63,14 @@ pub struct Receipt {
 }
 
 pub fn valid_media_type(media: &str) -> bool {
-media == media.trim()
-                && media.len() <= 128
-                && media.bytes().all(|b| matches!(b, b' '..=b'~'))
-                && media.parse::<mime::Mime>().is_ok_and(|parsed| {
-                    !parsed.type_().as_str().contains('*')
-                        && !parsed.subtype().as_str().is_empty()
-                        && !parsed.subtype().as_str().contains('*')
-                })
+    media == media.trim()
+        && media.len() <= 128
+        && media.bytes().all(|b| matches!(b, b' '..=b'~'))
+        && media.parse::<mime::Mime>().is_ok_and(|parsed| {
+            !parsed.type_().as_str().contains('*')
+                && !parsed.subtype().as_str().is_empty()
+                && !parsed.subtype().as_str().contains('*')
+        })
 }
 
 pub fn valid_url(raw: &str, https_only: bool) -> bool {
@@ -92,4 +92,3 @@ pub fn valid_url(raw: &str, https_only: bool) -> bool {
             .parse(raw)
             .is_ok_and(|url| url.has_host() && !has_violation.get())
 }
-

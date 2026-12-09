@@ -1,7 +1,7 @@
 //! Explicit metadata allowlist. Never return manifests, paths or artifact bytes.
 mod attach;
-pub(crate) use attach::large_frame_limit;
 use super::{Api, Method, Result, Value, ensure, json, parse, schema, tool};
+pub(crate) use attach::large_frame_limit;
 use serde::{Deserialize, Serialize};
 use shunt_api::artifacts::{NamePage, Version, valid_artifact_name};
 
