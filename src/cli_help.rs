@@ -34,7 +34,26 @@ use crate::{
 };
 
 pub(crate) fn matches(command: Command) -> clap::ArgMatches {
-    let command = command
+    let command = enrich(command);
+    match command.clone().try_get_matches() {
+        Ok(matches) => matches,
+        Err(error) => {
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) && let Some(kind) = Kind::from_env()
+                && let Err(contextual) = for_kind(command, kind).try_get_matches()
+                && contextual.kind() == error.kind()
+            {
+                contextual.exit();
+            }
+            error.exit();
+        }
+    }
+}
+
+fn enrich(command: Command) -> Command {
+    command
         .mut_subcommand("config", |config| {
             typed_help::<ConfigReport>(
                 config,
@@ -140,22 +159,7 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
             "create" => typed_help::<crate::deployment::Provisioned>(sub, "JSON Output", None),
             "backup" | "verify" | "restore" => typed_help::<crate::deployment::MaintenanceReport>(sub, "JSON Output", None),
             _ => sub,
-        }));
-    match command.clone().try_get_matches() {
-        Ok(matches) => matches,
-        Err(error) => {
-            if matches!(
-                error.kind(),
-                ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-            ) && let Some(kind) = Kind::from_env()
-                && let Err(contextual) = for_kind(command, kind).try_get_matches()
-                && contextual.kind() == error.kind()
-            {
-                contextual.exit();
-            }
-            error.exit();
-        }
-    }
+        }))
 }
 
 fn artifact_help(command: Command) -> Command {
@@ -261,17 +265,21 @@ fn typed_help<T: TS + 'static>(command: Command, heading: &str, alias: Option<&s
 
 fn with_json_help(command: Command, help: String) -> Command {
     // Adding long help would otherwise change Clap's existing short-help hint.
-    command
-        .disable_help_flag(true)
-        .next_display_order(None)
-        .arg(
-            Arg::new("help")
-                .short('h')
-                .long("help")
-                .action(ArgAction::Help)
-                .help("Print help"),
-        )
-        .after_long_help(help)
+    let command = if command.get_arguments().any(|arg| arg.get_id() == "help") {
+        command
+    } else {
+        command
+            .disable_help_flag(true)
+            .next_display_order(None)
+            .arg(
+                Arg::new("help")
+                    .short('h')
+                    .long("help")
+                    .action(ArgAction::Help)
+                    .help("Print help"),
+            )
+    };
+    command.after_long_help(help)
 }
 
 fn json_config() -> Config {
@@ -852,5 +860,263 @@ mod tests {
         assert!(list.contains("items: Array<IssueSummary>"));
         check_fields(wire["items"][0].clone(), &list);
         assert!(!list.contains("bigint"));
+    }
+
+    fn render_help(mut cmd: Command, path: &[&str], long: bool) -> String {
+        let mut current = &mut cmd;
+        for &name in path {
+            current = current
+                .find_subcommand_mut(name)
+                .unwrap_or_else(|| panic!("missing subcommand {name} in {path:?}"));
+        }
+        if long {
+            current.render_long_help().to_string()
+        } else {
+            current.render_help().to_string()
+        }
+    }
+
+    #[test]
+    fn help_tree_omits_env_prose_and_keeps_json_sections_in_long_help() {
+        use clap::CommandFactory;
+
+        fn walk(cmd: &mut Command, trail: &mut Vec<String>) {
+            let short = cmd.render_help().to_string();
+            let long = cmd.render_long_help().to_string();
+            assert!(
+                !short.contains("JSON Output") && !short.contains("JSON Input"),
+                "short help leaked JSON section for {trail:?}:\n{short}"
+            );
+            for (label, text) in [("short", &short), ("long", &long)] {
+                let lower = text.to_ascii_lowercase();
+                for forbidden in ["shunt_", "owner key", "run key", "direct-user key"] {
+                    assert!(
+                        !lower.contains(forbidden),
+                        "{label} help for {trail:?} leaked {forbidden:?}:\n{text}"
+                    );
+                }
+            }
+            let names: Vec<String> = cmd
+                .get_subcommands()
+                .filter(|s| s.get_name() != "help")
+                .map(|s| s.get_name().to_owned())
+                .collect();
+            for name in names {
+                trail.push(name.clone());
+                walk(cmd.find_subcommand_mut(&name).unwrap(), trail);
+                trail.pop();
+            }
+        }
+
+        let mut base = enrich(crate::Cli::command());
+        walk(&mut base, &mut vec!["shunt".into()]);
+        for kind in [Kind::Owner, Kind::Integration, Kind::Run, Kind::Runner] {
+            let mut contextual = for_kind(enrich(crate::Cli::command()), kind);
+            walk(&mut contextual, &mut vec![format!("shunt({kind:?})")]);
+        }
+    }
+
+    #[test]
+    fn contextual_help_visibility_matches_key_kind() {
+        use clap::CommandFactory;
+
+        let visible_subs = |kind: Kind, path: &[&str]| -> Vec<String> {
+            let cmd = for_kind(enrich(crate::Cli::command()), kind);
+            let mut current = &cmd;
+            for &name in path {
+                current = current.find_subcommand(name).unwrap();
+            }
+            current
+                .get_subcommands()
+                .filter(|s| !s.is_hide_set() && s.get_name() != "help")
+                .map(|s| s.get_name().to_owned())
+                .collect()
+        };
+
+        // Top-level visibility per key kind.
+        let run_top = visible_subs(Kind::Run, &[]);
+        assert!(run_top.contains(&"issue".into()) && run_top.contains(&"journal".into()));
+        assert!(!run_top.contains(&"project".into()) && !run_top.contains(&"runner".into()));
+        assert!(!run_top.contains(&"execute".into()));
+
+        let runner_top = visible_subs(Kind::Runner, &[]);
+        assert_eq!(runner_top, vec!["config", "runner"]);
+
+        let integration_top = visible_subs(Kind::Integration, &[]);
+        assert!(
+            integration_top.contains(&"project".into())
+                && integration_top.contains(&"agent".into())
+        );
+        assert!(
+            !integration_top.contains(&"runner".into())
+                && !integration_top.contains(&"member".into())
+        );
+
+        // Nested subcommand visibility.
+        let run_issue = visible_subs(Kind::Run, &["issue"]);
+        assert!(
+            run_issue.contains(&"queue".into())
+                && run_issue.contains(&"claim".into())
+                && run_issue.contains(&"handoff".into())
+        );
+        assert!(
+            !run_issue.contains(&"edit".into())
+                && !run_issue.contains(&"move".into())
+                && !run_issue.contains(&"approve".into())
+        );
+
+        let owner_issue = visible_subs(Kind::Owner, &["issue"]);
+        assert!(
+            owner_issue.contains(&"edit".into())
+                && owner_issue.contains(&"move".into())
+                && owner_issue.contains(&"approve".into())
+        );
+        assert!(
+            !owner_issue.contains(&"queue".into())
+                && !owner_issue.contains(&"claim".into())
+                && !owner_issue.contains(&"handoff".into())
+        );
+
+        assert_eq!(visible_subs(Kind::Run, &["journal"]), vec!["show"]);
+        assert_eq!(visible_subs(Kind::Run, &["artifact"]), vec!["attach"]);
+        assert_eq!(
+            visible_subs(Kind::Integration, &["project"]),
+            vec!["list", "show"]
+        );
+        assert_eq!(
+            visible_subs(Kind::Integration, &["agent"]),
+            vec!["list", "history"]
+        );
+        assert_eq!(
+            visible_subs(Kind::Integration, &["integration"]),
+            vec!["grant"]
+        );
+        assert!(visible_subs(Kind::Runner, &["runner"]).is_empty());
+        assert!(!visible_subs(Kind::Owner, &["runner"]).is_empty());
+
+        // Key-scoped flags.
+        let run_attach = render_help(
+            for_kind(enrich(crate::Cli::command()), Kind::Run),
+            &["artifact", "attach"],
+            true,
+        );
+        assert!(!run_attach.contains("--folder"));
+        let owner_runner = render_help(
+            for_kind(enrich(crate::Cli::command()), Kind::Owner),
+            &["runner"],
+            true,
+        );
+        assert!(!owner_runner.contains("--config") && !owner_runner.contains("--enable-agent"));
+    }
+
+    #[test]
+    fn contextual_long_help_selects_key_appropriate_json_types() {
+        use clap::CommandFactory;
+
+        for (kind, path, expected, forbidden) in [
+            (
+                Kind::Owner,
+                &["issue", "show"][..],
+                "OwnerIssueDetail",
+                Some("AgentIssueView"),
+            ),
+            (
+                Kind::Run,
+                &["issue", "show"],
+                "AgentIssueView",
+                Some("OwnerIssueDetail"),
+            ),
+            (
+                Kind::Owner,
+                &["issue", "actions"],
+                "ExternalWorkflow",
+                Some("ClaimWorkflow"),
+            ),
+            (
+                Kind::Run,
+                &["issue", "actions"],
+                "ClaimWorkflow",
+                Some("ExternalWorkflow"),
+            ),
+            (
+                Kind::Integration,
+                &["issue", "actions"],
+                "QualifiedActorWorkflow",
+                Some("ClaimWorkflow"),
+            ),
+            (
+                Kind::Owner,
+                &["issue", "comments"],
+                "type CommentPage =",
+                Some("AgentCommentPage"),
+            ),
+            (
+                Kind::Run,
+                &["issue", "comments"],
+                "type AgentCommentPage =",
+                Some("type CommentPage ="),
+            ),
+            (
+                Kind::Owner,
+                &["agent", "list"],
+                "ActiveAgentRuns",
+                Some("SharedRunPage"),
+            ),
+            (
+                Kind::Integration,
+                &["agent", "list"],
+                "SharedRunPage",
+                Some("ActiveAgentRuns"),
+            ),
+            (
+                Kind::Owner,
+                &["agent", "history"],
+                "AgentHistory",
+                Some("SharedRunDetail"),
+            ),
+            (
+                Kind::Integration,
+                &["agent", "history"],
+                "SharedRunDetail",
+                Some("AgentHistory"),
+            ),
+            (
+                Kind::Owner,
+                &["usage", "export"],
+                "type UsagePage =",
+                Some("SharedUsagePage"),
+            ),
+            (
+                Kind::Integration,
+                &["usage", "export"],
+                "type SharedUsagePage =",
+                Some("type UsagePage ="),
+            ),
+            (
+                Kind::Run,
+                &["journal", "show"],
+                "LiveJournal",
+                Some("JournalVersionRecord"),
+            ),
+            (
+                Kind::Owner,
+                &["journal", "show"],
+                "JournalVersionRecord",
+                None,
+            ),
+        ] {
+            let cmd = for_kind(enrich(crate::Cli::command()), kind);
+            let long = render_help(cmd, path, true);
+            assert!(
+                long.contains(expected),
+                "{kind:?} {path:?} missing {expected}:\n{long}"
+            );
+            if let Some(absent) = forbidden {
+                assert!(
+                    !long.contains(absent),
+                    "{kind:?} {path:?} unexpectedly contained {absent}:\n{long}"
+                );
+            }
+        }
     }
 }
