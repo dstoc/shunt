@@ -2200,3 +2200,6 @@ destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fix
         );
     }
 }
+
+#[cfg(test)]
+mod router_tests;

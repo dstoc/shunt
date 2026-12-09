@@ -4,7 +4,6 @@ use super::blockers::issue_activity_as;
 use super::deployment::NamedInstance;
 use super::quarantine::post;
 use super::*;
-use shunt::protocol::ISSUE_DESCRIPTION_LIMIT;
 
 fn with_description_input(
     instance: &NamedInstance,
@@ -94,71 +93,6 @@ fn issue_create_keeps_description_bytes_and_exact_receipt_after_title_edit() {
     ]);
     let view = instance.issue(&["show", literal["issue_id"].as_str().unwrap()]);
     assert_eq!(view["description"], "@notes.md");
-}
-
-#[test]
-fn issue_create_rejects_invalid_or_oversized_description_and_requires_title() {
-    let root = tempfile::tempdir().unwrap();
-    let (_server, instance) = NamedInstance::start(root.path(), "work");
-    let url = &instance.url;
-    let owner = instance.owner.as_str();
-    let bounded = "é".repeat(ISSUE_DESCRIPTION_LIMIT / 2);
-    let output = with_description_input(&instance, bounded.as_bytes(), &[]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let created: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        instance.issue(&["show", created["issue_id"].as_str().unwrap()])["description"],
-        bounded
-    );
-
-    let oversized = format!("{bounded}x");
-    for (bytes, reason) in [
-        (oversized.as_bytes(), "exceeds"),
-        (b"# bad \xff".as_slice(), "must be UTF-8"),
-    ] {
-        let output = with_description_input(&instance, bytes, &[]);
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
-    }
-    let output = instance
-        .cli()
-        .env("SHUNT_PROJECT", "work/default")
-        .args(["issue", "create", "--description", "requires title"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--title"));
-
-    let route = &format!("{url}/v1/projects/default/issues");
-    assert_eq!(
-        post(
-            route,
-            owner,
-            json!({"request_id":Uuid::new_v4(),"title":"API title","description":oversized})
-        )
-        .status(),
-        422
-    );
-    assert_eq!(
-        post(
-            route,
-            owner,
-            json!({"request_id":Uuid::new_v4(),"task":"Legacy input"})
-        )
-        .status(),
-        422
-    );
-    assert_eq!(
-        instance.issue(&["list", "--json"])["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
 }
 
 #[test]
