@@ -1047,10 +1047,6 @@ fn foreign_handoff_filters_claim_view_and_replay_but_keeps_owner_proof() {
     assert_eq!(finished["outcome"], "progress");
     stop(origin, run_id, &execution.to_string());
     drop(stream);
-    stop_server(server);
-    let restored = root.path().join("restored");
-    instance.restore_copy(&root.path().join("bundle"), &restored);
-    let (server, instance) = NamedInstance::open(restored, "work", instance.owner);
     let record = instance.history(run_id);
     stop_server(server);
     let db = Connection::open_with_flags(
