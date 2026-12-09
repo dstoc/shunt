@@ -86,6 +86,8 @@ mod parallel_delegated_gate;
 mod pending_cancel;
 #[path = "tracer/policy.rs"]
 mod policy;
+#[path = "tracer/private_mcp.rs"]
+mod private_mcp;
 #[path = "tracer/project_pause.rs"]
 mod project_pause;
 #[path = "tracer/proxy.rs"]

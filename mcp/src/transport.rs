@@ -177,3 +177,6 @@ async fn handle(
 fn rpc_error(id: Value, code: i32, message: &str) -> Response {
     Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})).into_response()
 }
+
+#[cfg(test)]
+mod tests;

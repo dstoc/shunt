@@ -41,6 +41,7 @@ Read the full principles in the [Shunt manifesto](manifesto.md).
 | [Runners](docs/guides/runners.md) | Configure `runner.toml` profiles, slot limits, executor wrappers, and harness commands |
 | [Context and journals](docs/guides/context-and-journals.md) | Supply frozen launch context (prompts, Git repos, skills, env) and live state journals |
 | [Integrations](docs/guides/integrations.md) | Register integration keys, grant scoped capabilities, stream queues, and act on issues |
+| [Private MCP adapter](docs/guides/private-mcp.md) | Connect one integration to ChatGPT through a private tunnel |
 | [Issue activity](docs/guides/issue-activity.md) | Stream and resume per-issue activity from a member shell or an active run |
 | [Runner activity and controls](docs/guides/runner-activity.md) | Pause/archive projects, pause runners, cancel runs, read private runner logs, and export usage |
 | [Deployments and access](docs/guides/deployments.md) | Host multiple instances, enroll members, manage personal keys, and control execution consent |

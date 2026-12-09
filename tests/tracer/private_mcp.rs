@@ -1,0 +1,182 @@
+//! Disposable named Shunt instance and real `shunt mcp` entry point. No tunnel or callback.
+use super::activity::queue_definition;
+use super::deployment::{NamedInstance, success};
+use super::integration_key::register_actor_with;
+use super::*;
+use std::os::unix::{ffi::OsStringExt, fs::PermissionsExt};
+
+fn grant(instance: &NamedInstance, read: bool) {
+    let path = format!("{}/v1/integrations/ci/grant", instance.url);
+    let observed: Value = http()
+        .get(&path)
+        .bearer_auth(&instance.owner)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let capabilities = if read {
+        json!(["read-issues"])
+    } else {
+        json!([])
+    };
+    http().put(&path).bearer_auth(&instance.owner)
+        .json(&json!({"expected":observed["version"],"grant":{"scope":"selected","project_ids":["default"],"capabilities":capabilities}}))
+        .send().unwrap().error_for_status().unwrap();
+}
+fn rpc(url: &str, id: u64, method: &str, params: Value) -> Value {
+    http()
+        .post(url)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap()
+}
+fn call(url: &str, name: &str, args: Value) -> Value {
+    rpc(url, 2, "tools/call", json!({"name":name,"arguments":args}))["result"].clone()
+}
+fn start(instance: &NamedInstance, root: &Path, key: &str) -> (Process, String) {
+    let state = root.join("private");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = root.join("mcp.toml");
+    fs::write(&config,format!("listen = '127.0.0.1:0'\ncallback_origin = 'https://receiver.example'\nstate_file = '{}'\n",state.join("events.sqlite").display())).unwrap();
+    let mut command = instance.instance_cli();
+    command
+        .env_remove("SHUNT_PROJECT")
+        .env("SHUNT_API_KEY", key)
+        .args(["mcp", "--config"])
+        .arg(&config);
+    let mut process = Process(command.stderr(Stdio::piped()).spawn().unwrap());
+    let stderr = process.0.stderr.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut lines = BufReader::new(stderr).lines();
+        let _ = tx.send(lines.next());
+        for _ in lines {}
+    });
+    let line = rx
+        .recv_timeout(WAIT)
+        .expect("MCP readiness")
+        .expect("MCP stopped without a readiness message")
+        .unwrap();
+    let url = line
+        .strip_prefix("Shunt MCP listening on ")
+        .unwrap_or_else(|| panic!("MCP did not start: {line}"))
+        .to_owned();
+    (process, url)
+}
+
+#[test]
+fn mcp_entry_point_uses_current_integration_reads_and_routed_comments() {
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    instance.install_default_workflow(queue_definition());
+    let (_, key) = register_actor_with(
+        instance.instance_cli(),
+        &instance.url,
+        &instance.owner,
+        "ci",
+        &root.path().join("ci.key"),
+    );
+    let issue = success(instance.cli().args([
+        "--project",
+        "work/default",
+        "issue",
+        "create",
+        "--title",
+        "MCP rehearsal",
+    ]));
+    let (_mcp, url) = start(&instance, root.path(), &key);
+    let init = rpc(
+        &url,
+        1,
+        "initialize",
+        json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"local-test","version":"1"}}),
+    );
+    assert!(init["result"]["capabilities"]["events"].is_object());
+    assert_eq!(
+        rpc(&url, 2, "tools/list", Value::Null)["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        rpc(&url, 2, "events/list", json!({}))["result"]["events"][0]["name"],
+        "shunt.test"
+    );
+    let select = json!({"project":"default","issue":"1"});
+    assert_eq!(call(&url, "show_issue", select.clone())["isError"], true);
+    grant(&instance, true);
+    let list = call(&url, "list_issues", json!({"project":"default","limit":1}));
+    assert_eq!(list["isError"], false, "{list}");
+    assert_eq!(
+        list["structuredContent"]["items"][0]["issue_id"],
+        issue["issue_id"]
+    );
+    let issue = call(&url, "show_issue", select.clone());
+    assert_eq!(issue["isError"], false, "{issue}");
+    assert_eq!(issue["structuredContent"]["title"], "MCP rehearsal");
+    assert_eq!(
+        call(&url, "show_issue", json!({"project":"outside","issue":"1"}))["isError"],
+        true
+    );
+
+    instance.set_policy(
+        1,
+        "package shunt.routing\ndestination := {\"kind\":\"external_actor\",\"actor\":\"ci\"}",
+    );
+    let mut version = 0;
+    wait_until(|| {
+        let r = http()
+            .get(format!(
+                "{}/v1/integration/projects/default/issues/1/workflow",
+                instance.url
+            ))
+            .bearer_auth(&key)
+            .send()
+            .unwrap();
+        if !r.status().is_success() {
+            return false;
+        }
+        version = r.json::<Value>().unwrap()["version"].as_i64().unwrap();
+        true
+    });
+    let mut args = json!({"project":"default","issue":"1","base_version":version,"request_id":Uuid::new_v4(),"body":"rehearsal comment"});
+    let first = call(&url, "append_issue_comment", args.clone());
+    assert_eq!(first["isError"], false, "{first}");
+    assert_eq!(first["structuredContent"]["issue_version"], version + 1);
+    assert_eq!(call(&url, "append_issue_comment", args.clone()), first);
+    args["request_id"] = json!(Uuid::new_v4());
+    let stale = call(&url, "append_issue_comment", args);
+    assert_eq!(stale["isError"], true);
+    assert!(
+        stale["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 409")
+    );
+    grant(&instance, false);
+    assert_eq!(call(&url, "show_issue", select)["isError"], true);
+}
+
+#[test]
+fn mcp_malformed_key_never_echoes_non_utf8_credential_bytes() {
+    let key = std::ffi::OsString::from_vec(b"sk-she-private-marker-\xff".to_vec());
+    let output = command()
+        .env_remove("SHUNT_PROJECT")
+        .env("SHUNT_API_KEY", key)
+        .args(["--instance", "work", "mcp", "--config", "not-read.toml"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("typed bearer"), "{stderr}");
+    assert!(!stderr.contains("private-marker"));
+}

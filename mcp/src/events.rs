@@ -279,3 +279,6 @@ impl<A: Authority, R: Receiver> Engine<A, R> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
