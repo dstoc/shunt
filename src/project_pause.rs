@@ -17,31 +17,7 @@ pub(crate) struct CreateProject {
     pub workflow_revision: u32,
 }
 
-#[derive(Deserialize, Serialize, ts_rs::TS)]
-pub(crate) struct ProjectRecord {
-    pub id: String,
-    pub name: String,
-    pub default_workflow_id: Uuid,
-}
-
-#[derive(Deserialize, Serialize, ts_rs::TS)]
-pub(crate) struct ProjectPage {
-    pub items: Vec<ProjectRecord>,
-    pub next_after: Option<String>,
-}
-
-#[derive(Serialize, ts_rs::TS)]
-pub(crate) struct ProjectView {
-    pub project_id: String,
-    pub name: String,
-    pub default_workflow_id: String,
-    pub default_workflow_revision: i64,
-    pub agent_pickup_supported: bool,
-    pub paused: bool,
-    pub revision: i64,
-    pub archived: bool,
-    pub archive_revision: i64,
-}
+pub(crate) use shunt_api::projects::{ProjectPage, ProjectRecord, ProjectView};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

@@ -127,7 +127,16 @@ async fn handle(
             let Some(name) = params["name"].as_str() else {
                 return rpc_error(id.clone(), -32602, "Missing tool name");
             };
-            if !matches!(name, "list_issues" | "show_issue" | "append_issue_comment") {
+            if !matches!(
+                name,
+                "list_projects"
+                    | "show_project"
+                    | "list_issues"
+                    | "show_issue"
+                    | "list_issue_comments"
+                    | "list_comment_revisions"
+                    | "append_issue_comment"
+            ) {
                 return rpc_error(id.clone(), -32602, "Unknown tool");
             }
             match s

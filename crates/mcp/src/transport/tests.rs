@@ -83,12 +83,21 @@ async fn only_valid_tool_calls_use_the_fixed_upstream_once_each() {
             };
             let conflict = observation.method == "POST";
             let collection = observation.path.ends_with("/issues");
+            let read = match observation.path.as_str() {
+                "/instances/work/v1/projects" => Some(json!({"items":[{"id":"ops","name":"Operations","default_workflow_id":"7f5cb82f-6f4e-4261-a5f5-30ee060241a2"}],"next_after":"ops"})),
+                "/instances/work/v1/projects/ops/pickup" => Some(json!({"project_id":"ops","name":"Operations","default_workflow_id":"workflow","default_workflow_revision":1,"agent_pickup_supported":true,"paused":false,"revision":1,"archived":false,"archive_revision":1})),
+                "/instances/work/v1/projects/ops/issues/23/comments" => Some(json!({"items":[{"issue_version":13,"revision":1,"timestamp":42,"body":"comment"}],"next_after":13})),
+                "/instances/work/v1/projects/ops/issues/23/comments/13/history" => Some(json!({"items":[{"revision":2,"timestamp":43,"body":"updated comment"}],"next_after":2})),
+                _ => None,
+            };
             captures.lock().unwrap().push(observation);
             if conflict {
                 (
                     StatusCode::CONFLICT,
                     Json(json!({"message":"sensitive upstream text"})),
                 )
+            } else if let Some(read) = read {
+                (StatusCode::OK, Json(read))
             } else if collection {
                 (StatusCode::OK, Json(upstream_page()))
             } else {
@@ -207,6 +216,20 @@ async fn only_valid_tool_calls_use_the_fixed_upstream_once_each() {
             true
         );
     }
+    for (tool, arguments) in [
+        ("list_projects", json!({"after":"other/ops"})),
+        ("show_project", json!({"project":"ops","instance":"other"})),
+        (
+            "list_issue_comments",
+            json!({"project":"ops","issue":"23","after":-1}),
+        ),
+        (
+            "list_comment_revisions",
+            json!({"project":"ops","issue":"23","comment_version":0}),
+        ),
+    ] {
+        assert_eq!(run(tool, arguments).await.1["result"]["isError"], true);
+    }
     assert_eq!(hits.lock().unwrap().len(), 0);
     assert_eq!(
         run("show_issue", json!({"project":"ops","issue":"23"}))
@@ -238,8 +261,53 @@ async fn only_valid_tool_calls_use_the_fixed_upstream_once_each() {
             .1["result"]["structuredContent"],
         upstream_issue()
     );
+    let read_cases = [
+        (
+            "list_projects",
+            json!({"after":"initial"}),
+            "/instances/work/v1/projects",
+            "after=initial",
+            "ops",
+        ),
+        (
+            "show_project",
+            json!({"project":"ops"}),
+            "/instances/work/v1/projects/ops/pickup",
+            "",
+            "ops",
+        ),
+        (
+            "list_issue_comments",
+            json!({"project":"ops","issue":"23","after":12}),
+            "/instances/work/v1/projects/ops/issues/23/comments",
+            "after=12",
+            "comment",
+        ),
+        (
+            "list_comment_revisions",
+            json!({"project":"ops","issue":"23","comment_version":13,"after":1}),
+            "/instances/work/v1/projects/ops/issues/23/comments/13/history",
+            "after=1",
+            "updated comment",
+        ),
+    ];
+    for (tool, args, _, _, expected) in &read_cases {
+        let result = run(tool, args.clone()).await.1;
+        assert_eq!(result["result"]["isError"], false, "{result}");
+        assert!(
+            result["result"]["structuredContent"]
+                .to_string()
+                .contains(expected)
+        );
+    }
     let h = hits.lock().unwrap();
-    assert_eq!(h.len(), 4);
+    assert_eq!(h.len(), 8);
+    for (hit, (_, _, path, query, _)) in h[4..].iter().zip(read_cases) {
+        assert_eq!(
+            (hit.method.as_str(), hit.path.as_str(), hit.query.as_str()),
+            ("GET", path, query)
+        );
+    }
     assert_eq!(
         h[3].path,
         format!("/instances/work/v1/projects/ops/issues/{upper_uuid}")

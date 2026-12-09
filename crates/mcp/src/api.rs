@@ -5,10 +5,12 @@ use reqwest::{Client, Method, Response, Url};
 use ring::digest::{Context as Digest, SHA256};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use shunt_api::comments::{CommentHistory, IntegrationCommentPage};
 use shunt_api::issues::{
     AppendComment, CommentReceipt, IntegrationIssueView, IssueList, IssuePage, MAX_PAGE,
     validate_comment_body,
 };
+use shunt_api::projects::{ProjectPage, ProjectView};
 use shunt_api::references::{explicit_project_id, positive_issue_number, valid_instance_id};
 use std::{net::IpAddr, time::Duration};
 use uuid::Uuid;
@@ -29,6 +31,31 @@ fn valid_issue(issue: &str) -> bool {
     (issue.len() <= 19 && positive_issue_number(issue).is_some())
         || Uuid::parse_str(issue)
             .is_ok_and(|id| id.hyphenated().to_string().eq_ignore_ascii_case(issue))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListProjects {
+    after: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShowProject {
+    project: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListIssueComments {
+    project: String,
+    issue: String,
+    after: Option<i64>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListCommentRevisions {
+    project: String,
+    issue: String,
+    comment_version: i64,
+    after: Option<i64>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,12 +125,15 @@ impl Api {
     pub(crate) fn binding_id(&self) -> &str {
         &self.binding
     }
-    fn issues(&self, project: &str) -> Result<String> {
+    fn project(&self, project: &str) -> Result<String> {
         ensure!(
             valid_project(project),
             "expected a project ID within the configured instance"
         );
-        Ok(format!("{}/{project}/issues", self.root))
+        Ok(format!("{}/{project}", self.root))
+    }
+    fn issues(&self, project: &str) -> Result<String> {
+        Ok(format!("{}/issues", self.project(project)?))
     }
     fn issue(&self, project: &str, issue: &str) -> Result<String> {
         ensure!(
@@ -133,6 +163,53 @@ impl Api {
     }
     pub(crate) async fn call(&self, name: &str, arguments: Value) -> Result<Value> {
         match name {
+            "list_projects" => {
+                let ListProjects { after } = parse(arguments)?;
+                ensure!(
+                    after.as_deref().is_none_or(valid_project),
+                    "invalid project cursor"
+                );
+                let request = self.request(Method::GET, self.root.clone());
+                let request = match after {
+                    Some(after) => request.query(&[("after", after)]),
+                    None => request,
+                };
+                self.send::<ProjectPage>(request, false).await
+            }
+            "show_project" => {
+                let ShowProject { project } = parse(arguments)?;
+                let url = format!("{}/pickup", self.project(&project)?);
+                self.send::<ProjectView>(self.request(Method::GET, url), false)
+                    .await
+            }
+            "list_issue_comments" => {
+                let ListIssueComments {
+                    project,
+                    issue,
+                    after,
+                } = parse(arguments)?;
+                let url = format!("{}/comments", self.issue(&project, &issue)?);
+                let request = self.paged_read(url, after)?;
+                self.send::<IntegrationCommentPage>(request, false).await
+            }
+            "list_comment_revisions" => {
+                let ListCommentRevisions {
+                    project,
+                    issue,
+                    comment_version,
+                    after,
+                } = parse(arguments)?;
+                ensure!(
+                    comment_version > 0,
+                    "expected a positive comment issue version"
+                );
+                let url = format!(
+                    "{}/comments/{comment_version}/history",
+                    self.issue(&project, &issue)?
+                );
+                let request = self.paged_read(url, after)?;
+                self.send::<CommentHistory>(request, false).await
+            }
             "list_issues" => {
                 let List {
                     project,
@@ -194,6 +271,18 @@ impl Api {
             }
             _ => bail!("unknown tool"),
         }
+    }
+
+    fn paged_read(&self, url: String, after: Option<i64>) -> Result<reqwest::RequestBuilder> {
+        ensure!(
+            after.is_none_or(|after| after >= 0),
+            "invalid comment cursor"
+        );
+        let request = self.request(Method::GET, url);
+        Ok(match after {
+            Some(after) => request.query(&[("after", after)]),
+            None => request,
+        })
     }
 
     async fn send<R: DeserializeOwned>(
@@ -258,7 +347,12 @@ pub(crate) fn catalog() -> Value {
     let project =
         json!({"type":"string","description":"Project ID within this connection's instance."});
     let issue = json!({"type":"string","description":"Issue number as a string, or issue UUID."});
+    let after_version = json!({"type":"integer","minimum":0,"description":"Continue with the previous page's next_after."});
     json!({"tools":[
+        tool("list_projects","List granted projects in stable ID order; requires read-projects.",schema(json!({"after":{"type":"string","description":"Continue with the previous page's next_after project ID."}}),&[]),true),
+        tool("show_project","Read a granted project's default workflow, pickup and archive settings; requires read-projects.",schema(json!({"project":project}),&["project"]),true),
+        tool("list_issue_comments","List current comment bodies on an issue; requires read-issues.",schema(json!({"project":project,"issue":issue,"after":after_version}),&["project","issue"]),true),
+        tool("list_comment_revisions","List retained versions of a comment, identified by its issue_version from list_issue_comments; requires read-issues.",schema(json!({"project":project,"issue":issue,"comment_version":{"type":"integer","minimum":1},"after":after_version}),&["project","issue","comment_version"]),true),
         tool("list_issues","List issues in a granted project.",schema(json!({"project":project,"limit":{"type":"integer","minimum":1,"maximum":32},"cursor":{"type":"string"}}),&["project"]),true),
         tool("show_issue","Read an issue in a granted project.",schema(json!({"project":project,"issue":issue}),&["project","issue"]),true),
         tool("append_issue_comment","Append a comment to an issue routed to this integration. Retry an uncertain result with the same request ID, version and body.",schema(json!({"project":project,"issue":issue,"base_version":{"type":"integer","minimum":1},"request_id":{"type":"string","format":"uuid"},"body":{"type":"string","minLength":1,"maxLength":4096}}),&["project","issue","base_version","request_id","body"]),false)

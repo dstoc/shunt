@@ -137,15 +137,4 @@ pub(crate) struct ListCommentHistory {
     pub after: Option<i64>,
 }
 
-#[derive(Serialize, ts_rs::TS)]
-pub(crate) struct CommentRevision {
-    pub revision: i64,
-    pub timestamp: i64,
-    pub body: String,
-}
-
-#[derive(Serialize, ts_rs::TS)]
-pub(crate) struct CommentHistory {
-    pub items: Vec<CommentRevision>,
-    pub next_after: Option<i64>,
-}
+pub(crate) use shunt_api::comments::{CommentHistory, CommentRevision};

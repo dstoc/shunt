@@ -24,9 +24,11 @@ Run one adapter for **one ChatGPT user, one Shunt instance and one integration k
 | --- | --- |
 | `list_issues` | `read-issues` in the named project. Optional limit and cursor paginate results. |
 | `show_issue` | `read-issues` in the named project. Identify the issue by number (as a string) or UUID. |
+| `list_projects`, `show_project` | Require `read-projects`. Continue listing with `next_after`. |
+| `list_issue_comments`, `list_comment_revisions` | Require `read-issues`. Use a comment's `issue_version` as `comment_version` when reading revisions, and pass `next_after` to resume either listing. |
 | `append_issue_comment` | The project must be granted and the issue must currently be routed to the integration. `read-issues` alone is not enough. |
 
-All tools take a project ID in the configured instance. A caller cannot override the instance, credential or server. Each tool makes one Shunt request. For a comment, supply the observed issue version, a request UUID and the body. If the result is uncertain, resend the exact arguments. For an intentional new comment after a version conflict, inspect the issue first and use a fresh request ID and base version. The adapter never silently retries with a newer version.
+Except for the instance-wide project list, all tools take a project ID in the configured instance. A caller cannot override the instance, credential or server. Each tool makes one Shunt request. For a comment, supply the observed issue version, a request UUID and the body. If the result is uncertain, resend the exact arguments. For an intentional new comment after a version conflict, inspect the issue first and use a fresh request ID and base version. The adapter never silently retries with a newer version.
 
 ## Verify event delivery
 
