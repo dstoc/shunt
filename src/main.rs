@@ -6,6 +6,7 @@ mod backup;
 mod cli_config;
 mod cli_help;
 mod client;
+mod credentials;
 mod deployment;
 mod executor;
 mod integration_grant;
@@ -499,10 +500,6 @@ enum Duplicate {
         /// Duplicate target issue reference.
         target: IssueReference,
     },
-}
-
-fn secret(name: &str) -> Result<String> {
-    std::env::var(name).with_context(|| format!("configure {name} in the environment"))
 }
 
 const AGENT_RUN: &str = "SHUNT_AGENT_RUN";

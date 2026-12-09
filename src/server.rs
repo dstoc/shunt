@@ -75,7 +75,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         std::env::var_os("SHUNT_EXTERNAL_KEY").is_none(),
         "SHUNT_EXTERNAL_KEY is no longer supported; register an integration key through the owner CLI"
     );
-    let seed = crate::secret("SHUNT_SERVER_SEED")?;
+    let seed = crate::credentials::server_seed()?;
     // Install handlers before opening SQLite or publishing the listening address.
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
