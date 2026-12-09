@@ -4,7 +4,10 @@ use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-const MAX_COMMENT_BYTES: usize = 4096;
+use shunt_api::issues::MAX_COMMENT_BYTES;
+pub(crate) use shunt_api::issues::{
+    AppendComment, CommentReceipt, validate_comment_body as validate_body,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) enum CommentTarget<'a> {
@@ -21,9 +24,8 @@ impl From<Uuid> for CommentTarget<'_> {
     }
 }
 
-#[derive(clap::Args, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct AppendComment {
+#[derive(clap::Args)]
+pub(crate) struct AppendCommentArgs {
     /// Comment text, or "-" to read from stdin.
     ///
     /// Maximum 4,096 UTF-8 bytes. Use --body=-text for a leading dash.
@@ -34,21 +36,20 @@ pub(crate) struct AppendComment {
     pub base_version: Option<i64>,
     /// Append against the current issue version.
     #[arg(long)]
-    #[serde(default)]
     pub blind: bool,
     /// Reuse this ID to retry the same comment.
     #[arg(long, default_value_t = Uuid::new_v4())]
     pub request_id: Uuid,
 }
 
-impl AppendComment {
-    pub(crate) fn resolve_cli_body(mut self) -> anyhow::Result<Self> {
-        self.body = resolve_cli_body(self.body)?;
-        Ok(self)
-    }
-
-    pub(crate) fn validate_body(&self) -> Result<(), &'static str> {
-        validate_body(&self.body)
+impl AppendCommentArgs {
+    pub(crate) fn resolve_cli_body(self) -> anyhow::Result<AppendComment> {
+        Ok(AppendComment {
+            body: resolve_cli_body(self.body)?,
+            base_version: self.base_version,
+            blind: Some(self.blind),
+            request_id: self.request_id,
+        })
     }
 }
 
@@ -98,25 +99,12 @@ fn resolve_cli_body(body: String) -> anyhow::Result<String> {
     Ok(body)
 }
 
-pub(crate) fn validate_body(body: &str) -> Result<(), &'static str> {
-    if body.len() > MAX_COMMENT_BYTES || body.contains('\0') || body.trim().is_empty() {
-        return Err("expected nonblank comment text of at most 4096 bytes without NUL");
-    }
-    Ok(())
-}
-
 #[derive(clap::Args, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListComments {
     /// Resume after this issue version.
     #[arg(long)]
     pub after: Option<i64>,
-}
-
-#[derive(Serialize, ts_rs::TS)]
-pub(crate) struct CommentReceipt {
-    pub issue_version: i64,
-    pub sequence: i64,
 }
 
 #[derive(Serialize, ts_rs::TS)]

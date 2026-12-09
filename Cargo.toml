@@ -7,8 +7,9 @@ description = "Self-hosted work orchestration"
 publish = false
 
 [dependencies]
-shunt-policy = { path = "policy" }
-shunt-mcp = { path = "mcp" }
+shunt-api = { path = "crates/api", features = ["typescript"] }
+shunt-policy = { path = "crates/policy" }
+shunt-mcp = { path = "crates/mcp" }
 anyhow = "1"
 tempfile = "3"
 async-stream = "0.3"
@@ -33,7 +34,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 
 [workspace]
-members = ["policy", "mcp"]
+members = ["crates/api", "crates/mcp", "crates/policy"]
 resolver = "3"
 
 [dev-dependencies]

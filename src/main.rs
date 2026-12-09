@@ -312,7 +312,7 @@ enum Issue {
         /// Issue UUID, instance/project/number, or number in scope.
         id: IssueReference,
         #[command(flatten)]
-        comment: issue_comments::AppendComment,
+        comment: issue_comments::AppendCommentArgs,
     },
     /// Read one page of issue comments.
     Comments {

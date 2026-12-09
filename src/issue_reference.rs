@@ -34,10 +34,7 @@ impl FromStr for IssueReference {
             }
             None => (None, value),
         };
-        if number.bytes().all(|b| b.is_ascii_digit())
-            && let Ok(number) = number.parse::<i64>()
-            && number > 0
-        {
+        if let Some(number) = shunt_api::references::positive_issue_number(number) {
             return Ok(Self::Number {
                 project: project.map(str::to_owned),
                 number,
@@ -149,12 +146,7 @@ pub(crate) struct ConfiguredProject<'a> {
 }
 
 pub(crate) fn explicit_project_id(id: &str) -> Result<&str> {
-    shunt::context::validate_id(id, "invalid project ID").map_err(anyhow::Error::msg)?;
-    ensure!(
-        id != crate::store::AUTO_PROJECT_ID,
-        "project ID auto is reserved for authenticated runs"
-    );
-    Ok(id)
+    shunt_api::references::explicit_project_id(id).map_err(anyhow::Error::msg)
 }
 
 /// Validate a project reference and split the optional deployment prefix.

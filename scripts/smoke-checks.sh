@@ -13,7 +13,7 @@ if [[ -z "${TMPDIR:-}" && -d /dev/shm && -w /dev/shm ]]; then
   fi
 fi
 
-# 1. All workspace library tests (shunt, shunt-mcp, shunt-policy) and policy integration tests.
+# 1. All workspace library tests and policy integration tests.
 cargo test --lib --workspace --locked --all-features
 cargo test -p shunt-policy --tests --locked --all-features
 

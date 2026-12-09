@@ -5,35 +5,8 @@ use external_project_grants::GrantScope;
 
 const RELATION_PAGE: usize = 32;
 
-#[derive(serde::Serialize, ts_rs::TS)]
-struct BlockerRef {
-    issue_id: String,
-    canonical_issue_id: String,
-}
-
-#[derive(serde::Serialize, ts_rs::TS)]
-pub(crate) struct IntegrationIssueView {
-    issue_id: Uuid,
-    project_id: String,
-    number: i64,
-    title: String,
-    description: Option<String>,
-    version: i64,
-    workflow_id: String,
-    workflow_revision: i64,
-    workflow_state: Option<String>,
-    workflow_state_name: Option<String>,
-    workflow_state_kind: Option<String>,
-    state_entry_version: Option<i64>,
-    proposal_status: Option<String>,
-    manually_parked: bool,
-    labels: Vec<String>,
-    duplicate_of: Option<String>,
-    blocked_by: Vec<BlockerRef>,
-    blocked_by_truncated: bool,
-    blocks: Vec<String>,
-    blocks_truncated: bool,
-}
+use shunt_api::issues::BlockerRef;
+pub(crate) use shunt_api::issues::IntegrationIssueView;
 
 #[derive(Clone, Copy)]
 enum Relation {

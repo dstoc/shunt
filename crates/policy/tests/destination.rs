@@ -3,7 +3,7 @@ use shunt_policy::{Choice, Destination, DestinationError, evaluate_destination};
 
 #[test]
 fn proposal_sample_routes_issues_in_the_same_state_differently() {
-    let source = include_str!("../../docs/proposal.md")
+    let source = include_str!("../../../docs/proposal.md")
         .split_once("#### Rego example\n")
         .unwrap()
         .1

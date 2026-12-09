@@ -1371,7 +1371,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
             Ok(AppendComment {
                 body: "A real visible comment".into(),
                 base_version: None,
-                blind: true,
+                blind: Some(true),
                 request_id: Uuid::new_v4(),
             }),
         )?;

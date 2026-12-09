@@ -1,7 +1,7 @@
 //! Internal project records and their initial workflow assignment.
 use super::*;
 
-pub(crate) const AUTO_PROJECT_ID: &str = "auto";
+pub(crate) use shunt_api::references::AUTO_PROJECT_ID;
 
 // Even at six JSON bytes per input byte, a name fits in the create body cap
 // and a full 32-entry page fits in the CLI response cap with room for metadata.

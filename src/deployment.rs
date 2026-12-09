@@ -41,11 +41,7 @@ impl FromStr for Id {
 
     fn from_str(input: &str) -> Result<Self> {
         ensure!(
-            (1..=64).contains(&input.len())
-                && input.as_bytes()[0].is_ascii_alphanumeric()
-                && input
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+            shunt_api::references::valid_instance_id(input),
             "identifier must contain 1–64 lowercase ASCII letters, digits or hyphens"
         );
         Ok(Self(input.to_owned()))

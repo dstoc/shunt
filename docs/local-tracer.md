@@ -565,7 +565,7 @@ Use the direct user key to read or replace the current policy at `/v1/policy`. T
 Return a nonempty ordered `pairs` list with each agent destination. Shunt uses the first routed pair available on the requesting runner. Match `input.project.id` and `input.state.id` to control a particular queue. To disable agent pickup for those issues, withhold the agent destination. A route edit affects fresh launches and claims, not committed claims or exact replays. A pending reservation still holds the slot until cancellation or expiry; an admitted execution also retains its verified-stop obligation.
 
 
-A successful replacement returns its revision and source. HTTP 409 means the base revision is stale. Read the current policy and reconsider the edit. Rejected source returns HTTP 422 and preserves the installed policy. After an interrupted response, read the installed revision and source before retrying. The [destination language reference](../policy/README.md#destination-routing) describes the evaluator.
+A successful replacement returns its revision and source. HTTP 409 means the base revision is stale. Read the current policy and reconsider the edit. Rejected source returns HTTP 422 and preserves the installed policy. After an interrupted response, read the installed revision and source before retrying. The [destination language reference](../crates/policy/README.md#destination-routing) describes the evaluator.
 
 ## Direct blockers
 

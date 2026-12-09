@@ -3,8 +3,13 @@
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Method, Response, Url};
 use ring::digest::{Context as Digest, SHA256};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use shunt_api::issues::{
+    AppendComment, CommentReceipt, IntegrationIssueView, IssueList, IssuePage, MAX_PAGE,
+    validate_comment_body,
+};
+use shunt_api::references::{explicit_project_id, positive_issue_number, valid_instance_id};
 use std::{net::IpAddr, time::Duration};
 use uuid::Uuid;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -16,16 +21,12 @@ pub(crate) struct Api {
     binding: String,
 }
 pub(crate) fn valid_project(project: &str) -> bool {
-    (1..=64).contains(&project.len())
-        && project != "auto"
-        && project
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    explicit_project_id(project).is_ok()
 }
 fn valid_issue(issue: &str) -> bool {
-    (issue.len() <= 19
-        && issue.bytes().all(|b| b.is_ascii_digit())
-        && issue.parse::<i64>().is_ok_and(|n| n > 0))
+    // Tool arguments accept only the bounded bare spelling, not the CLI's
+    // qualified references or its additional UUID aliases.
+    (issue.len() <= 19 && positive_issue_number(issue).is_some())
         || Uuid::parse_str(issue)
             .is_ok_and(|id| id.hyphenated().to_string().eq_ignore_ascii_case(issue))
 }
@@ -67,14 +68,7 @@ impl Api {
                 && url.fragment().is_none(),
             "expected a numeric loopback Shunt HTTP origin"
         );
-        ensure!(
-            (1..=64).contains(&instance.len())
-                && instance.as_bytes()[0].is_ascii_alphanumeric()
-                && instance
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-            "invalid instance ID"
-        );
+        ensure!(valid_instance_id(instance), "invalid instance ID");
         ensure!(
             key.strip_prefix("sk-she-")
                 .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_graphic())),
@@ -124,7 +118,10 @@ impl Api {
     pub(crate) async fn authorize_project(&self, project: &str) -> Result<bool> {
         let response = self
             .request(Method::GET, self.issues(project)?)
-            .query(&[("limit", "1")])
+            .query(&IssueList {
+                limit: Some(1),
+                ..Default::default()
+            })
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("Shunt is unavailable"))?;
@@ -135,7 +132,7 @@ impl Api {
         }
     }
     pub(crate) async fn call(&self, name: &str, arguments: Value) -> Result<Value> {
-        let request = match name {
+        match name {
             "list_issues" => {
                 let List {
                     project,
@@ -143,7 +140,7 @@ impl Api {
                     cursor,
                 } = parse(arguments)?;
                 ensure!(
-                    limit.is_none_or(|n| (1..=32).contains(&n)),
+                    limit.is_none_or(|n| (1..=MAX_PAGE).contains(&usize::from(n))),
                     "limit must be 1 through 32"
                 );
                 ensure!(
@@ -153,17 +150,22 @@ impl Api {
                     "invalid cursor"
                 );
                 let mut r = self.request(Method::GET, self.issues(&project)?);
-                if let Some(n) = limit {
-                    r = r.query(&[("limit", n)]);
+                if limit.is_some() || cursor.is_some() {
+                    r = r.query(&IssueList {
+                        limit: limit.map(usize::from),
+                        cursor,
+                        ..Default::default()
+                    });
                 }
-                if let Some(c) = cursor {
-                    r = r.query(&[("cursor", c)]);
-                }
-                r
+                self.send::<IssuePage>(r, false).await
             }
             "show_issue" => {
                 let Show { project, issue } = parse(arguments)?;
-                self.request(Method::GET, self.issue(&project, &issue)?)
+                self.send::<IntegrationIssueView>(
+                    self.request(Method::GET, self.issue(&project, &issue)?),
+                    false,
+                )
+                .await
             }
             "append_issue_comment" => {
                 let Comment {
@@ -174,25 +176,36 @@ impl Api {
                     body,
                 } = parse(arguments)?;
                 ensure!(
-                    base_version > 0
-                        && !body.contains('\0')
-                        && !body.trim().is_empty()
-                        && body.len() <= 4096,
+                    base_version > 0 && validate_comment_body(&body).is_ok(),
                     "expected a positive base version and a nonempty comment of at most 4096 UTF-8 bytes"
                 );
-                self.request(
-                    Method::POST,
-                    format!("{}/comments", self.issue(&project, &issue)?),
-                )
-                .json(&json!({"body":body,"base_version":base_version,"request_id":request_id}))
+                let request = self
+                    .request(
+                        Method::POST,
+                        format!("{}/comments", self.issue(&project, &issue)?),
+                    )
+                    .json(&AppendComment {
+                        body,
+                        base_version: Some(base_version),
+                        request_id,
+                        blind: None,
+                    });
+                self.send::<CommentReceipt>(request, true).await
             }
             _ => bail!("unknown tool"),
-        };
+        }
+    }
+
+    async fn send<R: DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+        write: bool,
+    ) -> Result<Value> {
         // One qualified operation per tool; no lookup, redirects or retries with a newer base.
         let response = request.send().await.map_err(|_| {
             anyhow::anyhow!("Shunt is unavailable; use the original arguments to retry")
         })?;
-        if response.status().as_u16() == 409 && name == "append_issue_comment" {
+        if response.status().as_u16() == 409 && write {
             bail!(
                 "Shunt rejected the write (HTTP 409). For an uncertain result, retry with the original request ID, base version and body. For a new write, inspect the current issue before choosing a new base version and request ID."
             );
@@ -203,13 +216,13 @@ impl Api {
                 response.status().as_u16()
             );
         }
-        bounded_json(response).await
+        bounded_json::<R>(response).await
     }
 }
-fn parse<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
+fn parse<T: DeserializeOwned>(v: Value) -> Result<T> {
     serde_json::from_value(v).map_err(|_| anyhow::anyhow!("invalid tool arguments"))
 }
-async fn bounded_json(mut response: Response) -> Result<Value> {
+async fn bounded_json<R: DeserializeOwned>(mut response: Response) -> Result<Value> {
     ensure!(
         response
             .content_length()
@@ -229,7 +242,10 @@ async fn bounded_json(mut response: Response) -> Result<Value> {
         bytes.extend_from_slice(&chunk);
     }
     let value: Value = serde_json::from_slice(&bytes).context("invalid Shunt response")?;
+    // Validate the current contract, but pass through the original object:
+    // reserializing the DTO would discard fields from a newer Shunt server.
     ensure!(value.is_object(), "invalid Shunt response");
+    R::deserialize(&value).map_err(|_| anyhow::anyhow!("invalid Shunt response"))?;
     Ok(value)
 }
 fn schema(properties: Value, required: &[&str]) -> Value {

@@ -30,7 +30,7 @@
 - [Design proposal](proposal.md) — Product boundary, architecture, and delivery gates.
 - [Verification](contributing/verification.md) — Automated checks, offline verification, and milestone evidence.
 - [Local tracer](local-tracer.md) — End-to-end developer fixture and low-level HTTP/CLI walkthrough.
-- [Routing evaluator crate notes](../policy/README.md) — Internal notes for the `shunt-policy` crate.
+- [Routing evaluator crate notes](../crates/policy/README.md) — Internal notes for the `shunt-policy` crate.
 - [Lessons from Tines](contributing/tines-lessons.md) — Engineering references from Tines.
 - Acceptance runbooks:
   - [First-release acceptance](contributing/first-release-acceptance.md)
