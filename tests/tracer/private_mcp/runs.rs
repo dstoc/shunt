@@ -106,7 +106,7 @@ fn mcp_entry_point_keeps_run_history_and_usage_grants_independent() {
     rejected(
         "list_runs",
         json!({"project":"default","cursor":"not-issued-by-shunt"}),
-        400,
+        422,
     );
 
     grant(&["default", "sibling"], &["read-usage"]);
@@ -143,6 +143,6 @@ fn mcp_entry_point_keeps_run_history_and_usage_grants_independent() {
         json!({
             "project":"default","since":settled,"until":settled+1,"cursor":"not-issued-by-shunt"
         }),
-        400,
+        422,
     );
 }
