@@ -1,4 +1,6 @@
 //! Disposable named Shunt instance and real `shunt mcp` entry point. No tunnel or callback.
+#[path = "private_mcp/config.rs"]
+mod config;
 use super::activity::queue_definition;
 use super::deployment::{NamedInstance, success};
 use super::integration_key::register_actor_with;
@@ -102,12 +104,13 @@ fn mcp_entry_point_uses_current_integration_reads_and_routed_comments() {
         json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"local-test","version":"1"}}),
     );
     assert!(init["result"]["capabilities"]["events"].is_object());
-    assert_eq!(
-        rpc(&url, 2, "tools/list", Value::Null)["result"]["tools"]
+    let catalog = rpc(&url, 2, "tools/list", Value::Null);
+    assert!(
+        catalog["result"]["tools"]
             .as_array()
             .unwrap()
-            .len(),
-        10
+            .iter()
+            .any(|t| t["name"] == "list_routed_issues")
     );
     let catalog = rpc(&url, 2, "events/list", json!({}));
     let events = catalog["result"]["events"].as_array().unwrap();

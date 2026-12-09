@@ -31,9 +31,31 @@ Run one adapter for **one ChatGPT user, one Shunt instance and one integration k
 | `take_routed_issue_action` | Uses the same grant and routing checks. Pass the observed issue version, workflow revision, action ID, and evidence version IDs required by that action. |
 | `append_issue_comment` | The project must be granted and the issue must currently be routed to the integration. `read-issues` alone is not enough. |
 
-Except for the instance-wide project list, all tools take a project ID in the configured instance. A caller cannot override the instance, credential or server. Each tool makes one Shunt request. For a comment, supply the observed issue version, a request UUID and the body. If the result is uncertain, resend the exact arguments. For an intentional new comment after a version conflict, inspect the issue first and use a fresh request ID and base version. The adapter never silently retries with a newer version.
+Project and issue tools take a project ID in the configured instance, except for the instance-wide project list. The [configuration tools](#instance-configuration) operate on the whole instance. A caller cannot override the instance, credential or server. Each tool makes one Shunt request. For a comment, supply the observed issue version, a request UUID and the body. If the result is uncertain, resend the exact arguments. For an intentional new comment after a version conflict, inspect the issue first and use a fresh request ID and base version. The adapter never silently retries with a newer version.
 
 A routed transition has no replay receipt or automatic retry. After a conflict or uncertain result, inspect current state before deciding whether to take a new action. Routed tools do not require `read-issues` or grant general artifact access.
+
+## Instance configuration
+
+A dedicated administration connection can manage configuration without access to
+any project. The server checks the integration grant on every request.
+
+- With `read-workflows` or `manage-workflows`, use `list_workflows` (pass
+  `next_after` back as `after`) and `show_workflow` (optionally at a saved
+  revision). With `manage-workflows`, use `create_workflow` with a complete
+  new definition and no revision; use `replace_workflow` with the complete
+  edited definition, retaining its ID and observed revision. Retire an unused
+  workflow with `retire_workflow` and its observed revision.
+- With `manage-routing-policy`, use `show_routing_policy` and
+  `replace_routing_policy`. Supply the complete Rego source (up to 16 KiB UTF-8)
+  and the observed `base_revision`. No workflow permission is implied.
+- Conflicts are reported without retrying. Read the current configuration after
+  a conflict or uncertain write before deciding whether to make another change.
+  Instance configuration tools do not accept a project, instance override, or key.
+
+Ordinary MCP requests retain their 32 KiB limit. Only a complete workflow
+or policy write may use a larger JSON-RPC envelope: the compact workflow JSON
+limit or the maximum JSON-escaped policy source, plus 1 KiB for the frame.
 
 ## Verify event delivery
 

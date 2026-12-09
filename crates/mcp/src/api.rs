@@ -16,6 +16,7 @@ use shunt_api::references::{
 };
 use shunt_api::routed::{MAX_REQUIREMENTS, PullRequestEvidence, TakeClaimAction};
 
+pub(crate) mod config;
 pub(crate) mod feed;
 mod routed;
 mod sse;
@@ -379,7 +380,7 @@ impl Api {
                     });
                 self.send::<CommentReceipt>(request, true).await
             }
-            _ => bail!("unknown tool"),
+            _ => self.config_call(name, arguments).await,
         }
     }
 
@@ -474,7 +475,7 @@ pub(crate) fn catalog() -> Value {
         false,
     );
     routed_transition["annotations"]["idempotentHint"] = json!(false);
-    json!({"tools":[
+    let mut catalog = json!({"tools":[
         tool("list_routed_issues","Read a complete snapshot of issues currently routed to this integration in a granted project. This does not watch for changes.",schema(json!({"project":project}),&["project"]),true),
         tool("list_routed_issue_actions","Read permitted actions and current artifact gate and pull request evidence for an issue routed to this integration.",schema(json!({"project":project,"issue":issue}),&["project","issue"]),true),
         routed_transition,
@@ -485,5 +486,10 @@ pub(crate) fn catalog() -> Value {
         tool("list_issues","List issues in a granted project.",schema(json!({"project":project,"limit":{"type":"integer","minimum":1,"maximum":32},"cursor":{"type":"string"}}),&["project"]),true),
         tool("show_issue","Read an issue in a granted project.",schema(json!({"project":project,"issue":issue}),&["project","issue"]),true),
         tool("append_issue_comment","Append a comment to an issue routed to this integration. Retry an uncertain result with the same request ID, version and body.",schema(json!({"project":project,"issue":issue,"base_version":{"type":"integer","minimum":1},"request_id":{"type":"string","format":"uuid"},"body":{"type":"string","minLength":1,"maxLength":4096}}),&["project","issue","base_version","request_id","body"]),false)
-    ]})
+    ]});
+    catalog["tools"]
+        .as_array_mut()
+        .unwrap()
+        .extend(config::tools());
+    catalog
 }
