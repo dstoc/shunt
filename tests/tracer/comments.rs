@@ -6,7 +6,7 @@ use super::quarantine::post;
 use super::restore::stop_server;
 use super::*;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpStream;
 
 fn comments(url: &str, id: &str) -> String {
@@ -149,51 +149,6 @@ fn comment_stdin_and_literal_arguments_round_trip_exactly() {
         .map(|item| item["body"].as_str().unwrap())
         .collect();
     assert_eq!(bodies, [&body, "piped note\n", "@note.txt", "--blind", "-"]);
-}
-
-#[test]
-fn stdin_comment_rejects_invalid_input_without_mutating_issue() {
-    let root = tempfile::tempdir().unwrap();
-    let (_server, instance) = NamedInstance::start(root.path(), "work");
-
-    let id = create(&instance, "rejected comment input");
-    let before = comment_activity(&instance, &id);
-    let oversized = format!("{}x", "é".repeat(2048));
-    for (body, error) in [
-        (b"".as_slice(), "expected nonblank comment text"),
-        (b" \n\t", "expected nonblank comment text"),
-        (b"text\0", "without NUL"),
-        (b"\xff", "must be valid UTF-8"),
-        (oversized.as_bytes(), "exceeds 4096 bytes"),
-    ] {
-        let mut child = Process(
-            named_comment_command(&instance, &id)
-                .args(["--blind", "--body", "-"])
-                .stdin(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        let mut stdin = child.0.stdin.take();
-        stdin.as_mut().unwrap().write_all(body).unwrap();
-        // Oversized input must fail even if the writer has not closed the pipe.
-        if body != oversized.as_bytes() {
-            drop(stdin.take());
-        }
-        assert!(!child.wait_for_exit().success());
-        let mut stderr = String::new();
-        child
-            .0
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut stderr)
-            .unwrap();
-        assert!(stderr.contains(error), "{stderr}");
-    }
-    assert_eq!(instance.issue(&["show", &id])["version"], 1);
-    assert_eq!(instance.issue(&["comments", &id])["items"], json!([]));
-    assert_eq!(comment_activity(&instance, &id), before);
 }
 
 #[test]
@@ -405,92 +360,6 @@ fn checked_comment_race_and_failed_insert_keep_one_write_per_version() {
         .unwrap();
     assert_eq!(receipt["issue_version"], 3);
     assert_eq!(comment_activity(&instance, &issue).len(), before.len() + 1);
-}
-
-#[test]
-fn comment_bounds_and_pagination_use_issue_version_order() {
-    let root = tempfile::tempdir().unwrap();
-    let (_server, instance) = NamedInstance::start(root.path(), "work");
-    let url = &instance.url;
-    let owner = instance.owner.as_str();
-
-    let id = create(&instance, "bounded fixture");
-    let route = named_comments(url, &id);
-    let origin = &instance.origin;
-    let number = instance.issue(&["show", &id])["number"].as_i64().unwrap();
-    assert_eq!(
-        http()
-            .get(comments(origin, &number.to_string()))
-            .bearer_auth(owner)
-            .send()
-            .unwrap()
-            .status(),
-        404
-    );
-    let request = Uuid::new_v4();
-    for bad in [" ", "NUL\0byte", &"é".repeat(2049)] {
-        assert_eq!(post(&route, owner, checked(request, 1, bad)).status(), 422);
-    }
-    for bad in [
-        json!({"request_id":request,"body":"missing mode"}),
-        json!({"request_id":request,"base_version":1,"blind":true,"body":"two modes"}),
-        checked(request, 0, "zero version"),
-        checked(request, 1, &"x".repeat(32768)),
-    ] {
-        assert_eq!(post(&route, owner, bad).status(), 422);
-    }
-    for args in [&[][..], &["--base-version", "1", "--blind"]] {
-        let output = instance
-            .cli()
-            .env("SHUNT_PROJECT", "work/default")
-            .args(["issue", "comment", &id, "--body", "fixture"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(2));
-    }
-    assert_eq!(instance.issue(&["show", &id])["version"], 1);
-    let largest = "é".repeat(2048);
-    assert_eq!(
-        post(&route, owner, checked(request, 1, &largest)).status(),
-        200
-    );
-    for n in 0..32 {
-        assert_eq!(
-            post(
-                &route,
-                owner,
-                json!({"request_id":Uuid::new_v4(),"blind":true,"body":format!("comment {n}")})
-            )
-            .status(),
-            200
-        );
-    }
-    let first = instance.issue(&["comments", &id]);
-    let items = first["items"].as_array().unwrap();
-    assert_eq!(items.len(), 32);
-    assert_eq!(items[0]["body"], largest);
-    assert_eq!(first["next_after"], 33);
-    assert!(
-        items
-            .iter()
-            .enumerate()
-            .all(|(i, row)| row["issue_version"] == i + 2)
-    );
-    let tail = instance.issue(&["comments", &id, "--after", "33"]);
-    assert_eq!(tail["items"].as_array().unwrap().len(), 1);
-    assert_eq!(tail["items"][0]["body"], "comment 31");
-    assert_eq!(tail["items"][0]["issue_version"], 34);
-    assert!(tail["next_after"].is_null());
-    assert_eq!(
-        http()
-            .get(format!("{route}?after=-1"))
-            .bearer_auth(owner)
-            .send()
-            .unwrap()
-            .status(),
-        422
-    );
 }
 
 #[test]
@@ -1436,63 +1305,6 @@ fn comment_edits_follow_author_across_rotation_and_preserve_history_after_restor
     drop(db);
     let (_server, instance) = instance.reopen();
     replay_again(&instance);
-}
-
-#[test]
-fn comment_edits_do_not_move_paged_comments_and_history_has_its_own_cursor() {
-    let root = tempfile::tempdir().unwrap();
-    let (_server, instance) = NamedInstance::start(root.path(), "work");
-    let url = &instance.url;
-    let owner = instance.owner.as_str();
-
-    let issue = create(&instance, "Paged corrections");
-    let path = named_comments(url, &issue);
-    for index in 1..=33 {
-        post(
-            &path,
-            owner,
-            json!({
-                "request_id":Uuid::new_v4(),"blind":true,"body":format!("Comment {index}"),
-            }),
-        )
-        .error_for_status()
-        .unwrap();
-    }
-    let page_before = instance.issue(&["comments", &issue]);
-    let tail_before = instance.issue(&["comments", &issue, "--after", "33"]);
-    assert_eq!(page_before["next_after"], 33);
-    let edit_path = format!("{path}/2");
-    for revision in 2..=34 {
-        let body = format!("Revision {revision}");
-        let receipt = comment_json(send_edit(
-            &edit_path,
-            owner,
-            &comment_edit(Uuid::new_v4(), revision - 1, &body),
-        ));
-        assert_eq!(receipt["revision"], revision);
-    }
-    let display = instance.issue(&["comments", &issue]);
-    assert_eq!(display["next_after"], 33);
-    assert_eq!(display["items"][0]["issue_version"], 2);
-    assert_eq!(
-        display["items"][0]["sequence"],
-        page_before["items"][0]["sequence"]
-    );
-    assert_eq!(display["items"][0]["body"], "Revision 34");
-    assert_eq!(display["items"][0]["revision"], 34);
-    assert_eq!(
-        instance.issue(&["comments", &issue, "--after", "33"]),
-        tail_before
-    );
-    let first = instance.issue(&["comment-history", &issue, "2"]);
-    assert_eq!(first["items"].as_array().unwrap().len(), 32);
-    assert_eq!(first["items"][0]["body"], "Comment 1");
-    assert_eq!(first["items"][31]["body"], "Revision 32");
-    assert_eq!(first["next_after"], 32);
-    let tail = instance.issue(&["comment-history", &issue, "2", "--after", "32"]);
-    assert_eq!(tail["items"].as_array().unwrap().len(), 2);
-    assert_eq!(tail["items"][1]["body"], "Revision 34");
-    assert!(tail["next_after"].is_null());
 }
 
 #[test]

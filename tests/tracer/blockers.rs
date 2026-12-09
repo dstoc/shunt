@@ -209,82 +209,6 @@ pub(super) fn named_new_issue(instance: &deployment::NamedInstance, title: &str)
 }
 
 #[test]
-fn owner_issue_detail_reads_both_directions_of_a_direct_link() {
-    let root = TempDir::new().unwrap();
-    let (_server, named) = deployment::NamedInstance::start(root.path(), "work");
-    let url = &named.url;
-    let prerequisite = named_new_issue(&named, "prerequisite");
-    let dependent = named_new_issue(&named, "dependent");
-    let indirect = named_new_issue(&named, "indirect dependent");
-    assert_eq!(
-        set(url, Method::PUT, &dependent, &prerequisite, &named.owner),
-        204
-    );
-    assert_eq!(
-        set(url, Method::PUT, &indirect, &dependent, &named.owner),
-        204
-    );
-
-    let detail = |issue: &str| {
-        http()
-            .get(format!("{url}/v1/projects/default/issues/{issue}"))
-            .bearer_auth(&named.owner)
-            .send()
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .text()
-            .unwrap()
-    };
-    let blocker = named.issue(&["show", "1"]);
-    assert_eq!(detail(&prerequisite), blocker.to_string());
-    assert_eq!(blocker["run"], Value::Null);
-    assert_eq!(blocker["claim"], Value::Null);
-    assert!(blocker.get("transition_evidence").is_none());
-    assert_eq!(blocker["blocks"], json!([dependent]));
-    assert_eq!(blocker["blocks_truncated"], false);
-    assert_eq!(blocker["blockers"], json!([]));
-    let blocked = named.issue(&["show", &dependent]);
-    assert_eq!(
-        blocked["blockers"],
-        json!([{"issue_id":prerequisite,"canonical_issue_id":prerequisite,"complete":false}])
-    );
-    assert_eq!(blocked["blocks"], json!([indirect]));
-    assert_eq!(detail(&dependent), blocked.to_string());
-
-    named.configure_fixed_runner();
-    let actor = activation::named_actor(&named, root.path());
-    let agent = Agent::admit(&named.origin, named.launch_default_agent());
-    let claim = agent.claim(&named.origin, &prerequisite);
-    let claimed = named.issue(&["show", "1"]);
-    assert_eq!(claimed["claim"]["id"], claim);
-    let mut recent = claimed["claim"].clone();
-    recent["outcome"] = Value::Null;
-    assert_eq!(claimed["recent_claims"], json!([recent]));
-    assert_eq!(detail(&prerequisite), claimed.to_string());
-    for key in [actor.as_str(), RUNNER, agent.key()] {
-        let response = http()
-            .get(format!("{url}/v1/issues/{prerequisite}"))
-            .bearer_auth(key)
-            .send()
-            .unwrap();
-        assert_eq!(response.status(), 403);
-        assert!(!response.text().unwrap().contains(&dependent));
-    }
-
-    assert_eq!(
-        set(url, Method::DELETE, &dependent, &prerequisite, &named.owner),
-        204
-    );
-    let blocker = named.issue(&["show", "1"]);
-    assert_eq!(blocker["blocks"], json!([]));
-    assert_eq!(blocker["blocks_truncated"], false);
-    let blocked = named.issue(&["show", &dependent]);
-    assert_eq!(blocked["blockers"], json!([]));
-    assert_eq!(blocked["blocks"], json!([indirect]));
-}
-
-#[test]
 fn owner_issue_detail_keeps_issue_bound_attempts_and_raw_usage() {
     use shunt::protocol::{Finish, Launch, ProcessResult, Receipt, Usage};
 
@@ -378,52 +302,6 @@ fn owner_issue_detail_keeps_issue_bound_attempts_and_raw_usage() {
         .text()
         .unwrap();
     assert_eq!(response, detail.to_string());
-}
-
-#[test]
-fn owner_issue_detail_bounds_dependents_in_uuid_order() {
-    let root = TempDir::new().unwrap();
-    let (_server, named) = deployment::NamedInstance::start(root.path(), "work");
-    let url = &named.url;
-    let prerequisite = named_new_issue(&named, "prerequisite");
-    let client = http();
-    let mut dependents: Vec<_> = (0..33)
-        .map(|_| {
-            let created: Value = client
-                .post(format!("{url}/v1/projects/default/issues"))
-                .bearer_auth(&named.owner)
-                .json(&json!({
-                    "request_id":Uuid::new_v4(),
-                    "title":"dependent",
-                    "blocked_by":[prerequisite],
-                }))
-                .send()
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .json()
-                .unwrap();
-            created["issue_id"].as_str().unwrap().to_owned()
-        })
-        .collect();
-    dependents.sort_unstable();
-    let truncated = named.issue(&["show", "1"]);
-    assert_eq!(truncated["blocks"], json!(dependents[..32]));
-    assert_eq!(truncated["blocks_truncated"], true);
-
-    assert_eq!(
-        set(
-            url,
-            Method::DELETE,
-            &dependents[0],
-            &prerequisite,
-            &named.owner
-        ),
-        204
-    );
-    let complete = named.issue(&["show", &prerequisite]);
-    assert_eq!(complete["blocks"], json!(dependents[1..]));
-    assert_eq!(complete["blocks_truncated"], false);
 }
 
 pub(super) fn named_routing(

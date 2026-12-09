@@ -41,12 +41,10 @@ async fn drive(case: &str, ready: &Path, issue: &str) -> Result<u8> {
         "unexpected checkout"
     );
     let agent = |args: &[&str]| -> Result<Value> {
-        let output = std::process::Command::new(
-            std::env::var_os("SHUNT_AGENT_CLI").context("agent executable")?,
-        )
-        .arg("issue")
-        .args(args)
-        .output()?;
+        let output = std::process::Command::new("shunt")
+            .arg("issue")
+            .args(args)
+            .output()?;
         ensure!(output.status.success(), "fixture agent command failed");
         Ok(serde_json::from_slice(&output.stdout)?)
     };

@@ -16,7 +16,7 @@ import uuid
 
 BIN = Path(sys.argv[1]).resolve()
 DRIVER = Path(sys.argv[2]).resolve()
-ENV = {"PATH": "/usr/bin:/bin"}
+ENV = {"PATH": f"{BIN.parent}:/usr/bin:/bin"}
 INSTANCE = "work"
 PROJECT = "default"
 PROJECT_REF = f"{INSTANCE}/{PROJECT}"
