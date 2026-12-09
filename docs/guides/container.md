@@ -26,7 +26,7 @@ docker run --rm --network none -e SHUNT_SERVER_SEED \
   --user owner --fingerprint "$fingerprint" --initial-instance work
 ```
 
-Only the fingerprint enters the deployment. The owner key is for clients;
+Only the fingerprint of the owner key is needed for initialization. The key is for clients;
 do not mount it in the server. Supply the **same** seed whenever you open the
 deployment, including after replacing the container. It is not in the volume
 backup or the image. Restrict access to the container engine: its administrators
@@ -74,9 +74,20 @@ deployment survives replacing the container. It publishes only
 `ghcr.io/dstoc/shunt:X.Y.Z`, never `latest`, and attaches the digest as
 `image.txt` beside the CLI archive before publishing the draft.
 
-The repository's release workflow must have package write access; configure
-package visibility for the intended readers. Keep it the only writer of
-version tags: a tag-existence check cannot serialize independent registry
-writers. If publication fails, inspect the draft and registry. Do not replace
-an existing tag or release asset to retry. Use the digest rather than a tag to
-pin a deployment.
+Give the release workflow package write access. A newly created GHCR package
+starts private. The workflow checks that the **exact digest** can be pulled
+without authentication and keeps the GitHub release in draft if it cannot.
+For the first release, the package administrator must make `shunt` public to
+distribute the image. The workflow does not change package visibility.
+
+If the only failure was the anonymous pull, leave the existing version and
+assets untouched. After confirming public visibility, download `image.txt`
+from the draft, pull that digest with a clean Docker configuration, and check
+its revision and version labels against the source tag. Then run
+`bash scripts/container-smoke.sh "$(cat image.txt)"` from that checkout.
+Publish the existing draft only after these checks and the CLI archive have
+been verified. For any other failure, inspect the job, draft and registry;
+do not push over a tag, replace an asset or move a source tag to retry.
+Keep the release workflow the only writer: the registry existence check
+does not serialize unrelated writers. Use the digest, not a tag, to pin a
+deployment.

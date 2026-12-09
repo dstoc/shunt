@@ -5,46 +5,118 @@ on:
     branches: [main]
 
 permissions:
-  contents: write
-  issues: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: release
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  release:
+  release-please:
     runs-on: ubuntu-latest
-    env:
-      TARGET: x86_64-unknown-linux-gnu
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      created: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
+      version: ${{ steps.release.outputs.version }}
+      sha: ${{ steps.release.outputs.sha }}
     steps:
       - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
         id: release
 
+  publish:
+    needs: release-please
+    if: github.repository == 'dstoc/shunt' && needs.release-please.outputs.created == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      packages: write
+    env:
+      IMAGE: ghcr.io/dstoc/shunt
+      TAG: ${{ needs.release-please.outputs.tag }}
+      VERSION: ${{ needs.release-please.outputs.version }}
+      SOURCE_SHA: ${{ needs.release-please.outputs.sha }}
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
       - uses: actions/checkout@v4
-        if: steps.release.outputs.release_created == 'true'
         with:
-          ref: refs/tags/${{ steps.release.outputs.tag_name }}
+          ref: refs/tags/${{ needs.release-please.outputs.tag }}
           persist-credentials: false
 
-      - name: Build release archive
-        if: steps.release.outputs.release_created == 'true'
-        shell: bash
-        env:
-          TAG: ${{ steps.release.outputs.tag_name }}
-        run: |
-          rustup toolchain install
-          cargo build --release --locked --target "$TARGET" --bin shunt
-          tar czf "shunt-$TAG-$TARGET.tar.gz" -C "target/$TARGET/release" shunt
-
-      - name: Upload and publish draft
-        if: steps.release.outputs.release_created == 'true'
-        shell: bash
+      - name: Verify release tag and draft
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.release.outputs.tag_name }}
+        run: |
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$TAG" == "v$VERSION" && "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          gh release view "$TAG" --json isDraft,tagName,targetCommitish |
+            jq -e --arg tag "$TAG" --arg sha "$SOURCE_SHA" \
+              '.isDraft and .tagName == $tag and .targetCommitish == $sha'
+
+      - name: Build both artifacts and verify the server
+        run: |
+          rustup toolchain install
+          bash scripts/build-container.sh "$IMAGE:$VERSION" "$VERSION"
+          tar czf "shunt-$TAG-$TARGET.tar.gz" -C "target/$TARGET/release" shunt
+          bash scripts/container-smoke.sh "$IMAGE:$VERSION"
+
+      - name: Push a new version only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '{"auths":{"ghcr.io":{}}}\n' > "$DOCKER_CONFIG/config.json"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+          # An OCI "not found" is distinct from denied, unavailable or an existing tag.
+          token=$(curl -fsS --user "$GITHUB_ACTOR:$GH_TOKEN" --get \
+            --data-urlencode service=ghcr.io --data-urlencode "scope=repository:$GITHUB_REPOSITORY:pull,push" \
+            https://ghcr.io/token | jq -er '.token | select(type=="string" and length>0)')
+          status=$(curl -sS -o "$RUNNER_TEMP/manifest.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $token" \
+            -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+            "https://ghcr.io/v2/$GITHUB_REPOSITORY/manifests/$VERSION")
+          if [[ "$status" != 404 ]] || ! jq -e \
+            '(.errors | type == "array" and length > 0) and all(.errors[]; .code == "MANIFEST_UNKNOWN" or .code == "NAME_UNKNOWN")' \
+            "$RUNNER_TEMP/manifest.json" >/dev/null; then
+            echo "::error::Cannot establish that $IMAGE:$VERSION is absent (HTTP $status); will not push."
+            exit 1
+          fi
+          docker push "$IMAGE:$VERSION" | tee "$RUNNER_TEMP/push.log"
+          digest=$(sed -nE 's/^[^ ]+: digest: (sha256:[0-9a-f]{64}) size: [0-9]+$/\1/p' "$RUNNER_TEMP/push.log")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '%s@%s\n' "$IMAGE" "$digest" > "$RUNNER_TEMP/image.txt"
+
+      - name: Attach archive and digest to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
-          gh release upload "$TAG" "shunt-$TAG-$TARGET.tar.gz"
-          gh release edit "$TAG" --tag "$TAG" --draft=false
+          gh release upload "$TAG" "shunt-$TAG-$TARGET.tar.gz" "$RUNNER_TEMP/image.txt"
+
+      - name: Confirm public digest before publishing the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A first GHCR package may still be private. Leave the draft intact if so.
+          config=$(mktemp -d)
+          trap 'rm -rf -- "$config"' EXIT
+          printf '{"auths":{"ghcr.io":{}}}\n' > "$config/config.json"
+          pinned=$(cat "$RUNNER_TEMP/image.txt")
+          docker --config "$config" pull --platform linux/amd64 "$pinned"
+          docker image inspect "$pinned" | jq -e --arg sha "$SOURCE_SHA" --arg version "$VERSION" \
+            '.[0] | .Os == "linux" and .Architecture == "amd64" and
+             .Config.Labels["org.opencontainers.image.revision"] == $sha and
+             .Config.Labels["org.opencontainers.image.version"] == $version'
+          gh release edit "$TAG" --draft=false
