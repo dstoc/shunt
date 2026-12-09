@@ -1,4 +1,4 @@
-use super::deployment::{NamedInstance, success};
+use super::deployment::{NamedInstance, maintenance, success};
 use super::integration_key::register_actor_with;
 use super::named_backup::Snapshot;
 use super::quarantine::post;
@@ -353,4 +353,93 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
         snapshot.reject_with(sql, [], error, &root.path().join(case))?;
     }
     Ok(())
+}
+
+#[test]
+fn integration_grants_do_not_cross_instance_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, work) = NamedInstance::start(root.path(), "work");
+    let (_, key) = register_actor_with(
+        work.instance_cli(),
+        &work.url,
+        &work.owner,
+        "editor",
+        &root.path().join("editor.key"),
+    );
+    grant(&work, &["read-projects", "edit-issue", "edit-labels"]);
+    stop_server(server);
+    let result = maintenance("create")
+        .arg("--deployment")
+        .arg(root.path().join("deployment"))
+        .args(["lab", "--owner", "alice"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let (_server, work) = work.reopen();
+
+    // Own instance read succeeds; sibling instance read is denied even under the same owner.
+    assert_eq!(
+        request(&work, &key, Method::GET, "/v1/projects", Value::Null).status(),
+        200
+    );
+    let lab_projects = format!("{}/instances/lab/v1/projects", work.origin);
+    assert_eq!(
+        http()
+            .get(&lab_projects)
+            .bearer_auth(&work.owner)
+            .send()
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        http()
+            .get(&lab_projects)
+            .bearer_auth(&key)
+            .send()
+            .unwrap()
+            .status(),
+        403
+    );
+
+    // Cross-instance issue and label writes are denied and leave the sibling issue unchanged.
+    let issue = success(work.cli().args([
+        "--project",
+        "lab/default",
+        "issue",
+        "create",
+        "--title",
+        "Lab title",
+    ]));
+    let path = format!(
+        "{}/instances/lab/v1/projects/default/issues/{}",
+        work.origin,
+        issue["issue_id"].as_str().unwrap()
+    );
+    for (tail, body) in [
+        ("", json!({"base_version":1,"task":"Denied"})),
+        ("/labels", label(1, "add", "denied")),
+    ] {
+        assert_eq!(
+            http()
+                .patch(format!("{path}{tail}"))
+                .bearer_auth(&key)
+                .json(&body)
+                .send()
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    let visible: Value = http()
+        .get(&path)
+        .bearer_auth(&work.owner)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(visible["title"], "Lab title");
+    assert_eq!(visible["version"], 1);
 }
