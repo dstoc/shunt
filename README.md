@@ -55,11 +55,4 @@ Read the full principles in the [Shunt manifesto](manifesto.md).
 
 ## Contributing
 
-Read the [contributor guidelines](AGENTS.md) and [design proposal](docs/proposal.md). To run the full check suite from the repository root:
-
-```sh
-rustup toolchain install
-RUST_TEST_THREADS=1 scripts/all-checks.sh
-```
-
-See [verification](docs/contributing/verification.md) for test prerequisites, offline verification, and release rehearsals.
+Read the [contributor guidelines](AGENTS.md) and [design proposal](docs/proposal.md). See [verification](docs/contributing/verification.md) for test prerequisites, offline verification, and release rehearsals.
