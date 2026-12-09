@@ -1,7 +1,8 @@
 //! Persist the shared workflow graph in the instance workflow tables.
 use super::*;
 use shunt::workflow_graph::{
-    ActionActor, State, StateCategory, Transition, validate_instance_definitions,
+    ActionActor, State, StateCategory, Transition, WorkflowDefinitionExt,
+    validate_instance_definitions,
 };
 
 pub(super) const STARTER_WORKFLOW: Uuid = uuid::uuid!("66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d");
