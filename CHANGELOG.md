@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.4.2](https://github.com/dstoc/shunt/compare/v0.4.1...v0.4.2) (2026-12-09)
+
+
+### Features
+
+* allow explicit remote Shunt API connections ([#329](https://github.com/dstoc/shunt/issues/329)) ([b1d2f77](https://github.com/dstoc/shunt/commit/b1d2f77d80a46ecf7dbdb8851ff3377b9a2c82f7))
+* make CLI and MCP write request IDs optional ([42e4a18](https://github.com/dstoc/shunt/commit/42e4a18175d1f2c0b43c9347050724482a2797db))
+* **mcp:** add project and issue comment reads ([#332](https://github.com/dstoc/shunt/issues/332)) ([dee3154](https://github.com/dstoc/shunt/commit/dee315409919dbf77e05d110bb5c4b26b094c31e))
+* **mcp:** add scoped context and journal reads ([#339](https://github.com/dstoc/shunt/issues/339)) ([28a6545](https://github.com/dstoc/shunt/commit/28a6545be031a73441e0141b5cbc5b215abf451c))
+* **mcp:** add scoped issue lifecycle actions ([#345](https://github.com/dstoc/shunt/issues/345)) ([ea868bc](https://github.com/dstoc/shunt/commit/ea868bc074dea1b0cdd677b23b243a89694285ca))
+* **mcp:** add scoped issue triage writes ([#340](https://github.com/dstoc/shunt/issues/340)) ([af1c947](https://github.com/dstoc/shunt/commit/af1c94747d9d1e74e47bfda187d0614d9a2e282c))
+* **mcp:** add scoped journal writes ([#341](https://github.com/dstoc/shunt/issues/341)) ([6b23077](https://github.com/dstoc/shunt/commit/6b230773da189f5c7255f669447c62c3a981a6c4))
+* **mcp:** add scoped run and settled usage reads ([#336](https://github.com/dstoc/shunt/issues/336)) ([1f3768c](https://github.com/dstoc/shunt/commit/1f3768ce8dcc83c31e7c92bb8376c070a43e14be))
+* **mcp:** add versioned artifact metadata reads ([#338](https://github.com/dstoc/shunt/issues/338)) ([26bb262](https://github.com/dstoc/shunt/commit/26bb2620d1a44ac2e09cb4f8b96ceefdf484dca7))
+* **mcp:** attach routed inline artifacts ([#344](https://github.com/dstoc/shunt/issues/344)) ([5ab0955](https://github.com/dstoc/shunt/commit/5ab0955df012061aebc538ae0697300b882ced8c))
+* **mcp:** deliver signed routed issue events ([#334](https://github.com/dstoc/shunt/issues/334)) ([6e47051](https://github.com/dstoc/shunt/commit/6e470517f6e1153ed563eb1cd5e15eda03909af5))
+* **mcp:** deliver single-issue change events ([#337](https://github.com/dstoc/shunt/issues/337)) ([dadf6d8](https://github.com/dstoc/shunt/commit/dadf6d831fb7e9656e1eb38071c858fd4a7261aa))
+* **mcp:** expose direct issue move ([#346](https://github.com/dstoc/shunt/issues/346)) ([1d9b070](https://github.com/dstoc/shunt/commit/1d9b0700d716564c4239d307d59443606f1be346))
+* **mcp:** expose routed queue and workflow actions ([#333](https://github.com/dstoc/shunt/issues/333)) ([4faa943](https://github.com/dstoc/shunt/commit/4faa9439f0319de3a07977a4819bade4c50802e6))
+* **mcp:** manage scoped issue relations ([#343](https://github.com/dstoc/shunt/issues/343)) ([0e3b8df](https://github.com/dstoc/shunt/commit/0e3b8dfc2adb2e33d4535915a0fc7648b86072e5))
+* **mcp:** manage scoped project context ([#342](https://github.com/dstoc/shunt/issues/342)) ([fd63409](https://github.com/dstoc/shunt/commit/fd63409e9db577513fd9c40761f8ab795b1380c5))
+* **mcp:** manage workflows and routing policy ([#335](https://github.com/dstoc/shunt/issues/335)) ([b2fc3b5](https://github.com/dstoc/shunt/commit/b2fc3b569c7dacb017537836ce43ef70667da9b7))
+
 ## [0.4.1](https://github.com/dstoc/shunt/compare/v0.4.0...v0.4.1) (2026-12-09)
 
 
