@@ -186,27 +186,8 @@ pub(crate) struct ShowVersions {
     pub before: Option<i64>,
 }
 
-#[derive(Deserialize, Serialize, ts_rs::TS)]
-pub(crate) struct NamePage {
-    pub items: Vec<ArtifactName>,
-    pub next_after: Option<String>,
-}
-
-#[derive(Deserialize, Serialize, ts_rs::TS)]
-pub(crate) struct ArtifactName {
-    pub name: String,
-    #[serde(flatten)]
-    pub current: Version,
-}
-
-#[derive(Deserialize, Serialize, ts_rs::TS)]
-pub struct Version {
-    pub version_id: String,
-    pub version: i64,
-    pub issue_version: i64,
-    pub kind: ArtifactKind,
-    pub content_type: Option<String>,
-}
+pub use shunt_api::artifacts::Version;
+pub(crate) use shunt_api::artifacts::{ArtifactName, NamePage};
 
 #[derive(Deserialize, Serialize, ts_rs::TS)]
 pub(crate) struct VersionPage {

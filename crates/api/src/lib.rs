@@ -1,4 +1,5 @@
 //! Shunt HTTP data contracts. Authorization and transport belong to the caller.
+pub mod artifacts;
 pub mod comments;
 pub mod config;
 pub mod issues;
