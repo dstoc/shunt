@@ -18,6 +18,7 @@ use shunt_api::routed::{MAX_REQUIREMENTS, PullRequestEvidence, TakeClaimAction};
 
 pub(crate) mod config;
 pub(crate) mod feed;
+pub(crate) mod knowledge;
 mod routed;
 pub(crate) mod runs;
 mod sse;
@@ -381,6 +382,7 @@ impl Api {
                     });
                 self.send::<CommentReceipt>(request, true).await
             }
+            _ if knowledge::recognized(name) => self.knowledge_call(name, arguments).await,
             _ if runs::recognized(name) => self.run_read(name, arguments).await,
             _ => self.config_call(name, arguments).await,
         }
@@ -507,9 +509,11 @@ pub(crate) fn catalog() -> Value {
         tool("show_issue","Read an issue in a granted project.",schema(json!({"project":project,"issue":issue}),&["project","issue"]),true),
         tool("append_issue_comment","Append a comment to an issue routed to this integration. Retry an uncertain result with the same request ID, version and body.",schema(json!({"project":project,"issue":issue,"base_version":{"type":"integer","minimum":1},"request_id":{"type":"string","format":"uuid"},"body":{"type":"string","minLength":1,"maxLength":4096}}),&["project","issue","base_version","request_id","body"]),false)
     ]});
-    catalog["tools"]
-        .as_array_mut()
-        .unwrap()
-        .extend(config::tools().into_iter().chain(runs::tools()));
+    catalog["tools"].as_array_mut().unwrap().extend(
+        config::tools()
+            .into_iter()
+            .chain(runs::tools())
+            .chain(knowledge::tools()),
+    );
     catalog
 }
