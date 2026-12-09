@@ -11,7 +11,8 @@ const SCAN_LIMIT: usize = 128;
 const ISSUE_LIST_SQL: &str = "SELECT number,i.id,task,version,h.revision,workflow_state,
             (?3 IS NULL OR instr(lower(task),lower(?3))>0)
             AND (?4 IS NULL OR workflow_state IS ?4)
-            AND (?5 IS NULL OR h.revision=?5),number
+            AND (?5 IS NULL OR h.revision=?5)
+            AND CASE WHEN ?8 THEN EXISTS(SELECT 1 FROM proposals p WHERE p.child=i.id AND p.decision IS NULL) ELSE 1 END,number
      FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.project_id=?7 AND number BETWEEN ?1 AND ?2
      ORDER BY number LIMIT ?6";
 
@@ -355,6 +356,12 @@ impl Store {
         project: Option<&str>,
         query: Result<IssueList>,
     ) -> Result<IssuePage> {
+        if query.as_ref().is_ok_and(|q| q.pending_proposals) {
+            let tx = self.db.unchecked_transaction()?;
+            let selected = project.ok_or(Error::Invalid("an explicit project is required"))?;
+            self.work_project(key, Some(selected))?;
+            return Self::list_issues_in(&tx, selected, query?, None);
+        }
         if crate::api_key::Kind::of(key) == Some(crate::api_key::Kind::Integration) {
             let project = project.ok_or(Error::Unauthorized)?;
             let tx = self.db.unchecked_transaction()?;
@@ -397,7 +404,11 @@ impl Store {
         self.agent_transaction(run, key, execution, |tx, run| {
             let (project, _) = agents::agent_scope(tx, run)?;
             let claim_scope = cursor_seed.as_ref().map(|seed| (run, execution, seed));
-            Self::list_issues_in(tx, &project, query?, claim_scope)
+            let query = query?;
+            if query.pending_proposals {
+                return Err(Error::Unauthorized);
+            }
+            Self::list_issues_in(tx, &project, query, claim_scope)
         })
     }
 
@@ -476,7 +487,47 @@ impl Store {
             });
         }
 
-        let (after, through) = Self::issue_list_window(db, project, query.cursor.as_deref())?;
+        // Namespace this narrower view separately from ordinary issue cursors.
+        // Bind it to the database file and restore epoch. Authorization is checked
+        // on every request; the cursor is a position, never an access token.
+        let prefix = if query.pending_proposals {
+            let epoch: String = db.query_row(
+                "SELECT routing_epoch FROM restore_control WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )?;
+            let file: Option<String> = db
+                .query_row(
+                    "SELECT file_id FROM deployment_instance_binding WHERE singleton=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let scope = serde_json::to_vec(&(
+                file,
+                epoch,
+                project,
+                query.number,
+                query.search.as_deref().map(str::to_ascii_lowercase),
+                &query.state,
+                query.workflow_revision,
+            ))?;
+            format!(
+                "pending:{}:",
+                hex::encode(ring::digest::digest(&ring::digest::SHA256, &scope))
+            )
+        } else {
+            String::new()
+        };
+        let cursor = query
+            .cursor
+            .as_deref()
+            .map(|s| {
+                s.strip_prefix(&prefix)
+                    .ok_or(Error::Invalid("issue list cursor outside this filter"))
+            })
+            .transpose()?;
+        let (after, through) = Self::issue_list_window(db, project, cursor)?;
         // Intersect the cursor and number filter before SQLite chooses its seek bounds.
         let start = after + 1;
         let lower = query.number.unwrap_or(start).max(start);
@@ -491,10 +542,11 @@ impl Store {
             query.state,
             query.workflow_revision,
             SCAN_LIMIT + 1,
-            project
+            project,
+            query.pending_proposals
         ])?;
         Self::read_issue_page(rows, limit, after, |last| {
-            Ok(format!("{project}.{last}.{through}"))
+            Ok(format!("{prefix}{project}.{last}.{through}"))
         })
     }
 

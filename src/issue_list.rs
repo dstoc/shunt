@@ -20,6 +20,9 @@ struct ListArgs {
     /// List only your active claims.
     #[arg(long)]
     pub claimed: bool,
+    /// List undecided proposals and their review versions (direct members only).
+    #[arg(long, conflicts_with = "claimed")]
+    pub pending_proposals: bool,
     /// Find an exact issue number in the selected project.
     #[arg(long)]
     pub number: Option<i64>,
@@ -44,6 +47,7 @@ impl From<ListArgs> for IssueList {
     fn from(a: ListArgs) -> Self {
         Self {
             claimed: a.claimed,
+            pending_proposals: a.pending_proposals,
             number: a.number,
             search: a.search,
             state: a.state,
@@ -57,6 +61,12 @@ impl From<ListArgs> for IssueList {
 impl Options {
     pub(crate) fn run(self, project: &ConfiguredProject<'_>, selector: Option<&str>) -> Result<()> {
         anyhow::ensure!(!self.query.claimed, "--claimed requires a run key");
+        let pending = self.query.pending_proposals;
+        anyhow::ensure!(
+            !pending
+                || crate::api_key::Kind::of(project.owner_key) == Some(crate::api_key::Kind::Owner),
+            "--pending-proposals requires a member key"
+        );
         let selected = project.resolve_owner_project(selector)?;
         let path = project.owner_collection_path(Some(&selected))?;
         let bytes = client::request(
@@ -65,15 +75,19 @@ impl Options {
                 .get(&path, project.owner_key)
                 .query(&IssueList::from(self.query)),
         )?;
-        Self::display(self.json, &bytes, Some(&selected))
+        Self::display(self.json, &bytes, Some(&selected), pending)
     }
 
     pub(crate) fn run_for_agent(self, request: reqwest::blocking::RequestBuilder) -> Result<()> {
+        anyhow::ensure!(
+            !self.query.pending_proposals,
+            "--pending-proposals requires a member key"
+        );
         let bytes = client::request(request.query(&IssueList::from(self.query)))?;
-        Self::display(self.json, &bytes, None)
+        Self::display(self.json, &bytes, None, false)
     }
 
-    fn display(json: bool, bytes: &[u8], project: Option<&str>) -> Result<()> {
+    fn display(json: bool, bytes: &[u8], project: Option<&str>, pending: bool) -> Result<()> {
         if json {
             return crate::print_json(bytes);
         }
@@ -107,8 +121,9 @@ impl Options {
                 .max()
                 .unwrap_or_default()
                 .max("STATE".len());
+            let version_heading = if pending { "  VERSION" } else { "" };
             println!(
-                "{heading:>reference_width$}  {:<state_width$}  TITLE",
+                "{heading:>reference_width$}  {:<state_width$}{version_heading}  TITLE",
                 "STATE"
             );
             for (item, reference) in items.into_iter().zip(references) {
@@ -118,8 +133,13 @@ impl Options {
                     .unwrap_or("-")
                     .escape_debug()
                     .to_string();
+                let version = if pending {
+                    format!("  {:>7}", item.version)
+                } else {
+                    String::new()
+                };
                 println!(
-                    "{reference:>reference_width$}  {state:<state_width$}  {}",
+                    "{reference:>reference_width$}  {state:<state_width$}{version}  {}",
                     title_summary(&item.title)
                 );
             }

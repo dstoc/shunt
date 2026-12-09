@@ -13,6 +13,9 @@ pub const MAX_COMMENT_BYTES: usize = 4096;
 pub struct IssueList {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub claimed: bool,
+    /// Direct members only: show undecided agent-created issues.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_proposals: bool,
     pub number: Option<i64>,
     pub search: Option<String>,
     pub state: Option<String>,

@@ -8,6 +8,7 @@ pub mod journals;
 pub mod projects;
 pub mod references;
 pub mod routed;
+pub mod sse;
 
 #[cfg(test)]
 mod tests;

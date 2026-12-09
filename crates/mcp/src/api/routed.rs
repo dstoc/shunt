@@ -1,27 +1,21 @@
 //! One-shot queue snapshots. The adapter closes the feed at the first event.
 use anyhow::Result;
 use reqwest::Response;
-use serde::Deserialize;
-use serde_json::{Value, json};
-use shunt_api::routed::QualifiedActorIssue;
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Opening {
-    Snapshot { issues: Vec<QualifiedActorIssue> },
-}
+use serde_json::Value;
+use shunt_api::routed::QueueOpening;
 
 pub(super) async fn opening_snapshot(response: Response) -> Result<Value> {
     snapshot(&super::sse::first_frame(response).await?.data)
 }
 fn snapshot(bytes: &[u8]) -> Result<Value> {
-    let Opening::Snapshot { issues } = serde_json::from_slice(bytes)?;
-    Ok(json!({"issues":issues}))
+    let QueueOpening::Snapshot(queue) = serde_json::from_slice(bytes)?;
+    Ok(serde_json::to_value(queue)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     use shunt_api::routed::MAX_QUEUE_SNAPSHOT_BYTES;
     #[derive(Default)]

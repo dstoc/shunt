@@ -179,10 +179,7 @@ impl IssueWatch {
             "use a fresh snapshot or resume with an opaque checkpoint"
         );
         let path = if self.queue {
-            let project = issue_reference::selected_project(selected)?;
-            issue_reference::project_path(&project, |project| {
-                format!("/v1/projects/{project}/activity")
-            })?
+            integration_queue_path(selected)?
         } else {
             let (issue, project) =
                 issue_reference::selected_issue_project(self.single_issue()?, selected)?;
@@ -253,6 +250,39 @@ impl IssueWatch {
                 .query(&self.filters),
             MAX_LINE,
         )
+    }
+}
+
+fn integration_queue_path(selected: Option<&str>) -> Result<String> {
+    let project = issue_reference::selected_project(selected)?;
+    issue_reference::project_path(&project, |project| {
+        format!("/v1/projects/{project}/activity")
+    })
+}
+
+/// Read one complete opening snapshot, then drop the open HTTP body without following.
+pub(crate) fn integration_queue(api: &Api, key: &str, selected: Option<&str>) -> Result<()> {
+    let path = integration_queue_path(selected)?;
+    let mut response = stream_response(
+        api.get(&path, key)
+            .timeout(std::time::Duration::from_secs(10)),
+    )?;
+    let mut reader = shunt_api::sse::Reader::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let n = response
+            .read(&mut chunk)
+            .context("could not read routed queue")?;
+        ensure!(
+            n > 0,
+            "routed queue closed before returning a complete snapshot"
+        );
+        if let Some(frame) = reader.push(&chunk[..n])? {
+            let shunt_api::routed::QueueOpening::Snapshot(queue) =
+                serde_json::from_slice(&frame.data).context("invalid routed queue snapshot")?;
+            drop(response);
+            return super::print_json(&serde_json::to_vec(&queue)?);
+        }
     }
 }
 

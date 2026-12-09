@@ -68,3 +68,19 @@ shunt --project work/ops usage export --since 1735689600 --until 1738368000
 ```
 
 Pass the returned `next_cursor` to `--cursor` with the same project and time window to read subsequent pages.
+
+## List settled agent runs
+
+Use `shunt --instance work agent list --settled` to see runs on **your own runners**
+in that instance. The default list shows occupied slots instead. A run that never
+started appears in the settled list as soon as it settles. An admitted run
+stays in the default list as `stop_pending` until its runner verifies the stop.
+
+Results contain summary fields, not logs, launch instructions, or usage payloads.
+Pages contain up to 32 runs, newest slot release first; `settled_at` is the
+settlement timestamp, not the stop verification time. To continue, use
+`shunt --instance work agent list --settled --cursor "$next_cursor"`.
+Each page scans a bounded slice of activity. A short or empty page can still
+have a cursor; only a null cursor means no more results. Restart without the cursor to see newly
+released slots. Integration keys use the separate project-scoped `agent list`
+and cannot use this option.

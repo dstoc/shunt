@@ -386,6 +386,7 @@ fn routes(app: App) -> Router {
         )
         .route("/v1/agent-launches", post(register_agent))
         .route("/v1/agents", get(list_active_agents))
+        .route("/v1/agents/settled", get(list_settled_agents))
         .route("/v1/agents/{id}/queue", get(agent_queue))
         .route("/v1/agents/{id}/claims", post(agent_claim))
         .route("/v1/agents/{id}/claims/{claim}/action", post(agent_action))
@@ -1583,6 +1584,21 @@ async fn list_active_agents(
 ) -> Result<Json<Vec<ActiveAgentRun>>, ApiError> {
     let key = bearer(&headers)?;
     Ok(Json(app.db(move |db| db.list_active_agents(&key)).await?))
+}
+
+async fn list_settled_agents(
+    State(app): State<App>,
+    headers: HeaderMap,
+    query: Result<Query<crate::agent_cli::PageQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<crate::store::agent_controls::SettledAgentPage>, ApiError> {
+    let key = bearer(&headers)?;
+    let cursor = query
+        .map(|Query(q)| q.cursor)
+        .map_err(|_| Error::Invalid("invalid settled agent query"));
+    Ok(Json(
+        app.db(move |db| db.list_settled_agents(&key, cursor))
+            .await?,
+    ))
 }
 
 async fn cancel_agent(

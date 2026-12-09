@@ -559,6 +559,44 @@ fn owner_reviews_sibling_proposals_by_qualified_issue_number() {
     let show = |number| instance.issue(&["show", &format!("work/ops/{number}")]);
     let target = |id: &str| format!("{url}/v1/projects/ops/issues/{id}/review");
     let body = json!({"decision":"approve","base_version":1});
+    let list = |project, more: &[&str]| {
+        let mut args = vec![
+            "--project",
+            project,
+            "issue",
+            "list",
+            "--pending-proposals",
+            "--json",
+        ];
+        args.extend_from_slice(more);
+        ok(invoke(origin, owner, &args))
+    };
+    let first = list("work/ops", &["--limit", "1", "--search", "proposed"]);
+    assert_eq!(first["items"][0]["issue_id"], approve);
+    assert_eq!(first["items"][0]["version"], 1);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    assert!(
+        list("work/default", &[])["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    for (project, search) in [("default", "proposed"), ("ops", "different")] {
+        assert_eq!(
+            http()
+                .get(format!("{url}/v1/projects/{project}/issues"))
+                .bearer_auth(owner)
+                .query(&[
+                    ("pending_proposals", "true"),
+                    ("search", search),
+                    ("cursor", cursor)
+                ])
+                .send()
+                .unwrap()
+                .status(),
+            422
+        );
+    }
     let original = show(2);
     assert_eq!(original["issue_id"], approve);
     assert_eq!(original["status"], "quarantined");
@@ -630,6 +668,47 @@ fn owner_reviews_sibling_proposals_by_qualified_issue_number() {
     assert_eq!(show(3)["issue_id"], reject);
     review("reject", "work/ops/3");
     assert_eq!(show(3)["status"], "rejected");
+    let next = list("work/ops", &["--cursor", cursor, "--search", "proposed"]);
+    assert_eq!(next["items"].as_array().unwrap().len(), 1);
+    assert_eq!(next["items"][0]["issue_id"], pending);
+    assert_eq!(next["items"][0]["number"], 4);
+    assert!(next["next_cursor"].is_null());
+    let table = invoke(
+        origin,
+        owner,
+        &[
+            "--project",
+            "work/ops",
+            "issue",
+            "list",
+            "--pending-proposals",
+        ],
+    );
+    assert!(table.status.success());
+    let rendered = String::from_utf8(table.stdout).unwrap();
+    assert!(
+        rendered.contains("VERSION") && rendered.contains("work/ops/4"),
+        "{rendered}"
+    );
+    let ordinary = ok(invoke(
+        origin,
+        owner,
+        &["--project", "work/ops", "issue", "list", "--json"],
+    ));
+    assert_eq!(ordinary["items"].as_array().unwrap().len(), 4);
+    for denied in [RUNNER, &integration, key] {
+        assert_eq!(
+            http()
+                .get(format!(
+                    "{url}/v1/projects/ops/issues?pending_proposals=true"
+                ))
+                .bearer_auth(denied)
+                .send()
+                .unwrap()
+                .status(),
+            403
+        );
+    }
     let unblocked = show(1);
     assert_eq!(unblocked["blockers"][0]["withdrawn"], true);
     assert_eq!(

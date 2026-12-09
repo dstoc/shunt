@@ -529,6 +529,26 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         }
     }
 
+    let mut proposals = owner();
+    proposals.args([
+        "--project",
+        "lab/ops-7",
+        "issue",
+        "list",
+        "--pending-proposals",
+        "--limit",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(
+        parse_report(bounded_output(proposals).await),
+        json!({"items":[],"next_cursor":null})
+    );
+    expect(&[(
+        Method::GET,
+        "/instances/lab/v1/projects/ops-7/issues?pending_proposals=true&limit=1",
+    )]);
+
     let reference = "lab/ops-7/42";
     for (args, setting) in [
         (&["issue", "show", reference][..], "lab/default"),
@@ -1480,6 +1500,21 @@ async fn contextual_help_is_offline_respects_key_kind_and_never_echoes_secrets()
     assert_no_marker(&run_out);
     let run_text = String::from_utf8_lossy(&run_out.stdout);
     assert!(run_text.contains("queue") && !run_text.contains("approve"));
+
+    for (key, visible) in [
+        (None, true),
+        (Some("sk-shu-synthetic-owner-secret"), true),
+        (Some("sk-she-synthetic-integration-secret"), false),
+        (Some("sk-shr-synthetic-run-secret"), false),
+        (Some("sk-shn-synthetic-runner-secret"), false),
+    ] {
+        let help = bounded_output(run_help(key, &["issue", "list", "--help"])).await;
+        assert!(help.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&help.stdout).contains("--pending-proposals"),
+            visible
+        );
+    }
 
     // Missing subcommand retains exit code 2 and contextualized help offline.
     let missing = bounded_output(run_help(
@@ -2989,6 +3024,113 @@ async fn direct_issue_watch_opens_only_one_scoped_request() {
 }
 
 #[tokio::test]
+async fn integration_queue_returns_one_complete_snapshot_without_following() {
+    use axum::body::{Body, Bytes};
+    use futures_util::{StreamExt, stream};
+    use std::convert::Infallible;
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+            let tx = tx.clone();
+            async move {
+                assert_eq!(headers["authorization"], "Bearer sk-she-fixture");
+                assert_eq!(headers["accept"], "text/event-stream");
+                assert!(!headers.contains_key("last-event-id"));
+                let text = match uri.path() {
+                    "/instances/work/v1/projects/empty/activity" => {
+                        "id: unused\ndata: {\"type\":\"snapshot\",\"issues\":[]}\n\n"
+                    }
+                    "/instances/work/v1/projects/partial/activity" => {
+                        "data: {\"type\":\"snapshot\",\"issues\":[]}\n"
+                    }
+                    "/instances/work/v1/projects/wrong/activity" => {
+                        "data: {\"type\":\"page\",\"events\":[]}\n\n"
+                    }
+                    _ => panic!("unexpected path: {uri}"),
+                };
+                let keep_open = uri.path().contains("/empty/");
+                tx.send((method, uri)).unwrap();
+                let first =
+                    stream::iter([Ok::<_, Infallible>(Bytes::from_static(text.as_bytes()))]);
+                let body = if keep_open {
+                    Body::from_stream(first.chain(stream::pending()))
+                } else {
+                    Body::from_stream(first)
+                };
+                ([("content-type", "text/event-stream")], body)
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let run = |key: &str, project: Option<&str>, args: &[&str]| {
+        let mut cmd = cli();
+        cmd.env("SHUNT_API_KEY", key)
+            .env("SHUNT_SERVER", &origin)
+            .args(args);
+        if let Some(project) = project {
+            cmd.env("SHUNT_PROJECT", project);
+        }
+        cmd
+    };
+    for name in ["empty", "partial", "wrong"] {
+        let output = bounded_output(run(
+            "sk-she-fixture",
+            Some(&format!("work/{name}")),
+            &["issue", "queue"],
+        ))
+        .await;
+        if name == "empty" {
+            assert_eq!(parse_report(output), json!({"issues":[]}));
+        } else {
+            assert!(
+                !output.status.success() && output.stdout.is_empty(),
+                "{output:?}"
+            );
+        }
+        let (method, uri) = requests.try_recv().unwrap();
+        assert_eq!(method, Method::GET);
+        assert_eq!(
+            uri.to_string(),
+            format!("/instances/work/v1/projects/{name}/activity")
+        );
+        assert!(requests.try_recv().is_err());
+    }
+    for (key, project, args) in [
+        ("sk-she-fixture", None, &["issue", "queue"][..]),
+        ("sk-she-fixture", Some("bare"), &["issue", "queue"]),
+        (
+            "sk-she-fixture",
+            Some("work/empty"),
+            &["issue", "queue", "--after", "token"],
+        ),
+        (
+            "sk-she-fixture",
+            Some("work/empty"),
+            &["--instance", "other", "issue", "queue"],
+        ),
+        ("sk-shu-fixture", Some("work/empty"), &["issue", "queue"]),
+        (
+            "sk-shr-fixture",
+            None,
+            &["--project", "work/empty", "issue", "queue"],
+        ),
+    ] {
+        let output = bounded_output(run(key, project, args)).await;
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+        assert!(requests.try_recv().is_err());
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn integration_watch_uses_one_qualified_open_request() {
     const KEY: &str = "sk-she-fixture";
     const TOKEN: &str = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
@@ -3951,6 +4093,8 @@ async fn project_list_selects_the_instance_in_one_request_or_fails_locally() {
         assert!(received.try_recv().is_err(), "invalid scope sent a request");
     }
     const ID: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
+    let token = "A".repeat(71); // Length of this opaque cursor's wire envelope.
+    let token_path = format!("/v1/agents/settled?cursor={token}");
     for (args, path) in [
         (&["workflow", "list"][..], "/v1/workflows".to_owned()),
         (
@@ -3959,6 +4103,14 @@ async fn project_list_selects_the_instance_in_one_request_or_fails_locally() {
         ),
         (&["workflow", "show", ID], format!("/v1/workflows/{ID}")),
         (&["agent", "list"], "/v1/agents".to_owned()),
+        (
+            &["agent", "list", "--settled"],
+            "/v1/agents/settled".to_owned(),
+        ),
+        (
+            &["agent", "list", "--settled", "--cursor", &token],
+            token_path,
+        ),
         (&["agent", "history", ID], format!("/v1/agents/{ID}")),
         (&["member", "list"], "/v1/members".to_owned()),
         (
@@ -3993,6 +4145,14 @@ async fn project_list_selects_the_instance_in_one_request_or_fails_locally() {
         );
     }
 
+    let mut bad = command();
+    bad.env("SHUNT_INSTANCE", "work")
+        .args(["agent", "list", "--settled", "--cursor", "bad"]);
+    assert!(!bounded_output(bad).await.status.success());
+    assert!(
+        received.try_recv().is_err(),
+        "malformed settled cursor sent a request"
+    );
     for args in [
         &["agent", "cancel", ID][..],
         &["member", "revoke", "alice"],
@@ -4781,6 +4941,17 @@ async fn shared_run_and_usage_commands_send_one_qualified_request() {
         String::from_utf8_lossy(&no_scope.stderr).contains("select a project as instance/project")
     );
     assert!(seen.try_recv().is_err());
+    let mut command = cli();
+    command
+        .env("SHUNT_API_KEY", KEY)
+        .env("SHUNT_SERVER", &origin)
+        .env("SHUNT_PROJECT", "lab/ops")
+        .args(["agent", "list", "--settled"]);
+    assert!(!bounded_output(command).await.status.success());
+    assert!(
+        seen.try_recv().is_err(),
+        "integration settled list sent a request"
+    );
     server.abort();
 }
 

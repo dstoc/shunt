@@ -681,6 +681,12 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
         );
     anyhow::ensure!(
         cli.project.is_none()
+            || (matches!(
+                &cli.command,
+                Command::Issue {
+                    command: Issue::Queue
+                }
+            ) && api_key::Kind::from_env() == Some(api_key::Kind::Integration))
             || integration_agent_selector
             || human_issue_selector
             || matches!(
@@ -712,7 +718,7 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
                             | project_pause::Command::SetDefaultWorkflow { .. }
                     }
             ),
-        "--project is supported only by context, journal, artifacts, usage, shared agent list/history, issue list/label/create/show/watch/actions/transition/move/approve/reject/comment-edit/comment-history, and project show/pause/resume/archive/unarchive/set-default-workflow"
+        "--project is supported only by context, journal, artifacts, usage, shared agent list/history, issue list/label/create/show/watch/queue/actions/transition/move/approve/reject/comment-edit/comment-history, and project show/pause/resume/archive/unarchive/set-default-workflow"
     );
     let instance = command_instance(&cli.command, cli.instance)?;
     if let Command::Mcp { config } = &cli.command {
@@ -826,7 +832,19 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
             let api = client::Api::new(server()?)?;
             let command = match command {
                 Issue::Queue => {
-                    let (run, execution_id, key) = require_agent_work_credentials()?;
+                    let key = api_key::read()?;
+                    if api_key::Kind::of(&key) == Some(api_key::Kind::Integration) {
+                        return workflow_watch::integration_queue(
+                            &api,
+                            &key,
+                            cli.project.as_deref(),
+                        );
+                    }
+                    anyhow::ensure!(
+                        api_key::Kind::of(&key) == Some(api_key::Kind::Run),
+                        "issue queue requires an integration or run key"
+                    );
+                    let (run, execution_id) = agent_ids()?;
                     return print_json(&client::request_action(
                         api.get(&format!("/v1/agents/{run}/queue"), &key)
                             .query(&[("execution_id", execution_id)]),

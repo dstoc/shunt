@@ -104,12 +104,24 @@ fn owner_agent_inventory_tracks_occupied_slots() {
     let execution = Uuid::new_v4().to_string();
     assert_eq!(start(origin, &registration, &execution).status(), 204);
     assert_eq!(list(), expected("running"));
+    let settled = || success(instance.instance_cli().args(["agent", "list", "--settled"]));
+    let empty = json!({"items":[],"next_cursor":null});
+    assert_eq!(settled(), empty);
 
     assert_eq!(http().get(&route).send().unwrap().status(), 403);
     for forbidden in [RUNNER, integration.as_str(), key, "sk-shu-unrecognized"] {
         let response = http().get(&route).bearer_auth(forbidden).send().unwrap();
         assert_eq!(response.status(), 403);
         assert!(!response.text().unwrap().contains(run));
+        assert_eq!(
+            http()
+                .get(format!("{route}/settled"))
+                .bearer_auth(forbidden)
+                .send()
+                .unwrap()
+                .status(),
+            403
+        );
     }
     let out = instance
         .instance_cli()
@@ -124,9 +136,15 @@ fn owner_agent_inventory_tracks_occupied_slots() {
 
     owner_command(&instance, &["agent", "cancel", run]);
     assert_eq!(list(), expected("stop_pending"));
+    assert_eq!(settled(), empty);
     stop(origin, run, &execution);
     assert_eq!(list(), json!([]));
     assert_eq!(instance.history(run)["phase"], "settled");
+    let page = settled();
+    let mut summary = expected("cancelled")[0].clone();
+    assert!(page["items"][0]["settled_at"].is_i64());
+    summary["settled_at"] = page["items"][0]["settled_at"].clone();
+    assert_eq!(page, json!({"items":[summary],"next_cursor":null}));
 }
 
 #[test]

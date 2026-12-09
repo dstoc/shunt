@@ -354,6 +354,18 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
     assert_eq!(snapshot["issues"].as_array().unwrap().len(), 1);
     assert_eq!(snapshot["issues"][0]["issue_id"], ops);
     assert!(snapshot.get("high_water").is_none());
+    // The one-shot CLI uses the same routed visibility, without broad issue reads.
+    let one_shot = named
+        .cli()
+        .env("SHUNT_API_KEY", &actor)
+        .args(["--project", "work/ops", "issue", "queue"])
+        .output()
+        .unwrap();
+    assert!(one_shot.status.success(), "{one_shot:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&one_shot.stdout).unwrap(),
+        json!({"issues": snapshot["issues"]})
+    );
     let before = snapshot["through"].as_str().unwrap().to_owned();
     drop(queue);
 

@@ -30,3 +30,16 @@ pub struct QualifiedActorIssue {
     pub state_entry_version: i64,
     pub version: i64,
 }
+
+/// Only a queue snapshot can open a fresh routed queue feed.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum QueueOpening {
+    Snapshot(RoutedQueue),
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Deserialize, Serialize)]
+pub struct RoutedQueue {
+    pub issues: Vec<QualifiedActorIssue>,
+}
