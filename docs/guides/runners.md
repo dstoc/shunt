@@ -9,7 +9,7 @@ more than one issue.
 ## Register and configure
 
 Use your member credential and set `SHUNT_SERVER` to the deployment's HTTP or HTTPS
-HTTP URL. Run this in a private directory:
+origin. Run this in a private directory:
 
 ```sh
 umask 077

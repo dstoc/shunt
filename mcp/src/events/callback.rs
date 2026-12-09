@@ -146,6 +146,9 @@ impl Receiver for Https {
             let client = Client::builder()
                 .no_proxy()
                 .https_only(true)
+                // Keep the callback trust store independent of workspace features.
+                .tls_built_in_root_certs(false)
+                .tls_built_in_webpki_certs(true)
                 .redirect(redirect::Policy::none())
                 .retry(reqwest::retry::never())
                 .timeout(NETWORK_TIMEOUT)
