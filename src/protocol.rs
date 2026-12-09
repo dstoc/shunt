@@ -101,14 +101,7 @@ pub use shunt_api::routed::{PullRequestEvidence, TakeClaimAction};
 pub const STALE_ISSUE_MOVE: &str =
     "stale issue version; refresh the observed issue version before retrying";
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DirectMove {
-    pub state: Uuid,
-    pub base_version: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow_id: Option<Uuid>,
-}
+pub use shunt_api::issues::DirectMove;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

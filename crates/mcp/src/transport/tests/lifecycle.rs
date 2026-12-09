@@ -109,5 +109,63 @@ async fn known_issue_lifecycle_makes_one_fenced_request_or_none() {
         assert!(!r.to_string().contains("private"));
     }
     assert_eq!(hits.lock().unwrap().len(), 6);
+    let state = "7bedeb75-d535-4007-bc72-ff48885f891a";
+    let workflow = "b5a97713-9343-4653-bbc2-d5166b3f33b6";
+    let move_input = |id| json!({"project":"ops","issue":id,"state":state,"base_version":7});
+    for workflow in [None, Some(workflow)] {
+        let mut input = move_input("3");
+        let mut expected = json!({"state":state,"base_version":7});
+        if let Some(workflow) = workflow {
+            input["workflow_id"] = json!(workflow);
+            expected["workflow_id"] = json!(workflow);
+        }
+        let n = hits.lock().unwrap().len();
+        let r = run("direct_move_issue", input).await.1;
+        assert_eq!(
+            r["result"]["structuredContent"],
+            json!({"acknowledged":true}),
+            "{r}"
+        );
+        let got = hits.lock().unwrap();
+        assert_eq!(got.len(), n + 1);
+        assert_eq!(
+            got[n],
+            (
+                "POST".into(),
+                "/instances/work/v1/projects/ops/issues/3/move".into(),
+                expected
+            )
+        );
+    }
+    for (key, value) in [
+        ("state", json!("Ready")),
+        ("workflow_id", json!("default")),
+        ("state", json!("00000000-0000-0000-0000-000000000000")),
+        ("workflow_id", json!("00000000-0000-0000-0000-000000000000")),
+        ("base_version", json!(0)),
+        ("workflow_revision", json!(1)),
+        ("issue", json!("other/3")),
+    ] {
+        let mut input = move_input("3");
+        input[key] = value;
+        assert_eq!(
+            run("direct_move_issue", input).await.1["result"]["isError"],
+            true
+        );
+    }
+    assert_eq!(hits.lock().unwrap().len(), 8);
+    for (id, msg) in [("8", "HTTP 409"), ("9", "outcome unknown")] {
+        let r = run("direct_move_issue", move_input(id)).await.1;
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert!(
+            r["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(msg),
+            "{r}"
+        );
+        assert!(!r.to_string().contains("private"), "{r}");
+    }
+    assert_eq!(hits.lock().unwrap().len(), 10);
     task.abort();
 }

@@ -36,6 +36,7 @@ Run one adapter for **one ChatGPT user, one Shunt instance and one integration k
 | `change_issue_label` | Requires `edit-labels`. Add or remove one exact, case-sensitive label at the observed issue version. The receipt reports the resulting version and whether the label changed. |
 | `change_issue_blocker` | Requires `edit-issue-relations` in both named projects. Add or remove a blocker edge within this instance. |
 | `park_issue` / `resume_issue` | Requires `park-issue`. Park an established issue (withdraws any claim) or resume eligible work. Supply the observed issue version. Resume does not guarantee a run. |
+| `direct_move_issue` | Requires `direct-move`. Move a known approved issue directly to a different state by UUID, optionally in a different workflow. Supply the observed issue version. This does not run a named transition and can revoke an active claim. |
 | `review_issue_proposal` | Requires `review-proposals`. Approve or reject a known pending proposal using its observed version. This tool cannot discover proposals. |
 | `change_issue_duplicate` | Requires `edit-issue-relations`. Add, conditionally move or remove a duplicate target in one project. |
 | `append_issue_comment` | The project must be granted and the issue must currently be routed to the integration. `read-issues` alone is not enough. |
