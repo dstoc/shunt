@@ -267,7 +267,9 @@ impl Api {
                     "Shunt rejected the transition (HTTP {})",
                     response.status().as_u16()
                 );
-                bounded_json::<RoutedActionView>(response).await
+                bounded_json::<RoutedActionView>(response).await.context(
+                    "Shunt transition outcome is uncertain. Inspect the current issue before deciding whether to try again.",
+                )
             }
             "list_projects" => {
                 let ListProjects { after } = parse(arguments)?;
@@ -454,14 +456,26 @@ pub(crate) fn catalog() -> Value {
         json!({"type":"string","description":"Project ID within this connection's instance."});
     let issue = json!({"type":"string","description":"Issue number as a string, or issue UUID."});
     let after_version = json!({"type":"integer","minimum":0,"description":"Continue with the previous page's next_after."});
+    let mut routed_transition = tool(
+        "take_routed_issue_action",
+        "Take a permitted action using the versions and evidence from list_routed_issue_actions. If the outcome is uncertain or the versions changed, inspect current state before deciding what to do.",
+        schema(
+            json!({"project":project,"issue":issue,"action":{"type":"string","description":"Action ID from available_actions."},"base_version":{"type":"integer","minimum":1,"description":"Observed issue version."},"workflow_revision":{"type":"integer","minimum":1,"description":"Observed workflow revision."},"evidence_versions":{"type":"array","maxItems":MAX_REQUIREMENTS,"items":{"type":"string","format":"uuid"},"description":"Exact evidence version UUIDs required for the selected action."}}),
+            &[
+                "project",
+                "issue",
+                "action",
+                "base_version",
+                "workflow_revision",
+            ],
+        ),
+        false,
+    );
+    routed_transition["annotations"]["idempotentHint"] = json!(false);
     json!({"tools":[
         tool("list_routed_issues","Read a complete snapshot of issues currently routed to this integration in a granted project. This does not watch for changes.",schema(json!({"project":project}),&["project"]),true),
         tool("list_routed_issue_actions","Read permitted actions and current artifact gate and pull request evidence for an issue routed to this integration.",schema(json!({"project":project,"issue":issue}),&["project","issue"]),true),
-        {
-            let mut action = tool("take_routed_issue_action","Take a permitted action using the versions and evidence from list_routed_issue_actions. If the outcome is uncertain or the versions changed, inspect current state before deciding what to do.",schema(json!({"project":project,"issue":issue,"action":{"type":"string","description":"Action ID from available_actions."},"base_version":{"type":"integer","minimum":1,"description":"Observed issue version."},"workflow_revision":{"type":"integer","minimum":1,"description":"Observed workflow revision."},"evidence_versions":{"type":"array","maxItems":MAX_REQUIREMENTS,"items":{"type":"string","format":"uuid"},"description":"Exact evidence version UUIDs required for the selected action."}}),&["project","issue","action","base_version","workflow_revision"]),false);
-            action["annotations"]["idempotentHint"] = json!(false);
-            action
-        },
+        routed_transition,
         tool("list_projects","List granted projects in stable ID order; requires read-projects.",schema(json!({"after":{"type":"string","description":"Continue with the previous page's next_after project ID."}}),&[]),true),
         tool("show_project","Read a granted project's default workflow, pickup and archive settings; requires read-projects.",schema(json!({"project":project}),&["project"]),true),
         tool("list_issue_comments","List current comment bodies on an issue; requires read-issues.",schema(json!({"project":project,"issue":issue,"after":after_version}),&["project","issue"]),true),

@@ -88,6 +88,11 @@ async fn only_valid_tool_calls_use_the_fixed_upstream_once_each() {
                 "/instances/work/v1/projects/ops/pickup" => Some(json!({"project_id":"ops","name":"Operations","default_workflow_id":"workflow","default_workflow_revision":1,"agent_pickup_supported":true,"paused":false,"revision":1,"archived":false,"archive_revision":1})),
                 "/instances/work/v1/projects/ops/issues/23/comments" => Some(json!({"items":[{"issue_version":13,"revision":1,"timestamp":42,"body":"comment"}],"next_after":13})),
                 "/instances/work/v1/projects/ops/issues/23/comments/13/history" => Some(json!({"items":[{"revision":2,"timestamp":43,"body":"updated comment"}],"next_after":2})),
+                "/instances/work/v1/integration/projects/ops/issues/23/workflow" => Some(json!({
+                    "issue_id":"f25a732c-325f-4d03-b8f5-672647f7aac9","version":12,
+                    "workflow_revision":7,"available_actions":["complete"],
+                    "pull_requests":[{"version_id":"7f5cb82f-6f4e-4261-a5f5-30ee060241a2","url":"https://example.test/pull/1"}]
+                })),
                 _ => None,
             };
             captures.lock().unwrap().push(observation);
@@ -230,6 +235,23 @@ async fn only_valid_tool_calls_use_the_fixed_upstream_once_each() {
     ] {
         assert_eq!(run(tool, arguments).await.1["result"]["isError"], true);
     }
+    for (tool, arguments) in [
+        ("list_routed_issues", json!({"project":"work/ops"})),
+        (
+            "list_routed_issue_actions",
+            json!({"project":"ops","issue":"ops/23"}),
+        ),
+        (
+            "take_routed_issue_action",
+            json!({"project":"ops","issue":"23","action":"../complete","base_version":12,"workflow_revision":7}),
+        ),
+        (
+            "take_routed_issue_action",
+            json!({"project":"ops","issue":"23","action":"complete","base_version":12,"workflow_revision":0}),
+        ),
+    ] {
+        assert_eq!(run(tool, arguments).await.1["result"]["isError"], true);
+    }
     assert_eq!(hits.lock().unwrap().len(), 0);
     assert_eq!(
         run("show_issue", json!({"project":"ops","issue":"23"}))
@@ -300,8 +322,53 @@ async fn only_valid_tool_calls_use_the_fixed_upstream_once_each() {
                 .contains(expected)
         );
     }
+    let actions = run(
+        "list_routed_issue_actions",
+        json!({"project":"ops","issue":"23"}),
+    )
+    .await
+    .1;
+    assert_eq!(
+        actions["result"]["structuredContent"]["pull_requests"][0]["url"],
+        "https://example.test/pull/1"
+    );
+    let evidence = json!(["7f5cb82f-6f4e-4261-a5f5-30ee060241a2"]);
+    let transition = run(
+        "take_routed_issue_action",
+        json!({
+            "project":"ops","issue":"23","action":"complete","base_version":12,
+            "workflow_revision":7,"evidence_versions":evidence
+        }),
+    )
+    .await
+    .1;
+    assert_eq!(transition["result"]["isError"], true);
+    assert!(
+        transition["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 409")
+    );
     let h = hits.lock().unwrap();
-    assert_eq!(h.len(), 8);
+    assert_eq!(h.len(), 10);
+    assert_eq!(
+        (h[8].method.as_str(), h[8].path.as_str()),
+        (
+            "GET",
+            "/instances/work/v1/integration/projects/ops/issues/23/workflow"
+        )
+    );
+    assert_eq!(
+        (h[9].method.as_str(), h[9].path.as_str()),
+        (
+            "POST",
+            "/instances/work/v1/integration/projects/ops/issues/23/transition/complete"
+        )
+    );
+    assert_eq!(
+        h[9].body,
+        json!({"base_version":12,"workflow_revision":7,"evidence_versions":evidence})
+    );
     for (hit, (_, _, path, query, _)) in h[4..].iter().zip(read_cases) {
         assert_eq!(
             (hit.method.as_str(), hit.path.as_str(), hit.query.as_str()),
