@@ -1,16 +1,11 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::issue_reference::{ConfiguredProject, IssueReference};
 
 pub(crate) const MAX_LABELS: usize = 32;
-const MAX_LABEL_BYTES: usize = 64;
-
-pub(crate) fn valid_label(label: &str) -> bool {
-    !label.is_empty()
-        && label.len() <= MAX_LABEL_BYTES
-        && label.trim() == label
-        && !label.chars().any(char::is_control)
-}
+pub(crate) use shunt_api::issues::{
+    LabelChange as Change, LabelChangeReceipt, LabelOperation as Operation, valid_label,
+};
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
@@ -36,31 +31,10 @@ pub(crate) struct Edit {
     base_version: i64,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Change {
-    pub(crate) base_version: i64,
-    pub(crate) label: String,
-    pub(crate) operation: Operation,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Operation {
-    Add,
-    Remove,
-}
-
 #[derive(Debug, Serialize, ts_rs::TS)]
 pub(crate) struct Labels {
     pub(crate) version: i64,
     pub(crate) labels: Vec<String>,
-}
-
-#[derive(Serialize, ts_rs::TS)]
-pub(crate) struct LabelChangeReceipt {
-    pub(crate) version: i64,
-    pub(crate) changed: bool,
 }
 
 impl Command {

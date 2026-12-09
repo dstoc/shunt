@@ -31,9 +31,14 @@ Run one adapter for **one ChatGPT user, one Shunt instance and one integration k
 | `take_routed_issue_action` | Uses the same grant and routing checks. Pass the observed issue version, workflow revision, action ID, and evidence version IDs required by that action. |
 | `list_runs`, `show_run` | Require `read-runs` in the named project. List up to 32 runs per page or show one run and up to 32 claim outcomes. |
 | `list_run_usage`, `show_run_usage` | Require `read-usage` in the named project. List up to 32 settled runs per page or show usage for one settled run. |
+| `create_issue` | Requires `create-issue`. Supply a request UUID, a nonblank title, and an optional description (each at most 8192 UTF-8 bytes). Uses the project default workflow, without initial relations. Retry an uncertain creation only with the same project, UUID, and content. |
+| `edit_issue_title` | Requires `edit-issue`. Replaces the title at the observed issue version. Even an unchanged title advances the version. |
+| `change_issue_label` | Requires `edit-labels`. Add or remove one exact, case-sensitive label at the observed issue version. The receipt reports the resulting version and whether the label changed. |
 | `append_issue_comment` | The project must be granted and the issue must currently be routed to the integration. `read-issues` alone is not enough. |
 
 Project and issue tools take a project ID in the configured instance, except for the instance-wide project list. The [configuration tools](#instance-configuration) operate on the whole instance. A caller cannot override the instance, credential or server. Each tool makes one Shunt request. For a comment, supply the observed issue version, a request UUID and the body. If the result is uncertain, resend the exact arguments. For an intentional new comment after a version conflict, inspect the issue first and use a fresh request ID and base version. The adapter never silently retries with a newer version.
+
+Create, title, and label grants do not require current routing or grant issue reads. Title and label edits have no replay receipt. If an edit conflicts or its outcome is uncertain, inspect the issue (with read authority) before deciding whether to submit a new edit. The adapter never refreshes a version or retries for you.
 
 A routed transition has no replay receipt or automatic retry. After a conflict or uncertain result, inspect current state before deciding whether to take a new action. Routed tools do not require `read-issues` or grant general artifact access.
 

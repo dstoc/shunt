@@ -23,6 +23,7 @@ pub(crate) mod knowledge;
 mod routed;
 pub(crate) mod runs;
 mod sse;
+pub(crate) mod triage;
 use std::{net::IpAddr, time::Duration};
 use uuid::Uuid;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -383,6 +384,7 @@ impl Api {
                     });
                 self.send::<CommentReceipt>(request, true).await
             }
+            _ if triage::recognized(name) => self.triage_call(name, arguments).await,
             _ if artifacts::recognized(name) => self.artifact_read(name, arguments).await,
             _ if knowledge::recognized(name) => self.knowledge_call(name, arguments).await,
             _ if runs::recognized(name) => self.run_read(name, arguments).await,
@@ -516,7 +518,8 @@ pub(crate) fn catalog() -> Value {
             .into_iter()
             .chain(runs::tools())
             .chain(artifacts::tools())
-            .chain(knowledge::tools()),
+            .chain(knowledge::tools())
+            .chain(triage::tools()),
     );
     catalog
 }

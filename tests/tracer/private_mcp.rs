@@ -7,13 +7,15 @@ mod config;
 mod knowledge;
 #[path = "private_mcp/runs.rs"]
 mod runs;
+#[path = "private_mcp/triage.rs"]
+mod triage;
 use super::activity::queue_definition;
 use super::deployment::{NamedInstance, success};
 use super::integration_key::register_actor_with;
 use super::*;
 use std::os::unix::{ffi::OsStringExt, fs::PermissionsExt};
 
-fn grant(instance: &NamedInstance, read: bool) {
+fn grant(instance: &NamedInstance, capabilities: &[&str]) {
     let path = format!("{}/v1/integrations/ci/grant", instance.url);
     let observed: Value = http()
         .get(&path)
@@ -24,11 +26,6 @@ fn grant(instance: &NamedInstance, read: bool) {
         .unwrap()
         .json()
         .unwrap();
-    let capabilities = if read {
-        json!(["read-projects", "read-issues"])
-    } else {
-        json!([])
-    };
     http().put(&path).bearer_auth(&instance.owner)
         .json(&json!({"expected":observed["version"],"grant":{"scope":"selected","project_ids":["default"],"capabilities":capabilities}}))
         .send().unwrap().error_for_status().unwrap();
@@ -134,7 +131,7 @@ fn mcp_entry_point_uses_current_integration_reads_and_routed_comments() {
     let select = json!({"project":"default","issue":"1"});
     assert_eq!(call(&url, "show_issue", select.clone())["isError"], true);
     assert_eq!(call(&url, "list_projects", json!({}))["isError"], true);
-    grant(&instance, true);
+    grant(&instance, &["read-projects", "read-issues"]);
     // This grant includes read-issues but not read-activity. The adapter
     // must not start a verification callback for this unauthorized issue feed.
     let subscription = rpc(
@@ -219,7 +216,7 @@ fn mcp_entry_point_uses_current_integration_reads_and_routed_comments() {
         history["structuredContent"]["items"][0]["body"], "rehearsal comment",
         "{history}"
     );
-    grant(&instance, false);
+    grant(&instance, &[]);
     wait_until(|| call(&url, "list_routed_issue_actions", select.clone())["isError"] == false);
     let queue = call(&url, "list_routed_issues", json!({"project":"default"}));
     let queued = &queue["structuredContent"]["issues"][0];

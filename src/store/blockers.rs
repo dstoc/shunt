@@ -122,7 +122,7 @@ pub(super) fn direct_dependents(db: &Connection, issue: &str) -> Result<(Vec<Str
 }
 
 pub(super) fn validate_title(title: &str) -> Result<()> {
-    if title.trim().is_empty() || title.len() > 8192 {
+    if !shunt_api::issues::valid_title(title) {
         return Err(Error::Invalid("title must contain 1 to 8192 bytes"));
     }
     Ok(())

@@ -17,23 +17,7 @@ pub const USAGE_LIMIT: usize = 16 * 1024;
 
 pub use shunt_api::config::{Policy, ReplacePolicy};
 
-/// Maximum UTF-8 bytes in an issue description.
-pub const ISSUE_DESCRIPTION_LIMIT: usize = 8192;
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CreateIssue<T: Ord = Uuid> {
-    pub request_id: Uuid,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workflow_id: Option<Uuid>,
-    pub title: String,
-    pub description: Option<String>,
-    #[serde(default)]
-    pub blocked_by: BTreeSet<T>,
-    #[serde(default)]
-    pub blocks: BTreeSet<T>,
-    pub duplicate_of: Option<T>,
-}
+pub use shunt_api::issues::{CreateIssue, Created, ISSUE_DESCRIPTION_LIMIT};
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -61,11 +45,6 @@ impl<T> ChangeDuplicate<T> {
             },
         })
     }
-}
-
-#[derive(Serialize, Deserialize, ts_rs::TS)]
-pub struct Created {
-    pub issue_id: Uuid,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
