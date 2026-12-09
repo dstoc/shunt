@@ -413,3 +413,149 @@ mod triage;
 mod relations;
 
 mod lifecycle;
+
+#[tokio::test]
+async fn optional_request_ids_are_recoverable_from_write_errors() {
+    // Capture body + URI (inline artifacts carry the ID in the query).
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let capture = seen.clone();
+    let upstream = Router::new().fallback(move |req: Request<Body>| {
+        let capture = capture.clone();
+        async move {
+            let (parts, body) = req.into_parts();
+            let bytes = to_bytes(body, 32768).await.unwrap();
+            let wire = (parts.method, parts.uri, bytes);
+            let mut hits = capture.lock().unwrap();
+            let replay = hits.contains(&wire);
+            let create = wire.1.path().ends_with("/issues");
+            hits.push(wire);
+            if replay && create {
+                Json(json!({"issue_id":"37452734-fef8-482d-838a-fff1232d1414"})).into_response()
+            } else {
+                (StatusCode::BAD_GATEWAY, "upstream-private").into_response()
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let api = Api::new(&format!("http://{addr}"), "work", "sk-she-for-test".into()).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let events = Events::open(
+        &temp.path().join("events.sqlite"),
+        "https://receiver.example",
+        api.clone(),
+    )
+    .unwrap();
+    let host = "127.0.0.1:8432";
+    let app = router(host.parse().unwrap(), api, Arc::new(events));
+    let run = |tool, args: Value| {
+        frame(
+            &app,
+            "tools/call",
+            json!({"name":tool,"arguments":args}),
+            true,
+            host,
+            None,
+        )
+    };
+    let (_, listing) = frame(&app, "tools/list", json!({}), true, host, None).await;
+    let tools = listing["result"]["tools"].as_array().unwrap();
+    let state = "37452734-fef8-482d-838a-fff1232d1414";
+    let mut ids = std::collections::HashSet::new();
+    for (name, mut args) in [
+        (
+            "create_issue",
+            json!({"project":"ops","title":"private-input"}),
+        ),
+        (
+            "append_issue_comment",
+            json!({"project":"ops","issue":"23","base_version":2,"body":"private-input"}),
+        ),
+        (
+            "append_journal",
+            json!({"project":"ops","state":state,"entry":"private-input"}),
+        ),
+        (
+            "replace_journal",
+            json!({"project":"ops","state":state,"base_version":3,"body":"private-input"}),
+        ),
+        (
+            "attach_issue_artifact",
+            json!({"project":"ops","issue":"23","base_version":2,"name":"note","artifact":{"kind":"text","text":"private-input"}}),
+        ),
+    ] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        assert_eq!(
+            tool["inputSchema"]["properties"]["request_id"]["format"],
+            "uuid"
+        );
+        assert!(
+            !tool["inputSchema"]["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("request_id"))
+        );
+        assert_eq!(tool["annotations"]["idempotentHint"], false);
+        let n = seen.lock().unwrap().len();
+        let (_, res) = run(name, args.clone()).await;
+        let error = &res["result"];
+        assert_eq!(error["isError"], true, "{name}: {res}");
+        let id = error["structuredContent"]["request_id"].as_str().unwrap();
+        assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
+        assert!(ids.insert(id.to_owned()));
+        assert!(error["content"][0]["text"].as_str().unwrap().contains(id));
+        assert!(!error.to_string().contains("private"));
+        {
+            let hits = seen.lock().unwrap();
+            assert_eq!(hits.len(), n + 1);
+            let (_, uri, body) = &hits[n];
+            if name == "attach_issue_artifact" {
+                let field = format!("request_id={id}");
+                assert!(uri.query().unwrap().split('&').any(|p| p == field));
+            } else {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(body).unwrap()["request_id"],
+                    id
+                );
+            }
+        }
+        args["request_id"] = json!(id);
+        let (_, replayed) = run(name, args.clone()).await;
+        {
+            let hits = seen.lock().unwrap();
+            assert_eq!(hits.len(), n + 2);
+            assert_eq!(hits[n], hits[n + 1]);
+        }
+        if name == "create_issue" {
+            assert_eq!(replayed["result"]["isError"], false);
+            assert_eq!(
+                replayed["result"]["structuredContent"],
+                json!({"issue_id":state})
+            );
+        }
+        for invalid in [Value::Null, json!("not-a-uuid")] {
+            args["request_id"] = invalid;
+            let (_, bad) = run(name, args.clone()).await;
+            assert_eq!(bad["result"]["isError"], true);
+            assert!(bad["result"].get("structuredContent").is_none());
+        }
+        assert_eq!(seen.lock().unwrap().len(), n + 2);
+    }
+    let (_, unrelated) = run(
+        "edit_issue_title",
+        json!({"project":"ops","issue":"23","base_version":2,"title":"private-input"}),
+    )
+    .await;
+    assert_eq!(unrelated["result"]["isError"], true);
+    assert!(unrelated["result"].get("structuredContent").is_none());
+    let hits = seen.lock().unwrap();
+    assert!(
+        serde_json::from_slice::<Value>(&hits.last().unwrap().2)
+            .unwrap()
+            .get("request_id")
+            .is_none()
+    );
+    task.abort();
+}

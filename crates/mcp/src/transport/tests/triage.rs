@@ -70,7 +70,7 @@ async fn triage_writes_use_one_scoped_request_and_return_only_public_receipts() 
         .1;
     let catalog = catalog["result"]["tools"].as_array().unwrap();
     for (name, destructive, replayable) in [
-        ("create_issue", false, true),
+        ("create_issue", false, false),
         ("edit_issue_title", true, false),
         ("change_issue_label", true, false),
     ] {

@@ -224,7 +224,7 @@ async fn journal_writes_preserve_scope_receipts_and_exact_retry_arguments() {
             .unwrap();
         assert_eq!(t["annotations"]["readOnlyHint"], false);
         assert_eq!(t["annotations"]["destructiveHint"], destructive);
-        assert_eq!(t["annotations"]["idempotentHint"], true);
+        assert_eq!(t["annotations"]["idempotentHint"], false);
     }
     let append =
         |entry: &str| json!({"project":"ops","state":ITEM,"request_id":REQUEST,"entry":entry});

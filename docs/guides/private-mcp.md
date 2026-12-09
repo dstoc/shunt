@@ -31,7 +31,7 @@ Run one adapter for **one ChatGPT user, one Shunt instance and one integration k
 | `take_routed_issue_action` | Uses the same grant and routing checks. Pass the observed issue version, workflow revision, action ID, and evidence version IDs required by that action. |
 | `list_runs`, `show_run` | Require `read-runs` in the named project. List up to 32 runs per page or show one run and up to 32 claim outcomes. |
 | `list_run_usage`, `show_run_usage` | Require `read-usage` in the named project. List up to 32 settled runs per page or show usage for one settled run. |
-| `create_issue` | Requires `create-issue`. Supply a request UUID, a nonblank title, and an optional description (each at most 8192 UTF-8 bytes). Uses the project default workflow, without initial relations. Retry an uncertain creation only with the same project, UUID, and content. |
+| `create_issue` | Requires `create-issue`. Supply a nonblank title, and an optional description (each at most 8192 UTF-8 bytes). Uses the project default workflow, without initial relations. Retry an uncertain creation only with the same project, UUID, and content. |
 | `edit_issue_title` | Requires `edit-issue`. Replaces the title at the observed issue version. Even an unchanged title advances the version. |
 | `change_issue_label` | Requires `edit-labels`. Add or remove one exact, case-sensitive label at the observed issue version. The receipt reports the resulting version and whether the label changed. |
 | `change_issue_blocker` | Requires `edit-issue-relations` in both named projects. Add or remove a blocker edge within this instance. |
@@ -41,7 +41,9 @@ Run one adapter for **one ChatGPT user, one Shunt instance and one integration k
 | `change_issue_duplicate` | Requires `edit-issue-relations`. Add, conditionally move or remove a duplicate target in one project. |
 | `append_issue_comment` | The project must be granted and the issue must currently be routed to the integration. `read-issues` alone is not enough. |
 
-Project and issue tools take a project ID in the configured instance, except for the instance-wide project list. The [configuration tools](#instance-configuration) operate on the whole instance. A caller cannot override the instance, credential or server. Each tool makes one Shunt request. For a comment, supply the observed issue version, a request UUID and the body. If the result is uncertain, resend the exact arguments. For an intentional new comment after a version conflict, inspect the issue first and use a fresh request ID and base version. The adapter never silently retries with a newer version.
+Project and issue tools take a project ID in the configured instance, except for the instance-wide project list. The [configuration tools](#instance-configuration) operate on the whole instance. A caller cannot override the instance, credential or server. Each tool makes one Shunt request. For a comment, supply the observed issue version and the body. If the result is uncertain, resend the same arguments and request ID. For an intentional new comment after a version conflict, inspect the issue first and use a fresh request ID and base version. The adapter never silently retries with a newer version.
+
+**Request IDs and retries.** `request_id` is optional for `create_issue`, `append_issue_comment`, `append_journal`, `replace_journal`, and `attach_issue_artifact`. If omitted, the adapter generates a UUID for that call. A tool error includes that UUID in both the error text and `structuredContent.request_id`. To retry an uncertain write, supply that UUID and keep every other argument unchanged. Omitting it again starts a new operation. If you need to recover even when the entire MCP response is lost, supply and save your own UUID before the first call.
 
 Create, title, and label grants do not require current routing or grant issue reads. Title and label edits have no replay receipt. If an edit conflicts or its outcome is uncertain, inspect the issue (with read authority) before deciding whether to submit a new edit. The adapter never refreshes a version or retries for you.
 
@@ -69,7 +71,7 @@ link URLs, or folder manifests and cannot attach or remove anything.
 
 `attach_issue_artifact` requires `attach-artifacts` **and** an actionable issue
 currently routed to this integration, not `read-artifacts`. Supply the project,
-issue, exact name, observed issue version, request UUID, and an `artifact`:
+issue, exact name, observed issue version, and an `artifact`:
 `{"kind":"text","text":"..."}`, `{"kind":"link","url":"https://..."}`, or
 `{"kind":"pull_request","url":"https://..."}`. Text can specify a concrete
 `content_type` (default `text/plain`). Links accept HTTP or HTTPS; pull requests
@@ -123,7 +125,7 @@ provider reports, or billing.
   Omit `version` for the current journal. The version list contains metadata,
   not journal bodies.
 - `append_journal` and `replace_journal` require `manage-journals` for the
-  selected project. Supply its workflow state UUID and your own request UUID.
+  selected project. Supply its workflow state UUID.
   Append takes a nonblank entry (up to 8 KiB). Replacement takes the complete
   new body (up to 64 KiB) and the version you observed. Use base version 0
   to create a nonblank journal, or an exact empty string to clear an existing

@@ -481,8 +481,21 @@ async fn read_json(mut response: Response) -> Result<Value> {
 fn schema(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
 }
+pub(crate) fn uses_request_id(name: &str) -> bool {
+    matches!(
+        name,
+        "create_issue"
+            | "append_issue_comment"
+            | "append_journal"
+            | "replace_journal"
+            | "attach_issue_artifact"
+    )
+}
+fn request_id_schema() -> Value {
+    json!({"type":"string","format":"uuid","description":"Optional request UUID. If omitted, one is generated and returned on tool error. To retry, supply the same UUID and original arguments."})
+}
 fn tool(name: &str, description: &str, input: Value, read_only: bool) -> Value {
-    json!({"name":name,"description":description,"inputSchema":input,"annotations":{"readOnlyHint":read_only,"destructiveHint":!read_only,"idempotentHint":true,"openWorldHint":false}})
+    json!({"name":name,"description":description,"inputSchema":input,"annotations":{"readOnlyHint":read_only,"destructiveHint":!read_only,"idempotentHint":!uses_request_id(name),"openWorldHint":false}})
 }
 pub(crate) fn catalog() -> Value {
     let project =
@@ -515,7 +528,7 @@ pub(crate) fn catalog() -> Value {
         tool("list_comment_revisions","List retained versions of a comment, identified by its issue_version from list_issue_comments; requires read-issues.",schema(json!({"project":project,"issue":issue,"comment_version":{"type":"integer","minimum":1},"after":after_version}),&["project","issue","comment_version"]),true),
         tool("list_issues","List issues in a granted project.",schema(json!({"project":project,"limit":{"type":"integer","minimum":1,"maximum":32},"cursor":{"type":"string"}}),&["project"]),true),
         tool("show_issue","Read an issue in a granted project.",schema(json!({"project":project,"issue":issue}),&["project","issue"]),true),
-        tool("append_issue_comment","Append a comment to an issue routed to this integration. Retry an uncertain result with the same request ID, version and body.",schema(json!({"project":project,"issue":issue,"base_version":{"type":"integer","minimum":1},"request_id":{"type":"string","format":"uuid"},"body":{"type":"string","minLength":1,"maxLength":4096}}),&["project","issue","base_version","request_id","body"]),false)
+        tool("append_issue_comment","Append a comment to an issue routed to this integration. Retry an uncertain result with the same request ID, version and body.",schema(json!({"project":project,"issue":issue,"base_version":{"type":"integer","minimum":1},"request_id":request_id_schema(),"body":{"type":"string","minLength":1,"maxLength":4096}}),&["project","issue","base_version","body"]),false)
     ]});
     catalog["tools"].as_array_mut().unwrap().extend(
         config::tools()
