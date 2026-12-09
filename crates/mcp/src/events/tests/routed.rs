@@ -233,6 +233,7 @@ fn stale_in_flight_page_cannot_recreate_an_unsubscribed_or_replaced_subscription
                     verified_at: now,
                     expiration: now + 5000,
                     opening_cursor: Some(cursor),
+                    issue: None,
                 },
                 now,
             )
@@ -240,10 +241,15 @@ fn stale_in_flight_page_cannot_recreate_an_unsubscribed_or_replaced_subscription
     }
     activate(&mut store, now, "first");
     let pending = store.next_feed(now).unwrap().unwrap();
-    store.remove("sub").unwrap();
+    store.remove("sub", false).unwrap();
     activate(&mut store, now, "second");
     store
-        .accept(&pending, "stale", &[Uuid::new_v4()], now)
+        .accept(
+            &pending,
+            "stale",
+            &[Occurrence::Routed(Uuid::new_v4())],
+            now,
+        )
         .unwrap();
     store.forget_feed(&pending).unwrap();
     assert_eq!(store.next_feed(now).unwrap().unwrap().cursor, "second");
@@ -264,8 +270,9 @@ impl Authority for RefreshRace {
     async fn allows(&self, _: &str) -> Result<bool> {
         panic!("routed refresh does not require read-issues")
     }
-    async fn feed(&self, project: &str, cursor: Option<&str>) -> Result<Read> {
+    async fn feed(&self, project: &str, issue: Option<Uuid>, cursor: Option<&str>) -> Result<Read> {
         assert_eq!(project, "ops");
+        assert!(issue.is_none());
         Ok(match cursor {
             None => Read::Frame {
                 cursor: if self.opening.fetch_add(1, SeqCst) == 0 {
@@ -274,7 +281,7 @@ impl Authority for RefreshRace {
                     "refreshed_snapshot"
                 }
                 .into(),
-                entered: vec![],
+                events: vec![],
             },
             Some("c0") if self.resumed.fetch_add(1, SeqCst) == 0 => {
                 self.withdrawal_observed.notify_one();
@@ -283,7 +290,7 @@ impl Authority for RefreshRace {
             }
             Some("c0") => Read::Frame {
                 cursor: "c1".into(),
-                entered: vec![Uuid::parse_str(ID).unwrap()],
+                events: vec![Occurrence::Routed(Uuid::parse_str(ID).unwrap())],
             },
             other => panic!("unexpected checkpoint {other:?}"),
         })
