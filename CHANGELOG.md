@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.4.0](https://github.com/dstoc/shunt/compare/v0.3.0...v0.4.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* **integration:** delegate issue relations and parking ([#315](https://github.com/dstoc/shunt/issues/315))
+* **integration:** delegate instance workflows and routing ([#313](https://github.com/dstoc/shunt/issues/313))
+* **integration:** grant scoped project, issue, and artifact reads ([#311](https://github.com/dstoc/shunt/issues/311))
+* **context:** remove duplicate launch guidance ([#306](https://github.com/dstoc/shunt/issues/306))
+* **cli:** flatten workflow commands and add workflow list ([#307](https://github.com/dstoc/shunt/issues/307))
+* **routing:** use a fresh schema 81 database.
+
+### Features
+
+* add a built-in Shunt run briefing ([#323](https://github.com/dstoc/shunt/issues/323)) ([48ef97e](https://github.com/dstoc/shunt/commit/48ef97ecd986842c17a9f8f80bb9abbf43f93147))
+* allow integrations to comment on routed issues ([#308](https://github.com/dstoc/shunt/issues/308)) ([f11e1b0](https://github.com/dstoc/shunt/commit/f11e1b08084d320ab7f4b89bf489eb38614069db))
+* **cli:** flatten workflow commands and add workflow list ([#307](https://github.com/dstoc/shunt/issues/307)) ([a95c456](https://github.com/dstoc/shunt/commit/a95c4566b7ff1db260c4b8ac3c98cc1d549e5a03))
+* **cli:** show the live journal with a run key ([#305](https://github.com/dstoc/shunt/issues/305)) ([b222e47](https://github.com/dstoc/shunt/commit/b222e47cb80d092a7a46cc3f55f000afd9a546bb))
+* **integration:** allow scoped issue title and label edits ([#312](https://github.com/dstoc/shunt/issues/312)) ([450217e](https://github.com/dstoc/shunt/commit/450217e9ecba8541b86bfa68e6c3bd92781fccf1))
+* **integration:** attach routed artifacts ([#316](https://github.com/dstoc/shunt/issues/316)) ([8c7edbd](https://github.com/dstoc/shunt/commit/8c7edbd9f5ded4e06d26a47ba248255d8c8a6eca))
+* **integration:** delegate instance workflows and routing ([#313](https://github.com/dstoc/shunt/issues/313)) ([c2985c0](https://github.com/dstoc/shunt/commit/c2985c0edb58ec504b3334aca38b529313a61b30))
+* **integration:** delegate issue relations and parking ([#315](https://github.com/dstoc/shunt/issues/315)) ([e0c88bf](https://github.com/dstoc/shunt/commit/e0c88bfaa00dadab6ddcda5538723209e4969ec6))
+* **integration:** expose scoped run metadata and numeric usage ([#317](https://github.com/dstoc/shunt/issues/317)) ([037abf1](https://github.com/dstoc/shunt/commit/037abf1543cfe7c35144366834b16a7db689f163))
+* **integration:** grant scoped project, issue, and artifact reads ([#311](https://github.com/dstoc/shunt/issues/311)) ([f10efbc](https://github.com/dstoc/shunt/commit/f10efbc6c957795b3659cad146ca1cdc0c8c9c2f))
+* **integration:** read scoped context and journals ([#314](https://github.com/dstoc/shunt/issues/314)) ([7ace65e](https://github.com/dstoc/shunt/commit/7ace65e012c14d4c347f7dffd1cbc88141b055a9))
+* **integration:** watch scoped issue changes ([#318](https://github.com/dstoc/shunt/issues/318)) ([f3c1532](https://github.com/dstoc/shunt/commit/f3c153218980f9d26f69d3affe9ecadeca27c4ab))
+* **issue:** allow direct moves across lifecycle states ([#310](https://github.com/dstoc/shunt/issues/310)) ([5f16127](https://github.com/dstoc/shunt/commit/5f16127fe63cf80ec1c18112cc398f834af9e8a9))
+* **mcp:** add a private Shunt integration adapter ([#319](https://github.com/dstoc/shunt/issues/319)) ([35c8941](https://github.com/dstoc/shunt/commit/35c89416f74304887d688991548a114e8d48d885))
+* **release:** distribute the Shunt server as a versioned container ([#321](https://github.com/dstoc/shunt/issues/321)) ([671a8e8](https://github.com/dstoc/shunt/commit/671a8e830f2bb526a50612cb3d47d1367c2de53b))
+* **routing:** route and pace agent launches by model and effort ([897bd16](https://github.com/dstoc/shunt/commit/897bd16b74015791960f5e2855ed28f94b5113a3))
+
+
+### Bug Fixes
+
+* **cli:** resolve instance scope before making requests ([#302](https://github.com/dstoc/shunt/issues/302)) ([75a730a](https://github.com/dstoc/shunt/commit/75a730ad1b6bb7a10a718f567aaa6b458b29d691))
+* scope integration issue watch to the selected project ([#309](https://github.com/dstoc/shunt/issues/309)) ([b8c8a33](https://github.com/dstoc/shunt/commit/b8c8a33ef441df5efe5d177a5599bb72b5733245))
+
+
+### Code Refactoring
+
+* **context:** remove duplicate launch guidance ([#306](https://github.com/dstoc/shunt/issues/306)) ([993252d](https://github.com/dstoc/shunt/commit/993252deac1044f1d2796d0e3541f68b5fed998a))
+* **routing:** remove project agent-pair settings ([449e914](https://github.com/dstoc/shunt/commit/449e914d0e3634e47afe360b3e6018bbadefd2ab))
+
 ## [0.3.0](https://github.com/dstoc/shunt/compare/v0.2.3...v0.3.0) (2026-12-07)
 
 
