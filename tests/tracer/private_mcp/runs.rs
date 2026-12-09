@@ -29,7 +29,7 @@ fn mcp_entry_point_keeps_run_history_and_usage_grants_independent() {
         .bearer_auth(&instance.owner)
         .json(&json!({
             "id":"sibling","name":"Sibling","workflow_id":project["default_workflow_id"],
-            "workflow_revision":project["default_workflow_revision"]
+            "workflow_revision":shunt::workflow::WORKFLOW_REVISION
         }))
         .send()
         .unwrap()
