@@ -1708,6 +1708,7 @@ fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects(
                 activity_sequence: cutoff,
                 bounds: LaunchBounds::default(),
             },
+            None,
         )?
         else {
             panic!("context did not resolve")
@@ -3993,6 +3994,96 @@ fn delegated_park_revokes_only_the_same_issue_claim_and_keeps_history() -> anyho
     drop(store);
     let reference = schema_reference()?;
     let bundle = fixture.path().with_file_name("delegated-park-backup");
+    crate::backup::backup(&fixture.path(), &bundle, &reference)?;
+    crate::backup::verify(&bundle, &reference)?;
+    Ok(())
+}
+
+#[test]
+fn admitted_launch_pins_briefing_and_older_records_do_not_acquire_it_retroactively()
+-> anyhow::Result<()> {
+    use shunt::context::{ContextScope, PromptSource, briefing};
+
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let (run, key, execution) = launch(&mut store);
+
+    let expected = briefing::RunBriefing::render(
+        briefing::CURRENT_REVISION,
+        "default",
+        "Starter",
+        "Implement",
+    )
+    .unwrap();
+    let before = store.agent_inputs(run, &key, execution)?;
+    assert_eq!(
+        before.launch.briefing_revision,
+        Some(briefing::CURRENT_REVISION)
+    );
+    assert_eq!(before.context.instructions, expected.body());
+    assert_eq!(before.context.prompts.len(), 1);
+    assert_eq!(
+        before.context.prompts[0].source,
+        PromptSource::Builtin {
+            builtin: briefing::BuiltinPrompt::RunBriefing,
+            revision: briefing::CURRENT_REVISION,
+            scope: ContextScope::Global,
+            position: 0,
+        }
+    );
+
+    // Renaming the workflow and state after admission must not alter the pinned briefing.
+    let mut workflow = store.owner_workflow("test-user", definitions::STARTER_WORKFLOW, None)?;
+    workflow.name = "Renamed Workflow".into();
+    workflow
+        .states
+        .iter_mut()
+        .find(|state| state.id.to_string() == WorkflowStateId::IMPLEMENT.as_str())
+        .unwrap()
+        .name = "Build".into();
+    store.edit_workflow(
+        "test-user",
+        definitions::STARTER_WORKFLOW,
+        &serde_json::to_vec(&workflow)?,
+    )?;
+
+    let refetched = store.agent_inputs(run, &key, execution)?;
+    assert_eq!(refetched.context, before.context);
+    assert_eq!(
+        serde_json::to_value(&store.agent_history("test-user", run)?)?["launch_context"],
+        serde_json::to_value(&before.context)?
+    );
+
+    // Simulate an older supported admitted record without briefing_revision in runs.launch.
+    let stored: String = store.db.query_row(
+        "SELECT launch FROM runs WHERE id=?",
+        [run.to_string()],
+        |row| row.get(0),
+    )?;
+    let mut legacy: serde_json::Value = serde_json::from_str(&stored)?;
+    assert!(
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("briefing_revision")
+            .is_some()
+    );
+    store.db.execute(
+        "UPDATE runs SET launch=? WHERE id=?",
+        params![legacy.to_string(), run.to_string()],
+    )?;
+
+    let legacy_inputs = store.agent_inputs(run, &key, execution)?;
+    assert_eq!(legacy_inputs.launch.briefing_revision, None);
+    assert!(legacy_inputs.context.instructions.is_empty());
+    assert!(legacy_inputs.context.prompts.is_empty());
+    let legacy_history = serde_json::to_value(&store.agent_history("test-user", run)?)?;
+    assert_eq!(legacy_history["launch_context"]["instructions"], "");
+    assert_eq!(legacy_history["launch_context"]["prompts"], json!([]));
+
+    drop(store);
+    let reference = schema_reference()?;
+    let bundle = fixture.path().with_file_name("legacy-briefing-backup");
     crate::backup::backup(&fixture.path(), &bundle, &reference)?;
     crate::backup::verify(&bundle, &reference)?;
     Ok(())

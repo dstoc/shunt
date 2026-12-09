@@ -649,17 +649,29 @@ fn owner_context_cli_controls_future_launches_and_preserves_history_under_restor
     assert_eq!(malformed.status(), 422);
     assert!(!malformed.text().unwrap().contains(first_body));
 
+    let briefing = shunt::context::briefing::RunBriefing::render(
+        shunt::context::briefing::CURRENT_REVISION,
+        "default",
+        "Starter",
+        "Implement",
+    )
+    .unwrap();
     instance.write_prompt(Uuid::new_v4(), 0, "baseline");
     instance.issue(&["create", "--title", "observe the scoped owner prompt"]);
     let (stream, agent) = instance.launch_default_agent();
-    let run = agent["run_id"].as_str().unwrap();
+    let first_run = agent["run_id"].as_str().unwrap().to_string();
+    let run = first_run.as_str();
     let key = agent["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4();
     start(origin, run, key, execution);
     let frozen = launch(origin, run, key, execution);
     assert_eq!(
+        frozen["launch"]["briefing_revision"],
+        shunt::context::briefing::CURRENT_REVISION
+    );
+    assert_eq!(
         frozen["context"]["instructions"],
-        format!("baseline\n\n{first_body}")
+        format!("{}\n\nbaseline\n\n{first_body}", briefing.body())
     );
     for wrong in [RUNNER, integration.as_str(), key] {
         assert_eq!(get(&collection, wrong).send().unwrap().status(), 403);
@@ -734,14 +746,15 @@ fn owner_context_cli_controls_future_launches_and_preserves_history_under_restor
     drop(stream);
 
     let (stream, next) = instance.launch_default_agent();
-    let run = next["run_id"].as_str().unwrap();
+    let second_run = next["run_id"].as_str().unwrap().to_string();
+    let run = second_run.as_str();
     let key = next["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4();
     start(origin, run, key, execution);
     let newer = launch(origin, run, key, execution);
     assert_eq!(
         newer["context"]["instructions"],
-        format!("baseline\n\n{second_body}")
+        format!("{}\n\nbaseline\n\n{second_body}", briefing.body())
     );
     assert!(
         newer["activity_cutoff"].as_i64().unwrap() > frozen["activity_cutoff"].as_i64().unwrap()
@@ -794,6 +807,14 @@ fn owner_context_cli_controls_future_launches_and_preserves_history_under_restor
     let owner = &instance.owner;
     let restored = format!("{url}{ITEMS}/{item}");
     assert_eq!(
+        instance.history(&first_run)["launch_context"],
+        frozen["context"]
+    );
+    assert_eq!(
+        instance.history(&second_run)["launch_context"],
+        newer["context"]
+    );
+    assert_eq!(
         context_cli(&instance, &["show", &item, "--revision", "1"]),
         first
     );
@@ -828,7 +849,7 @@ fn owner_context_cli_controls_future_launches_and_preserves_history_under_restor
     start(origin, run, key, execution);
     assert_eq!(
         launch(origin, run, key, execution)["context"]["instructions"],
-        "baseline"
+        format!("{}\n\nbaseline", briefing.body())
     );
     finish(origin, run, key, execution);
 

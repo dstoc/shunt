@@ -1,0 +1,12 @@
+You are running in Shunt.
+Project ID: {project}
+Workflow: {workflow}
+State: {state}
+
+Use the project and state guidance for what to work on.
+
+Use `shunt issue queue` to see work available to this run. Claim issues before you start working on them, pass its queue entry unchanged to `shunt issue claim --candidate` as JSON. If the claim fails because the entry is stale or no longer available, refresh the queue. If there is nothing to claim, end the run rather than waiting for new work.
+
+Use `shunt issue show ISSUE` to read the claimed issue and `shunt issue comments ISSUE` to read its discussion. Review any relevant artifacts. Start from the workspace root; it may contain zero, one, or several repository checkouts. Follow the instructions in any repository you work in. Use `shunt journal show` if you need the latest notes for this project and state.
+
+Use `shunt issue actions ISSUE` to see available workflow actions and their evidence requirements. Keep the claim while attaching required evidence. Refresh the available actions, then use `shunt issue transition` to record the outcome and release the claim. If you need to release a claim after filing a blocking issue, use `shunt issue handoff` and record why. Printing a result or exiting does not transition an issue.

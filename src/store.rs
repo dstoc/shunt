@@ -76,6 +76,13 @@ pub enum Error {
     MissingArtifact,
     #[error("{0}")]
     Conflict(&'static str),
+    #[error(
+        "required launch context needs {required_bytes} instruction bytes; limit is {limit_bytes}"
+    )]
+    LaunchInstructionLimit {
+        limit_bytes: usize,
+        required_bytes: usize,
+    },
     #[error("cannot remove state {state}: referenced by {kind} {reference}")]
     WorkflowStateInUse {
         state: Uuid,

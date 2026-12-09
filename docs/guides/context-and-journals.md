@@ -46,7 +46,7 @@ shunt --instance work context show "$item" --shared --revision 1
 
 The selected revision's own scope controls access, even if the item has since moved to a different scope. Use a cursor only with the scope that returned it.
 
-Shunt resolves matching scopes in table order. Within each scope, items sort by position, then item UUID. Matching prompt bodies form one string in `context.instructions`, separated by blank lines. With no matching prompts the string is empty. For other kinds, a later item with the same name replaces the entire earlier value. Deleting an override can expose the lower-priority item again.
+Shunt resolves matching scopes in table order. Within each scope, items sort by position, then item UUID. Matching prompt bodies form one string in `context.instructions`, separated by blank lines. Every newly admitted run receives a required built-in briefing at global position `0`, before user prompts at that position and after negative positions. It describes pickup and handoff, using the run’s project ID and its frozen workflow and state names. Its revision is visible in resolved prompt metadata; it is not an editable context item. It counts towards prompt and instruction limits. For other kinds, a later item with the same name replaces the entire earlier value. Deleting an override can expose the lower-priority item again.
 
 ### Choose a payload
 

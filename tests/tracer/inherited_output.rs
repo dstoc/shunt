@@ -40,6 +40,8 @@ struct AdmittedLaunch {
     effort: String,
     workflow_revision: u32,
     admitted_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    briefing_revision: Option<u32>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -201,7 +203,21 @@ with urllib.request.urlopen(request, timeout=5) as response:
     );
     let stored_launch: Value = serde_json::from_str(&launch).unwrap();
     assert!(stored_launch.get("guidance").is_none());
-    assert_eq!(inputs.context.instructions, text);
+    let expected_briefing = shunt::context::briefing::RunBriefing::render(
+        shunt::context::briefing::CURRENT_REVISION,
+        "default",
+        "Starter",
+        "Implement",
+    )
+    .unwrap();
+    assert_eq!(
+        inputs.launch.briefing_revision,
+        Some(shunt::context::briefing::CURRENT_REVISION)
+    );
+    assert_eq!(
+        inputs.context.instructions,
+        format!("{}\n\n{text}", expected_briefing.body())
+    );
     assert_eq!(inputs.context.skills[0].files[0].content, skill);
     assert!(inputs.launch.repositories.is_empty());
     assert_eq!(serde_json::to_value(&inputs.launch).unwrap(), stored_launch);

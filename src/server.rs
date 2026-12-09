@@ -669,6 +669,7 @@ impl IntoResponse for ApiError {
                         StatusCode::NOT_FOUND
                     }
                     Error::Conflict(_)
+                    | Error::LaunchInstructionLimit { .. }
                     | Error::WorkflowStateInUse { .. }
                     | Error::WorkflowInUse { .. }
                     | Error::ArtifactGates(_)
