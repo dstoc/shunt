@@ -92,6 +92,25 @@ fn new_issue(url: &str, key: &str, instance: &str) -> Value {
 }
 
 #[test]
+fn deployment_serves_an_explicit_wildcard_listener() {
+    let temp = tempfile::tempdir().unwrap();
+    let deployment = temp.path().join("deployment");
+    let key = initialize_one(&deployment, "work");
+    let (server, origin) = serve_at(&deployment, "0.0.0.0:0");
+    let port = origin
+        .strip_prefix("http://0.0.0.0:")
+        .expect("server reports its explicit listen address");
+    let instances = success(
+        command()
+            .env("SHUNT_SERVER", format!("http://localhost:{port}"))
+            .env("SHUNT_API_KEY", key.trim_end())
+            .args(["instance", "list"]),
+    );
+    assert_eq!(instances, json!(["work"]));
+    shutdown(server);
+}
+
+#[test]
 fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source");

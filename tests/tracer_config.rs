@@ -34,6 +34,12 @@ fn config_reports_default_and_canonical_environment_origins() {
     for (setting, expected) in [
         ("http://127.0.0.2:8180/", "http://127.0.0.2:8180"),
         ("HTTP://[::1]:8181/", "http://[::1]:8181"),
+        ("http://100.64.0.5:3000", "http://100.64.0.5:3000"),
+        (
+            "http://shunt.tailnet.invalid:3000",
+            "http://shunt.tailnet.invalid:3000",
+        ),
+        ("HTTPS://shunt.example:443/", "https://shunt.example"),
     ] {
         let from_environment = report(
             cli()
@@ -160,7 +166,7 @@ async fn config_and_api_commands_use_the_same_canonical_origin() {
         .await
         .unwrap();
     let address = listener.local_addr().unwrap();
-    let origin = format!("http://{address}");
+    let origin = format!("http://localhost:{}", address.port());
     let server = tokio::spawn(async move {
         let app = Router::new().fallback(|method: Method, uri: Uri| async move {
             Json(json!({"method": method.as_str(), "target": uri.to_string()}))
@@ -171,7 +177,7 @@ async fn config_and_api_commands_use_the_same_canonical_origin() {
     for endpoint in [
         &origin,
         &format!("{origin}/"),
-        &format!("HTTP://{address}/ "),
+        &format!("HTTP://localhost:{}/ ", address.port()),
     ] {
         let mut config = cli();
         config
@@ -191,6 +197,47 @@ async fn config_and_api_commands_use_the_same_canonical_origin() {
             "endpoint argument {endpoint:?}"
         );
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn api_does_not_follow_a_redirect_with_the_bearer_key() {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+            let seen = seen.clone();
+            async move {
+                seen.send((uri.clone(), headers.get("authorization").cloned()))
+                    .unwrap();
+                if uri.path() == "/v1/instances" {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [("location", "/redirect-target")],
+                    )
+                } else {
+                    (StatusCode::OK, [("location", "/")])
+                }
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut command = cli();
+    command
+        .env("SHUNT_SERVER", origin)
+        .env("SHUNT_API_KEY", "sk-shu-synthetic-redirect")
+        .args(["instance", "list"]);
+    let output = bounded_output(command).await;
+    assert!(!output.status.success());
+    let (uri, bearer) = requests.try_recv().unwrap();
+    assert_eq!(uri.path(), "/v1/instances");
+    assert_eq!(bearer.unwrap(), "Bearer sk-shu-synthetic-redirect");
+    assert!(requests.try_recv().is_err(), "client followed the redirect");
+    assert_no_marker(&output);
     server.abort();
 }
 
@@ -1378,7 +1425,8 @@ fn invalid_origins_fail_without_echoing_inputs() {
         "http://127.0.0.1:8180/?key=synthetic-query",
         "http://127.0.0.1:8180/synthetic-path",
         "http://127.0.0.1:8180/#synthetic-fragment",
-        "https://synthetic-host.invalid",
+        "ftp://synthetic-host.invalid",
+        "https://synthetic-host.invalid/synthetic-path",
     ]
     .map(OsString::from)
     .into_iter()

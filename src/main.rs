@@ -728,7 +728,7 @@ fn main() -> Result<()> {
             .as_deref()
             .map_or(Ok(client::DEFAULT_ORIGIN), |value| {
                 value.to_str().context(
-                    "invalid API origin from SHUNT_SERVER. Expected a loopback HTTP origin.",
+                    "invalid API origin from SHUNT_SERVER. Expected an HTTP or HTTPS origin.",
                 )
             })
     };

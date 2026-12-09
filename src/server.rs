@@ -61,16 +61,12 @@ pub struct Options {
     /// Local deployment directory containing a registry and instance databases.
     #[arg(long)]
     deployment: PathBuf,
-    /// Loopback address and port to listen on.
+    /// IP address and port for the HTTP listener.
     #[arg(long, default_value = "127.0.0.1:3000")]
     listen: SocketAddr,
 }
 
 pub async fn serve(o: Options) -> anyhow::Result<()> {
-    ensure!(
-        o.listen.ip().is_loopback(),
-        "the tracer requires a loopback listen address"
-    );
     ensure!(
         std::env::var_os("SHUNT_EXTERNAL_KEY").is_none(),
         "SHUNT_EXTERNAL_KEY is no longer supported; register an integration key through the owner CLI"

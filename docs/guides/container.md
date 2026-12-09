@@ -67,6 +67,9 @@ is the Linux VM, not your physical computer; use the CLI inside the VM for
 these instructions. Publishing a bridge port does not make a loopback-only
 listener reachable. To change the port, append, for example,
 `serve --deployment /var/lib/shunt/deployment --listen 127.0.0.1:3010`.
+To use a different address in the engine host's network namespace, pass it
+via `--listen`. See [remote HTTP and HTTPS](deployments.md) before exposing the
+listener or forwarding it out of a Podman VM.
 
 `podman restart shunt-server` retains the seed and volume. To replace the
 container, run `podman stop shunt-server`, then `podman rm shunt-server`.
