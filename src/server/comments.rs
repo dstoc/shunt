@@ -145,35 +145,21 @@ impl From<CommentPage> for AgentCommentPage {
     }
 }
 
-#[derive(serde::Serialize, ts_rs::TS)]
-struct IntegrationComment {
-    issue_version: i64,
-    timestamp: i64,
-    body: String,
-    revision: i64,
-}
+use shunt_api::comments::{IntegrationComment, IntegrationCommentPage};
 
-#[derive(serde::Serialize, ts_rs::TS)]
-pub(crate) struct IntegrationCommentPage {
-    items: Vec<IntegrationComment>,
-    next_after: Option<i64>,
-}
-
-impl From<CommentPage> for IntegrationCommentPage {
-    fn from(page: CommentPage) -> Self {
-        Self {
-            items: page
-                .items
-                .into_iter()
-                .map(|comment| IntegrationComment {
-                    issue_version: comment.receipt.issue_version,
-                    timestamp: comment.timestamp,
-                    body: comment.body,
-                    revision: comment.revision,
-                })
-                .collect(),
-            next_after: page.next_after,
-        }
+fn redact_integration_comments(page: CommentPage) -> IntegrationCommentPage {
+    IntegrationCommentPage {
+        items: page
+            .items
+            .into_iter()
+            .map(|comment| IntegrationComment {
+                issue_version: comment.receipt.issue_version,
+                timestamp: comment.timestamp,
+                body: comment.body,
+                revision: comment.revision,
+            })
+            .collect(),
+        next_after: page.next_after,
     }
 }
 
@@ -231,7 +217,7 @@ async fn list_response(
             None if Kind::of(&key) == Some(Kind::Integration) => {
                 let query = owner.map(|Query(query)| query).map_err(invalid);
                 let page = db.list_comments_for_integration(&key, target.as_target(), query)?;
-                Ok(Json(IntegrationCommentPage::from(page)).into_response())
+                Ok(Json(redact_integration_comments(page)).into_response())
             }
             None => {
                 let query = owner.map(|Query(query)| query).map_err(invalid);

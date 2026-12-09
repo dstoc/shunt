@@ -1,7 +1,8 @@
 pub(crate) mod activity;
 mod artifacts;
 mod comments;
-pub(crate) use comments::{AgentCommentPage, IntegrationCommentPage};
+pub(crate) use comments::AgentCommentPage;
+pub(crate) use shunt_api::comments::IntegrationCommentPage;
 mod context;
 mod deployment;
 mod folders;

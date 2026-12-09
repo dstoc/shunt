@@ -17,7 +17,7 @@ fn grant(instance: &NamedInstance, read: bool) {
         .json()
         .unwrap();
     let capabilities = if read {
-        json!(["read-issues"])
+        json!(["read-projects", "read-issues"])
     } else {
         json!([])
     };
@@ -105,7 +105,7 @@ fn mcp_entry_point_uses_current_integration_reads_and_routed_comments() {
             .as_array()
             .unwrap()
             .len(),
-        3
+        7
     );
     assert_eq!(
         rpc(&url, 2, "events/list", json!({}))["result"]["events"][0]["name"],
@@ -113,7 +113,16 @@ fn mcp_entry_point_uses_current_integration_reads_and_routed_comments() {
     );
     let select = json!({"project":"default","issue":"1"});
     assert_eq!(call(&url, "show_issue", select.clone())["isError"], true);
+    assert_eq!(call(&url, "list_projects", json!({}))["isError"], true);
     grant(&instance, true);
+    let projects = call(&url, "list_projects", json!({}));
+    assert_eq!(projects["isError"], false, "{projects}");
+    assert_eq!(projects["structuredContent"]["items"][0]["id"], "default");
+    let project = call(&url, "show_project", json!({"project":"default"}));
+    assert_eq!(
+        project["structuredContent"]["project_id"], "default",
+        "{project}"
+    );
     let list = call(&url, "list_issues", json!({"project":"default","limit":1}));
     assert_eq!(list["isError"], false, "{list}");
     assert_eq!(
@@ -162,7 +171,24 @@ fn mcp_entry_point_uses_current_integration_reads_and_routed_comments() {
             .unwrap()
             .contains("HTTP 409")
     );
+    let comments = call(&url, "list_issue_comments", select.clone());
+    let comment = &comments["structuredContent"]["items"][0];
+    assert_eq!(comment["body"], "rehearsal comment", "{comments}");
+    assert!(comment.get("sequence").is_none());
+    let history = call(
+        &url,
+        "list_comment_revisions",
+        json!({"project":"default","issue":"1","comment_version":comment["issue_version"]}),
+    );
+    assert_eq!(
+        history["structuredContent"]["items"][0]["body"], "rehearsal comment",
+        "{history}"
+    );
     grant(&instance, false);
+    assert_eq!(
+        call(&url, "list_issue_comments", select.clone())["isError"],
+        true
+    );
     assert_eq!(call(&url, "show_issue", select)["isError"], true);
 }
 
