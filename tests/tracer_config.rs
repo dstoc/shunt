@@ -5322,5 +5322,42 @@ async fn cli_journal_retries_with_id_from_unacknowledged_write() {
     );
     check_request(seen.try_recv().unwrap());
     assert!(seen.try_recv().is_err());
+
+    // The gateway acknowledges a new write, but the CLI cannot output the receipt.
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = write();
+        cmd.stdout(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+        .stderr(std::process::Stdio::piped());
+        let child = tokio::process::Command::from(cmd)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let failed = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!failed.status.success());
+        let stderr = String::from_utf8(failed.stderr).unwrap();
+        assert!(
+            stderr.contains("could not write Shunt response to stdout"),
+            "{stderr}"
+        );
+        let (_, _, body) = seen.try_recv().unwrap();
+        let sent_id = body["request_id"].as_str().unwrap();
+        uuid::Uuid::parse_str(sent_id).unwrap();
+        assert_ne!(sent_id, id);
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line == format!("request_id: {sent_id}"))
+        );
+        assert!(seen.try_recv().is_err());
+    }
     server.abort();
 }
