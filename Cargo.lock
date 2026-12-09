@@ -1290,6 +1290,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "shunt-api",
  "shunt-mcp",
  "shunt-policy",
  "tempfile",
@@ -1297,6 +1298,16 @@ dependencies = [
  "tokio",
  "toml",
  "tower",
+ "ts-rs",
+ "uuid",
+]
+
+[[package]]
+name = "shunt-api"
+version = "0.4.1"
+dependencies = [
+ "serde",
+ "serde_json",
  "ts-rs",
  "uuid",
 ]
@@ -1315,6 +1326,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "shunt-api",
  "tempfile",
  "time",
  "tokio",

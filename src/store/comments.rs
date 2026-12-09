@@ -408,6 +408,7 @@ fn append_in(
             )
         }
     };
+    let blind = request.blind.unwrap_or(false);
     let request_id = request.request_id.to_string();
     let previous = tx
         .query_row(
@@ -428,7 +429,7 @@ fn append_in(
                 issue,
                 request.base_version,
                 request.body,
-                request.blind,
+                blind,
                 actor,
                 run,
                 integration
@@ -464,14 +465,14 @@ fn append_in(
             return Err(Error::Conflict("issue already claimed"));
         }
     }
-    if request.blind == request.base_version.is_some()
+    if blind == request.base_version.is_some()
         || request.base_version.is_some_and(|version| version < 1)
     {
         return Err(Error::Invalid(
             "provide a positive base version or explicit blind mode",
         ));
     }
-    request.validate_body().map_err(Error::Invalid)?;
+    validate_body(&request.body).map_err(Error::Invalid)?;
     let version = issue_version(tx, issue)?;
     if request.base_version.is_some_and(|base| base != version) {
         return Err(Error::Conflict("stale issue version"));

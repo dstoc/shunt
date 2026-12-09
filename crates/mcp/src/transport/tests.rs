@@ -45,6 +45,25 @@ async fn frame(
     let b = to_bytes(response.into_body(), 65536).await.unwrap();
     (status, serde_json::from_slice(&b).unwrap_or(Value::Null))
 }
+fn upstream_issue() -> Value {
+    // Real integration detail with nullable fields and forward-compatible data.
+    json!({
+        "issue_id":"f25a732c-325f-4d03-b8f5-672647f7aac9", "project_id":"ops",
+        "number":23, "title":"Example", "description":null, "version":12,
+        "workflow_id":"work", "workflow_revision":7, "workflow_state":null,
+        "workflow_state_name":null, "workflow_state_kind":null, "state_entry_version":null,
+        "proposal_status":null, "manually_parked":false, "labels":["example"],
+        "duplicate_of":null, "blocked_by":[{"issue_id":"a","canonical_issue_id":"b","extra":true}],
+        "blocked_by_truncated":true, "blocks":[], "blocks_truncated":false, "added_later":42
+    })
+}
+
+fn upstream_page() -> Value {
+    json!({"items":[{"issue_id":"f25a732c-325f-4d03-b8f5-672647f7aac9","number":23,
+        "title":"Example","version":12,"workflow_revision":7,"workflow_state":null,
+        "added_later":"kept"}],"next_cursor":null})
+}
+
 #[tokio::test]
 async fn only_valid_tool_calls_use_the_fixed_upstream_once_each() {
     let hits = Arc::new(Mutex::new(Vec::new()));
@@ -63,14 +82,17 @@ async fn only_valid_tool_calls_use_the_fixed_upstream_once_each() {
                 authorized: parts.headers.get("authorization").unwrap() == "Bearer sk-she-for-test",
             };
             let conflict = observation.method == "POST";
+            let collection = observation.path.ends_with("/issues");
             captures.lock().unwrap().push(observation);
             if conflict {
                 (
                     StatusCode::CONFLICT,
                     Json(json!({"message":"sensitive upstream text"})),
                 )
+            } else if collection {
+                (StatusCode::OK, Json(upstream_page()))
             } else {
-                (StatusCode::OK, Json(json!({"sample":true})))
+                (StatusCode::OK, Json(upstream_issue()))
             }
         }
     });
@@ -161,12 +183,36 @@ async fn only_valid_tool_calls_use_the_fixed_upstream_once_each() {
             .1["result"]["isError"],
         true
     );
+    for issue in [
+        "ops/23",
+        "f25a732c325f4d03b8f5672647f7aac9",
+        "00000000000000000001",
+    ] {
+        assert_eq!(
+            run("show_issue", json!({"project":"ops", "issue":issue}))
+                .await
+                .1["result"]["isError"],
+            true
+        );
+    }
+    for (k, v) in [
+        ("blind", json!(true)),
+        ("base_version", json!(0)),
+        ("body", json!("é".repeat(2049))),
+    ] {
+        let mut invalid = write.clone();
+        invalid[k] = v;
+        assert_eq!(
+            run("append_issue_comment", invalid).await.1["result"]["isError"],
+            true
+        );
+    }
     assert_eq!(hits.lock().unwrap().len(), 0);
     assert_eq!(
         run("show_issue", json!({"project":"ops","issue":"23"}))
             .await
-            .1["result"]["structuredContent"]["sample"],
-        true
+            .1["result"]["structuredContent"],
+        upstream_issue()
     );
     assert_eq!(
         run(
@@ -174,8 +220,8 @@ async fn only_valid_tool_calls_use_the_fixed_upstream_once_each() {
             json!({"project":"ops","limit":2,"cursor":"c 1"})
         )
         .await
-        .1["result"]["isError"],
-        false
+        .1["result"]["structuredContent"],
+        upstream_page()
     );
     let conflict = run("append_issue_comment", write.clone()).await.1;
     assert_eq!(conflict["result"]["isError"], true);
@@ -185,8 +231,19 @@ async fn only_valid_tool_calls_use_the_fixed_upstream_once_each() {
             && message.contains("original request ID")
             && !message.contains("sensitive upstream text")
     );
+    let upper_uuid = "F25A732C-325F-4D03-B8F5-672647F7AAC9";
+    assert_eq!(
+        run("show_issue", json!({"project":"ops","issue":upper_uuid}))
+            .await
+            .1["result"]["structuredContent"],
+        upstream_issue()
+    );
     let h = hits.lock().unwrap();
-    assert_eq!(h.len(), 3);
+    assert_eq!(h.len(), 4);
+    assert_eq!(
+        h[3].path,
+        format!("/instances/work/v1/projects/ops/issues/{upper_uuid}")
+    );
     assert!(h.iter().all(|hit| hit.authorized));
     assert_eq!(
         (&*h[0].method, &*h[0].path),

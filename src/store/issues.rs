@@ -5,7 +5,7 @@ use crate::issue_edit::EditIssue;
 use crate::issue_list::{IssueList, IssuePage, IssueSummary};
 use crate::issue_reference::IssueReference;
 
-const PAGE_LIMIT: usize = 32;
+use shunt_api::issues::MAX_PAGE as PAGE_LIMIT;
 const SCAN_LIMIT: usize = 128;
 
 const ISSUE_LIST_SQL: &str = "SELECT number,i.id,task,version,h.revision,workflow_state,
@@ -917,7 +917,7 @@ mod tests {
             Ok(AppendComment {
                 body: "fixture comment".into(),
                 base_version: None,
-                blind: true,
+                blind: Some(true),
                 request_id,
             })
         };

@@ -2,7 +2,7 @@
 
 ## Destination routing
 
-The live server uses `data.shunt.routing.destination` to route ready issues. Use `package shunt.routing` and define one complete `destination` rule. For user-facing routing documentation and examples, see [Routing policies](../docs/guides/routing.md). This minimal program is used by the [local tracer](../docs/local-tracer.md#run-one-issue).
+The live server uses `data.shunt.routing.destination` to route ready issues. Use `package shunt.routing` and define one complete `destination` rule. For user-facing routing documentation and examples, see [Routing policies](../../docs/guides/routing.md). This minimal program is used by the [local tracer](../../docs/local-tracer.md#run-one-issue).
 
 ```rego
 package shunt.routing
@@ -21,7 +21,7 @@ The evaluation snapshot contains `input.project.id`, `input.workflow.id`, `input
 
 The last two shapes are recognized by the evaluator. The local tracer's supported pickup paths are the state-agent and configured external-actor queues. A destination grants neither claim nor action authority on its own. The server checks route freshness, runner authority, and capacity. At launch, it selects the first listed pair that a free profile on the requesting runner offers. At claim time, the current route must include the run’s pair.
 
-The owner reads or replaces the source at [`/instances/{instance}/v1/policy`](../docs/local-tracer.md#instance-routing-policy). The server parses nonempty source before updating its revision. It evaluates a snapshot outside the Store lock and checks that the issue version, current state entry, workflow revision, and policy revision still match before publishing a route. Ready issues without a program are held. Undefined, conflicting, invalid, or failed results also hold the issue. A busy evaluator defers the evaluation until capacity becomes available.
+The owner reads or replaces the source at [`/instances/{instance}/v1/policy`](../../docs/local-tracer.md#instance-routing-policy). The server parses nonempty source before updating its revision. It evaluates a snapshot outside the Store lock and checks that the issue version, current state entry, workflow revision, and policy revision still match before publishing a route. Ready issues without a program are held. Undefined, conflicting, invalid, or failed results also hold the issue. A busy evaluator defers the evaluation until capacity becomes available.
 
 ## Trust and limits
 
@@ -29,4 +29,4 @@ The owner supplies trusted source. Destination routing uses pinned Regorus in th
 
 ## Build and verify
 
-Run `scripts/all-checks.sh` from the repository root with the pinned native toolchain. See [offline verification](../docs/contributing/verification.md#offline-verification).
+Run `scripts/all-checks.sh` from the repository root with the pinned native toolchain. See [offline verification](../../docs/contributing/verification.md#offline-verification).

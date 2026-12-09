@@ -19,6 +19,11 @@ These tests exercise CLI creation and readback, real executor processes, replay,
 
 The [first-release runbook](first-release-acceptance.md) separates component evidence, the source-installed release candidate, and the published archive. The checks workflow compiles but does not run the ignored installed-command or self-development rehearsals. An earlier pass, or a green checks run, is not a pass for either opt-in on a new candidate.
 
+The HTTP types shared by the CLI, server and MCP adapter live in
+`crates/api`. To check the wire shapes, run `cargo test --locked -p shunt-api`.
+To exercise the three issue tools through a disposable server and `shunt mcp`, run
+`cargo test --locked --test tracer private_mcp::`. No tunnel, account or live key is needed.
+
 ### Offline verification
 
 While online, run `rustup toolchain install` from the repository root. Cache the locked workspace dependencies in the Cargo home you will use offline.

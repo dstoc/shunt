@@ -37,13 +37,7 @@ pub fn valid_artifact_name(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
 }
 
-pub fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
-}
+pub use shunt_api::references::valid_id;
 
 /// The entry version stays fixed for the duration of this visit to the state.
 #[derive(Debug, PartialEq, Eq, Serialize, ts_rs::TS)]

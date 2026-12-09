@@ -1,5 +1,5 @@
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
+pub(crate) use shunt_api::issues::{IssueList, IssuePage, IssueSummary};
 
 use crate::client;
 use crate::issue_reference::{ConfiguredProject, IssueReference};
@@ -9,18 +9,16 @@ const TITLE_SUMMARY_CHARS: usize = 80;
 #[derive(clap::Args)]
 pub(crate) struct Options {
     #[command(flatten)]
-    query: IssueList,
+    query: ListArgs,
     /// Print the page as JSON.
     #[arg(long)]
     json: bool,
 }
 
-#[derive(clap::Args, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct IssueList {
+#[derive(clap::Args)]
+struct ListArgs {
     /// List only your active claims.
     #[arg(long)]
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub claimed: bool,
     /// Find an exact issue number in the selected project.
     #[arg(long)]
@@ -42,20 +40,18 @@ pub(crate) struct IssueList {
     pub cursor: Option<String>,
 }
 
-#[derive(Deserialize, Serialize, ts_rs::TS)]
-pub(crate) struct IssuePage {
-    pub items: Vec<IssueSummary>,
-    pub next_cursor: Option<String>,
-}
-
-#[derive(Deserialize, Serialize, ts_rs::TS)]
-pub(crate) struct IssueSummary {
-    pub issue_id: String,
-    pub number: i64,
-    pub title: String,
-    pub version: i64,
-    pub workflow_revision: u32,
-    pub workflow_state: Option<String>,
+impl From<ListArgs> for IssueList {
+    fn from(a: ListArgs) -> Self {
+        Self {
+            claimed: a.claimed,
+            number: a.number,
+            search: a.search,
+            state: a.state,
+            workflow_revision: a.workflow_revision,
+            limit: a.limit,
+            cursor: a.cursor,
+        }
+    }
 }
 
 impl Options {
@@ -63,17 +59,22 @@ impl Options {
         anyhow::ensure!(!self.query.claimed, "--claimed requires a run key");
         let selected = project.resolve_owner_project(selector)?;
         let path = project.owner_collection_path(Some(&selected))?;
-        let bytes = client::request(project.api.get(&path, project.owner_key).query(&self.query))?;
-        self.display(&bytes, Some(&selected))
+        let bytes = client::request(
+            project
+                .api
+                .get(&path, project.owner_key)
+                .query(&IssueList::from(self.query)),
+        )?;
+        Self::display(self.json, &bytes, Some(&selected))
     }
 
     pub(crate) fn run_for_agent(self, request: reqwest::blocking::RequestBuilder) -> Result<()> {
-        let bytes = client::request(request.query(&self.query))?;
-        self.display(&bytes, None)
+        let bytes = client::request(request.query(&IssueList::from(self.query)))?;
+        Self::display(self.json, &bytes, None)
     }
 
-    fn display(&self, bytes: &[u8], project: Option<&str>) -> Result<()> {
-        if self.json {
+    fn display(json: bool, bytes: &[u8], project: Option<&str>) -> Result<()> {
+        if json {
             return crate::print_json(bytes);
         }
 

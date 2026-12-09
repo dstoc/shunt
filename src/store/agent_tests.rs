@@ -130,7 +130,7 @@ fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Re
         Ok(AppendComment {
             body,
             base_version: None,
-            blind: true,
+            blind: Some(true),
             request_id: Uuid::new_v4(),
         })
     };
@@ -2699,7 +2699,7 @@ fn pause_first_archive_checks_all_run_phases_and_exact_stop() -> anyhow::Result<
         Ok(AppendComment {
             request_id,
             base_version: None,
-            blind: true,
+            blind: Some(true),
             body: "fixture comment".into(),
         })
     };
@@ -3595,7 +3595,7 @@ fn run_issue_watch_filters_peer_claim_and_consent_and_binds_cursor_to_execution(
         Ok(crate::issue_comments::AppendComment {
             body: "original private body".into(),
             base_version: Some(version),
-            blind: false,
+            blind: Some(false),
             request_id: Uuid::new_v4(),
         }),
     )?;
