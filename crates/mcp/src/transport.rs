@@ -4,7 +4,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -33,7 +33,7 @@ pub(super) fn router(addr: SocketAddr, api: Api, events: Arc<Events>) -> Router 
     };
     Router::new()
         .route("/mcp", post(handle))
-        .layer(DefaultBodyLimit::max(32 * 1024))
+        .layer(DefaultBodyLimit::max(api::config::MAX_FRAME))
         .layer(middleware::from_fn_with_state(s.clone(), guard))
         .with_state(s)
 }
@@ -68,11 +68,7 @@ fn single_header(h: &HeaderMap, k: &str, matches: impl FnOnce(&str) -> bool) -> 
         .is_some_and(matches)
         && values.next().is_none()
 }
-async fn handle(
-    State(s): State<Service>,
-    headers: HeaderMap,
-    body: Result<Json<Value>, JsonRejection>,
-) -> Response {
+async fn handle(State(s): State<Service>, headers: HeaderMap, request: Request) -> Response {
     if !headers
         .get_all(header::ACCEPT)
         .iter()
@@ -82,7 +78,25 @@ async fn handle(
     {
         return StatusCode::NOT_ACCEPTABLE.into_response();
     }
-    let frame=match body{Ok(Json(v))=>v,Err(e)=>return (e.status(),Json(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Expected a JSON request"}}))).into_response()};
+    // Determine the actual envelope size, including for chunked bodies, while
+    // retaining Axum's JSON MIME and parse error handling.
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, api::config::MAX_FRAME).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let size = bytes.len();
+    let frame=match Json::<Value>::from_request(Request::from_parts(parts, axum::body::Body::from(bytes)), &s).await {Ok(Json(v))=>v,Err(e)=>return (e.status(),Json(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Expected a JSON request"}}))).into_response()};
+    let limit = if frame["method"] == "tools/call" {
+        frame["params"]["name"]
+            .as_str()
+            .and_then(api::config::large_frame_limit)
+    } else {
+        None
+    }
+    .unwrap_or(32 * 1024);
+    if size > limit {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
     if frame["jsonrpc"] != "2.0" || !frame.is_object() {
         return rpc_error(Value::Null, -32600, "Invalid JSON-RPC request");
     }
@@ -139,7 +153,8 @@ async fn handle(
                     | "list_routed_issues"
                     | "list_routed_issue_actions"
                     | "take_routed_issue_action"
-            ) {
+            ) && !api::config::recognized(name)
+            {
                 return rpc_error(id.clone(), -32602, "Unknown tool");
             }
             match s
