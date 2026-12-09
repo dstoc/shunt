@@ -7,9 +7,19 @@ runner slots. Keep the registry and instance stores together in a private
 directory on a reliable local filesystem.
 
 Follow [Quickstart](quickstart.md) to start a deployment. Reuse its server seed and deployment directory when you restart
-it. The server accepts HTTP on loopback. `/healthz` checks liveness; `/readyz`
-checks that the registry and all instance stores are readable. A dispatch hold
-doesn't make the server unready.
+it. The server listens on `127.0.0.1:3000` by default. `/healthz` checks liveness;
+`/readyz` checks that the registry and all instance stores are readable. A
+dispatch hold doesn't make the server unready.
+
+For HTTP over a private Tailnet, pass `--listen <tailscale-ip>:3000` to
+`shunt serve` on the host or VM that owns that IP. On the client, set
+`SHUNT_SERVER=http://<tailscale-ip>:3000` or use its MagicDNS name.
+Only use remote HTTP when the whole path is protected. HTTP carries the bearer
+key without TLS, including on any separate forwarding hop outside the Tailnet.
+
+For HTTPS, keep Shunt on loopback and run a TLS reverse proxy in front of it.
+Set `SHUNT_SERVER` to the proxy's HTTPS origin. The CLI verifies its
+certificate against trusted roots. Shunt itself still serves HTTP.
 
 Run the local maintenance commands from the directory containing
 `server.seed` and `deployment`. If you followed the quickstart in this

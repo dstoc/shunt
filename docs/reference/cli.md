@@ -41,7 +41,7 @@ In an agent run, the temporary run key already identifies the run's instance and
 
 | Variable | Used by | Purpose |
 | --- | --- | --- |
-| `SHUNT_SERVER` | CLI, runner | Loopback HTTP origin of the Shunt server (for example, `http://127.0.0.1:3000`). |
+| `SHUNT_SERVER` | CLI, runner | HTTP or HTTPS origin of the Shunt server. Defaults to `http://127.0.0.1:3000`. Omit paths, queries, fragments, and credentials. |
 | `SHUNT_API_KEY` | CLI, runner, executor | Typed bearer credential (direct-user, integration, runner, or agent run key). |
 | `SHUNT_API_KEY_FILE` | CLI, runner, executor | Read the bearer credential from this file instead of `SHUNT_API_KEY`. |
 | `SHUNT_INSTANCE` | CLI | Default instance ID (overridden by `--instance`). |

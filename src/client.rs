@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TrySendError, sync_channel};
@@ -95,17 +94,14 @@ impl Api {
 pub(crate) fn canonical_origin(endpoint: &str) -> Result<String> {
     let url = Url::parse(endpoint)?;
     ensure!(
-        url.scheme() == "http"
-            && url.host_str().is_some_and(|h| h
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback()))
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
             && url.username().is_empty()
             && url.password().is_none()
             && url.path() == "/"
             && url.query().is_none()
             && url.fragment().is_none(),
-        "expected a loopback HTTP origin"
+        "expected an HTTP or HTTPS origin"
     );
     Ok(url.origin().ascii_serialization())
 }

@@ -31,7 +31,7 @@ struct KeySetting {
 impl Options {
     pub(crate) fn run(self, endpoint: &str, source: &'static str) -> Result<()> {
         let origin = crate::client::canonical_origin(endpoint).map_err(|_| {
-            anyhow!("invalid API origin from {source}. Expected a loopback HTTP origin.")
+            anyhow!("invalid API origin from {source}. Expected an HTTP or HTTPS origin.")
         })?;
         let report = ConfigReport {
             server: Server { origin, source },
