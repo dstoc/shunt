@@ -1,4 +1,5 @@
 use super::{MAX_ATTEMPTS, MAX_SUBSCRIPTIONS, ROTATION_MS};
+use crate::api::feed::{ChangeKind, Occurrence};
 use anyhow::{Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
@@ -22,6 +23,7 @@ pub(super) struct Store {
 pub(super) struct Delivery {
     pub subscription: String,
     pub issue: Option<Uuid>,
+    pub change: Option<DeliveryChange>,
     pub project: String,
     pub url: String,
     pub current: Vec<u8>,
@@ -31,6 +33,11 @@ pub(super) struct Delivery {
     pub event_id: String,
     pub body: Vec<u8>,
     pub attempts: u32,
+}
+
+pub(super) struct DeliveryChange {
+    pub after: String,
+    pub kind: ChangeKind,
 }
 
 impl Store {
@@ -109,14 +116,19 @@ impl Store {
             matches,
             "event store is bound to a different connection; use a new private state file"
         );
-        // Additive tables: existing synthetic subscriptions and their retry IDs are untouched.
+        // Additive tables: existing subscriptions, checkpoints, and retry IDs are untouched.
+        // The historical routed_feed/outbox tables also schedule one-issue changes.
         tx.execute_batch("CREATE TABLE IF NOT EXISTS routed_feed(subscription TEXT PRIMARY KEY REFERENCES subscription(id) ON DELETE CASCADE,
             cursor TEXT NOT NULL, generation TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS routed_outbox(event_id TEXT PRIMARY KEY,
             subscription TEXT NOT NULL REFERENCES routed_feed(subscription) ON DELETE CASCADE,
             issue TEXT NOT NULL,body BLOB NOT NULL,due INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,
             status TEXT NOT NULL DEFAULT 'pending');
-            CREATE INDEX IF NOT EXISTS routed_jobs ON routed_outbox(subscription);")?;
+            CREATE INDEX IF NOT EXISTS routed_jobs ON routed_outbox(subscription);
+            CREATE TABLE IF NOT EXISTS change_feed(subscription TEXT PRIMARY KEY REFERENCES routed_feed(subscription) ON DELETE CASCADE,
+            issue TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS change_outbox(event_id TEXT PRIMARY KEY REFERENCES routed_outbox(event_id) ON DELETE CASCADE,
+            after TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('created','updated')));")?;
         tx.commit()?;
         Ok(Self {
             db,
@@ -172,6 +184,7 @@ impl Store {
             expiration,
             verified_at,
             opening_cursor,
+            issue,
         } = activation;
         let tx = self.db.transaction()?;
         let count = tx.execute(
@@ -199,6 +212,12 @@ impl Store {
                     "INSERT INTO routed_feed(subscription,cursor,generation) VALUES(?1,?2,?3)",
                     params![id, cursor, Uuid::new_v4().to_string()],
                 )?;
+                if let Some(issue) = issue {
+                    tx.execute(
+                        "INSERT INTO change_feed(subscription,issue) VALUES(?1,?2)",
+                        params![id, issue.to_string()],
+                    )?;
+                }
             } else {
                 let (event_id, body) =
                     envelope(super::EVENT, serde_json::json!({"project":project}), now)?;
@@ -213,12 +232,24 @@ impl Store {
     }
 
     pub fn next(&self, now: i64) -> Result<Option<Delivery>> {
-        Ok(self.db.query_row("SELECT s.id,s.project,s.url,s.current_key,s.previous_key,s.previous_until,s.expires,o.event_id,o.body,o.attempts,o.issue FROM (
+        Ok(self.db.query_row("SELECT s.id,s.project,s.url,s.current_key,s.previous_key,s.previous_until,s.expires,o.event_id,o.body,o.attempts,o.issue,c.after,c.kind FROM (
             SELECT subscription,event_id,body,due,attempts,status,NULL AS issue FROM outbox
             UNION ALL SELECT subscription,event_id,body,due,attempts,status,issue FROM routed_outbox
-            ) o JOIN subscription s ON s.id=o.subscription
+            ) o JOIN subscription s ON s.id=o.subscription LEFT JOIN change_outbox c ON c.event_id=o.event_id
             WHERE o.status='pending' AND o.due<=?1 AND s.expires>?1 AND o.attempts<?2 ORDER BY o.due,s.id,o.event_id LIMIT 1",params![now,MAX_ATTEMPTS],
-            |r| Ok(Delivery {subscription:r.get(0)?,project:r.get(1)?,url:r.get(2)?,current:r.get(3)?,previous:r.get(4)?,previous_until:r.get(5)?,expires:r.get(6)?,event_id:r.get(7)?,body:r.get(8)?,attempts:r.get(9)?,issue:r.get::<_,Option<String>>(10)?.map(|s|Uuid::parse_str(&s)).transpose().map_err(|e|rusqlite::Error::FromSqlConversionFailure(10,rusqlite::types::Type::Text,Box::new(e)))?})).optional()?)
+            |r| Ok(Delivery {
+                subscription:r.get(0)?,project:r.get(1)?,url:r.get(2)?,current:r.get(3)?,previous:r.get(4)?,previous_until:r.get(5)?,
+                expires:r.get(6)?,event_id:r.get(7)?,body:r.get(8)?,attempts:r.get(9)?,
+                issue:row_issue(r,10)?,
+                change:r.get::<_,Option<String>>(11)?.map(|after| -> rusqlite::Result<_> {
+                    let kind = match r.get_ref(12)?.as_str()? {
+                        "created" => ChangeKind::Created,
+                        "updated" => ChangeKind::Updated,
+                        _ => return Err(rusqlite::Error::InvalidQuery),
+                    };
+                    Ok(DeliveryChange { after, kind })
+                }).transpose()?,
+            })).optional()?)
     }
 
     // Charge an attempt *before* network I/O. If the process stops after a
@@ -251,10 +282,10 @@ impl Store {
         Ok(())
     }
     pub fn next_feed(&mut self, now: i64) -> Result<Option<Feed>> {
-        let next=self.db.query_row("SELECT f.subscription,s.project,f.cursor,f.generation FROM routed_feed f JOIN subscription s ON s.id=f.subscription
+        let next=self.db.query_row("SELECT f.subscription,s.project,f.cursor,f.generation,c.issue FROM routed_feed f JOIN subscription s ON s.id=f.subscription LEFT JOIN change_feed c ON c.subscription=f.subscription
             WHERE s.expires>?1 AND NOT EXISTS (SELECT 1 FROM routed_outbox o WHERE o.subscription=f.subscription AND o.status='pending')
             ORDER BY (f.subscription<=?2),f.subscription LIMIT 1",params![now,self.last_feed],
-            |r|Ok(Feed{id:r.get(0)?,project:r.get(1)?,cursor:r.get(2)?,generation:r.get(3)?})).optional()?;
+            |r|Ok(Feed{id:r.get(0)?,project:r.get(1)?,cursor:r.get(2)?,generation:r.get(3)?,issue:row_issue(r,4)?})).optional()?;
         if let Some(f) = &next {
             self.last_feed.clone_from(&f.id);
         }
@@ -262,16 +293,42 @@ impl Store {
     }
     // Compare both the previous cursor and activation generation. A verified
     // refresh can keep the same cursor but supersedes pre-refresh source reads.
-    pub fn accept(&mut self, f: &Feed, cursor: &str, entries: &[Uuid], now: i64) -> Result<()> {
+    pub fn accept(
+        &mut self,
+        f: &Feed,
+        cursor: &str,
+        events: &[Occurrence],
+        now: i64,
+    ) -> Result<()> {
         ensure!(
-            entries.len() <= crate::api::feed::PAGE_LIMIT,
-            "oversized routed page"
+            events.len()
+                <= if f.issue.is_some() {
+                    1
+                } else {
+                    crate::api::feed::PAGE_LIMIT
+                },
+            "oversized issue event frame"
         );
         let tx = self.db.transaction()?;
         if tx.execute("UPDATE routed_feed SET cursor=?4 WHERE subscription=?1 AND cursor=?2 AND generation=?3 AND EXISTS (SELECT 1 FROM subscription WHERE id=?1 AND expires>?5)",params![f.id,f.cursor,f.generation,cursor,now])?==1 {
-            for issue in entries {
-                let (id,body)=envelope(super::ROUTED,serde_json::json!({"project":f.project,"issue":issue}),now)?;
+            for occurrence in events {
+                let (issue, kind, name, data) = match occurrence {
+                    Occurrence::Routed(issue) if f.issue.is_none() => {
+                        (issue,None,super::ROUTED,serde_json::json!({"project":f.project,"issue":issue}))
+                    }
+                    Occurrence::Changed { issue, kind } if f.issue == Some(*issue) => {
+                        (issue,Some(kind),super::CHANGED,serde_json::json!({"project":f.project,"issue":issue,"kind":kind}))
+                    }
+                    _ => bail!("unexpected issue event occurrence"),
+                };
+                let (id,body)=envelope(name,data,now)?;
                 tx.execute("INSERT INTO routed_outbox(subscription,issue,event_id,body,due) VALUES(?1,?2,?3,?4,?5)",params![f.id,issue.to_string(),id,body,now])?;
+                if let Some(kind) = kind {
+                    tx.execute(
+                        "INSERT INTO change_outbox(event_id,after,kind) VALUES(?1,?2,?3)",
+                        params![id, f.cursor, kind.label()],
+                    )?;
+                }
             }
         }
         tx.commit()?;
@@ -301,6 +358,7 @@ pub(super) struct Activation<'a> {
     pub expiration: i64,
     pub verified_at: i64,
     pub opening_cursor: Option<&'a str>,
+    pub issue: Option<Uuid>,
 }
 
 impl Delivery {
@@ -317,6 +375,21 @@ pub(super) struct Feed {
     pub project: String,
     pub cursor: String,
     generation: String,
+    pub issue: Option<Uuid>,
+}
+
+fn row_issue(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<Uuid>> {
+    row.get::<_, Option<String>>(column)?
+        .map(|s| {
+            Uuid::parse_str(&s).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    column,
+                    rusqlite::types::Type::Text,
+                    Box::new(err),
+                )
+            })
+        })
+        .transpose()
 }
 
 fn envelope(name: &str, data: serde_json::Value, now: i64) -> Result<(String, Vec<u8>)> {

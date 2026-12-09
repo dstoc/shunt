@@ -2,17 +2,40 @@
 use super::{Api, sse};
 use anyhow::{Result, bail, ensure};
 use reqwest::{Method, header::ACCEPT};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use uuid::Uuid;
 
 pub(crate) const PAGE_LIMIT: usize = 64;
 pub(crate) enum Read {
-    Frame { cursor: String, entered: Vec<Uuid> },
+    Frame {
+        cursor: String,
+        events: Vec<Occurrence>,
+    },
     Denied,
     Reset,
     Idle,
 }
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Occurrence {
+    Routed(Uuid),
+    Changed { issue: Uuid, kind: ChangeKind },
+}
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ChangeKind {
+    Created,
+    Updated,
+}
+impl ChangeKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Updated => "updated",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Source {
@@ -35,9 +58,76 @@ enum Membership {
     Updated,
     Exited,
 }
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ChangesSource {
+    Opened,
+    Change { event: IssueChange },
+}
+#[derive(Deserialize)]
+struct IssueChange {
+    issue_id: Uuid,
+    kind: ChangeKind,
+}
+
+enum SourceRead {
+    Frame(sse::Frame),
+    Interrupted(Read),
+}
+
 impl Api {
     pub(crate) async fn routed_frame(&self, project: &str, cursor: Option<&str>) -> Result<Read> {
         let url = format!("{}/activity", self.project(project)?);
+        let frame = match self.source_frame(url, cursor).await? {
+            SourceRead::Frame(frame) => frame,
+            SourceRead::Interrupted(read) => return Ok(read),
+        };
+        let id = checkpoint(frame.id)?;
+        let events = match (cursor, serde_json::from_slice::<Source>(&frame.data)?) {
+            (None, Source::Snapshot { issues }) => {
+                drop(issues);
+                Vec::new()
+            }
+            (Some(_), Source::Page { events }) => {
+                ensure!(events.len() <= PAGE_LIMIT, "oversized Shunt page");
+                events
+                    .into_iter()
+                    .filter(|e| matches!(e.membership, Membership::Entered))
+                    .map(|e| Occurrence::Routed(e.issue_id))
+                    .collect()
+            }
+            _ => bail!("unexpected Shunt source frame"),
+        };
+        Ok(Read::Frame { cursor: id, events })
+    }
+    pub(crate) async fn changes_frame(
+        &self,
+        project: &str,
+        issue: Uuid,
+        cursor: Option<&str>,
+    ) -> Result<Read> {
+        let url = format!("{}/changes", self.issue(project, &issue.to_string())?);
+        let frame = match self.source_frame(url, cursor).await? {
+            SourceRead::Frame(frame) => frame,
+            SourceRead::Interrupted(read) => return Ok(read),
+        };
+        let id = checkpoint(frame.id)?;
+        let events = match (
+            cursor,
+            serde_json::from_slice::<ChangesSource>(&frame.data)?,
+        ) {
+            (None, ChangesSource::Opened) => vec![],
+            (Some(_), ChangesSource::Change { event }) if event.issue_id == issue => {
+                vec![Occurrence::Changed {
+                    issue,
+                    kind: event.kind,
+                }]
+            }
+            _ => bail!("unexpected Shunt issue change frame"),
+        };
+        Ok(Read::Frame { cursor: id, events })
+    }
+    async fn source_frame(&self, url: String, cursor: Option<&str>) -> Result<SourceRead> {
         let mut request = self
             .request(Method::GET, url)
             .header(ACCEPT, "text/event-stream");
@@ -50,8 +140,8 @@ impl Api {
             .map_err(|_| anyhow::anyhow!("Shunt feed unavailable"))?;
         match response.status().as_u16() {
             200 => {}
-            401 | 403 | 404 => return Ok(Read::Denied),
-            422 if cursor.is_some() => return Ok(Read::Reset),
+            401 | 403 | 404 => return Ok(SourceRead::Interrupted(Read::Denied)),
+            422 if cursor.is_some() => return Ok(SourceRead::Interrupted(Read::Reset)),
             _ => bail!("Shunt rejected the source read"),
         }
         let read = sse::first_frame(response);
@@ -59,31 +149,12 @@ impl Api {
             // The resumed stream can stay idle forever. Yield to other subscriptions.
             match tokio::time::timeout(Duration::from_secs(2), read).await {
                 Ok(r) => r?,
-                Err(_) => return Ok(Read::Idle),
+                Err(_) => return Ok(SourceRead::Interrupted(Read::Idle)),
             }
         } else {
             read.await?
         };
-        let id = checkpoint(frame.id)?;
-        let entered = match (cursor, serde_json::from_slice::<Source>(&frame.data)?) {
-            (None, Source::Snapshot { issues }) => {
-                drop(issues);
-                Vec::new()
-            }
-            (Some(_), Source::Page { events }) => {
-                ensure!(events.len() <= PAGE_LIMIT, "oversized Shunt page");
-                events
-                    .into_iter()
-                    .filter(|e| matches!(e.membership, Membership::Entered))
-                    .map(|e| e.issue_id)
-                    .collect()
-            }
-            _ => bail!("unexpected Shunt source frame"),
-        };
-        Ok(Read::Frame {
-            cursor: id,
-            entered,
-        })
+        Ok(SourceRead::Frame(frame))
     }
     pub(crate) async fn still_routed(&self, project: &str, id: Uuid) -> Result<bool> {
         // The integration issue stream proves current route membership without
