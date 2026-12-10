@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.7](https://github.com/dstoc/shunt/compare/v0.4.6...v0.4.7) (2026-12-10)
+
+
+### Features
+
+* consolidate integration issue editing permissions ([#366](https://github.com/dstoc/shunt/issues/366)) ([8b5a091](https://github.com/dstoc/shunt/commit/8b5a091f758f771e5d246df347f0b1cb05283f95))
+* default ordinary CLI results to JSON ([#370](https://github.com/dstoc/shunt/issues/370)) ([fb28d1e](https://github.com/dstoc/shunt/commit/fb28d1e12fec57d2a1da0c82561ed852bf0db2cf))
+* filter issue lists and resolve workflow selectors ([#373](https://github.com/dstoc/shunt/issues/373)) ([eb35301](https://github.com/dstoc/shunt/commit/eb3530155071e3d38f166097c13542ff29bd193d))
+* let integrations choose an issue workflow ([#367](https://github.com/dstoc/shunt/issues/367)) ([c22d0f0](https://github.com/dstoc/shunt/commit/c22d0f01ec0f33defa597af0c584200de58ad734))
+* list integration identities in an instance ([#368](https://github.com/dstoc/shunt/issues/368)) ([65428c5](https://github.com/dstoc/shunt/commit/65428c56746e099ddc30e53d162967bdc76395f4))
+* return workflow names and issue status ([#371](https://github.com/dstoc/shunt/issues/371)) ([fb7e617](https://github.com/dstoc/shunt/commit/fb7e6170c5e1b63facb49667a5377417f1393358))
+
 ## [0.4.6](https://github.com/dstoc/shunt/compare/v0.4.5...v0.4.6) (2026-12-10)
 
 
