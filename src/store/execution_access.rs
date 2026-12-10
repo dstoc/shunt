@@ -613,8 +613,13 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
 
 fn verify_external_creation(db: &Connection) -> anyhow::Result<()> {
     let valid: bool = db.query_row(
-        "SELECT NOT EXISTS (
-             SELECT 1 FROM issues i
+        "WITH integration_creates AS (
+             SELECT id,workflow_state,create_integration,project_id,initial_runner_user,
+                    CASE WHEN json_valid(initial_links) THEN initial_links ELSE 'null' END AS intent
+             FROM issues WHERE create_integration IS NOT NULL
+         )
+         SELECT NOT EXISTS (
+             SELECT 1 FROM integration_creates i
              LEFT JOIN external_issue_create_audit audit ON audit.issue_id=i.id
              LEFT JOIN activity a ON a.sequence=audit.sequence
              LEFT JOIN integration_key actor ON actor.id=i.create_integration
@@ -623,7 +628,8 @@ fn verify_external_creation(db: &Connection) -> anyhow::Result<()> {
              LEFT JOIN workflow_states initial_state
                ON (initial_state.revision,initial_state.id)=(a.definition_revision,a.workflow_state)
              LEFT JOIN workflow_definitions graph ON graph.revision=a.definition_revision
-             WHERE i.create_integration IS NOT NULL AND (
+             LEFT JOIN workflow_heads head ON head.id=graph.workflow_id
+             WHERE (
                i.workflow_state IS NULL
                OR EXISTS (SELECT 1 FROM proposals p WHERE p.child=i.id)
                OR EXISTS (SELECT 1 FROM activity origin
@@ -632,14 +638,24 @@ fn verify_external_creation(db: &Connection) -> anyhow::Result<()> {
                OR a.run_id IS NOT NULL OR a.claim_id IS NOT NULL OR a.route_actor IS NOT NULL
                OR a.actor IS NOT ('external:'||actor.actor)
                OR a.workflow_state IS NOT graph.initial OR initial_state.kind IS NULL
-               OR graph.workflow_id IS NOT (
-                   SELECT selected.workflow_id FROM activity setting
-                   JOIN workflow_definitions selected ON selected.revision=setting.definition_revision
-                   WHERE setting.project_id=i.project_id
-                     AND setting.project_default_workflow_revision IS NOT NULL
-                     AND setting.sequence<a.sequence
-                   ORDER BY setting.sequence DESC LIMIT 1
-               )
+               OR head.id IS NULL OR head.retired_sequence<=a.sequence
+               OR json_type(i.intent) IS NOT 'array'
+               OR json_array_length(i.intent) NOT IN (3,4)
+               OR json_type(i.intent,'$[0]') IS NOT 'array'
+               OR json_type(i.intent,'$[1]') IS NOT 'array'
+               OR coalesce(json_type(i.intent,'$[2]'),'missing') NOT IN ('null','text')
+               OR graph.workflow_id IS NOT CASE
+                   WHEN json_type(i.intent,'$[3]')='text' THEN json_extract(i.intent,'$[3]')
+                   WHEN json_array_length(i.intent)=3 OR json_type(i.intent,'$[3]')='null' THEN (
+                       SELECT selected.workflow_id FROM activity setting
+                       JOIN workflow_definitions selected ON selected.revision=setting.definition_revision
+                       WHERE setting.project_id=i.project_id
+                         AND setting.project_default_workflow_revision IS NOT NULL
+                         AND setting.sequence<a.sequence
+                       ORDER BY setting.sequence DESC LIMIT 1
+                   )
+                   ELSE NULL
+               END
                OR graph.revision IS NOT (
                    SELECT published.revision FROM activity publication
                    JOIN workflow_definitions published ON published.revision=publication.definition_revision
