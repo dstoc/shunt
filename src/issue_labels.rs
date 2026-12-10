@@ -26,9 +26,9 @@ pub(crate) struct Edit {
     issue: IssueReference,
     /// Exact label name.
     label: String,
-    /// Observed issue version.
+    /// Apply only if the issue is still at this version. Omit to use the current version.
     #[arg(long)]
-    base_version: i64,
+    base_version: Option<i64>,
 }
 
 #[derive(Debug, Serialize, ts_rs::TS)]

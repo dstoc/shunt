@@ -241,10 +241,10 @@ For `--blocked-by`, `--blocks`, and `--duplicate-of`, a bare number refers to th
 Read the current issue version with `issue show`. Use the direct user key to replace the title at that version. The description is unchanged.
 
 ```sh
-SHUNT_SERVER="$url" SHUNT_PROJECT=work/default "$bin" issue edit "$id" --task 'Review the updated checklist' --base-version "$version"
+SHUNT_SERVER="$url" SHUNT_PROJECT=work/default "$bin" issue edit "$id" --title 'Review the updated checklist' --base-version "$version"
 ```
 
-The HTTP equivalent is `PATCH /v1/projects/{project}/issues/{issue}` with a project ID and issue UUID or number. It takes JSON fields `task` and `base_version`. Success returns HTTP 204, advances the issue version, and records `issue_edited`. If the version changed, the server returns HTTP 409. After a conflict or lost response, use the same selected `issue show` or the corresponding project-qualified GET to inspect the current title and version before deciding whether to edit again. An edit invalidates a previously observed candidate. Read the queue again before claiming the issue.
+The HTTP equivalent is `PATCH /v1/projects/{project}/issues/{issue}` with a project ID and issue UUID or number. It takes `task` (title), `description`, or both. An omitted field stays unchanged, and an empty description clears it. The optional `base_version` guards the edit against stale observations. Success returns HTTP 204, advances the issue version, and records `issue_edited`. If the version changed, the server returns HTTP 409. After a conflict or lost response, use the same selected `issue show` or the corresponding project-qualified GET to inspect the current title and version before deciding whether to edit again. An edit invalidates a previously observed candidate. Read the queue again before claiming the issue.
 
 ## Add, read, and edit issue comments
 
@@ -259,9 +259,9 @@ Use `INSTANCE/PROJECT/NUMBER` for either command, or set `SHUNT_PROJECT` and pas
 
 Use `--body -` to read a comment from a file redirection, pipe, or heredoc. For example, replace the text argument above with `--body - < note.txt`. Standard input must be noninteractive UTF-8 and at most 4096 bytes. It must contain nonblank text and no NUL bytes. The command preserves whitespace, including a final newline. Use `--body=-text` for an argument beginning with a dash. An argument such as `--body '@note.txt'` posts the literal text.
 
-Use `--blind` for an observation that does not depend on the issue version you saw. Every successful new append advances the issue version and records `comment_added`. The comment body is available through the owner’s comment read. Activity carries the change and its metadata.
+Omit `--base-version` for an observation that does not depend on the issue version you saw. Every successful new append advances the issue version and records `comment_added`. The comment body is available through the owner’s comment read. Activity carries the change and its metadata.
 
-The HTTP equivalent is `POST /v1/projects/{project}/issues/{id}/comments` with `body`, `request_id`, and either `base_version` or `blind: true`. The body can contain up to 4096 UTF-8 bytes. After a lost response, retry with the same issue, request ID, body, and version or blind mode. An exact retry returns the original version and activity sequence. A stale new write or a changed request with the same ID returns HTTP 409.
+The HTTP equivalent is `POST /v1/projects/{project}/issues/{id}/comments` with `body`, `request_id`, and optional `base_version`. The body can contain up to 4096 UTF-8 bytes. After a lost response, retry with the same issue, request ID, body, and version (or omit it again). An exact retry returns the original version and activity sequence. A stale new write or a changed request with the same ID returns HTTP 409.
 
 `GET /v1/projects/{project}/issues/{id}/comments` returns up to 32 comments in ascending issue version order. To continue, pass `next_after` as `--after` or the HTTP query parameter `after`. A null value means the page reached the current end. A restored server retains existing comments and allows owner comments while dispatch is held.
 

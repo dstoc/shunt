@@ -621,7 +621,6 @@ fn named_keys_rotate_and_revoke_without_changing_member_attribution() {
             "issue",
             "comment",
             issue["issue_id"].as_str().unwrap(),
-            "--blind",
             "--body",
             "Same member, new key",
         ],

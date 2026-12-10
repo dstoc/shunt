@@ -344,7 +344,9 @@ enum Issue {
         #[command(flatten)]
         page: issue_comments::ListCommentHistory,
     },
-    /// Change an issue title.
+    /// Change an issue title, description, or both.
+    ///
+    /// Supply --title, --description, or both. Other fields stay unchanged.
     Edit {
         /// Issue UUID, instance/project/number, or number in scope.
         id: IssueReference,
@@ -1119,7 +1121,7 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
                     let path = project.owner_show_path(&id, cli.project.as_deref())?;
                     client::request(
                         api.request(reqwest::Method::PATCH, &path, &key)
-                            .json(&issue_edit::EditIssue::from(edit)),
+                            .json(&edit.resolve()?),
                     )
                     .context(
                         "edit failed. Inspect the same project-qualified issue before retrying",

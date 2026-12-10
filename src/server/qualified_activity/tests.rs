@@ -155,8 +155,9 @@ async fn edit(app: &App, project: &'static str, issue: Uuid) {
                 project,
                 issue,
                 Ok(crate::issue_edit::EditIssue {
-                    base_version: 1,
-                    task: "route changed".into(),
+                    base_version: Some(1),
+                    task: Some("route changed".into()),
+                    description: None,
                 }),
             )
         })

@@ -55,6 +55,10 @@ impl Editor {
         })
     }
 
+    pub(super) fn is_integration(&self) -> bool {
+        self.external.is_some()
+    }
+
     pub(super) fn record(&self, tx: &Transaction<'_>, issue: &str, kind: &str) -> Result<i64> {
         let credential = self
             .external

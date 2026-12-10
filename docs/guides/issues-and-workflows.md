@@ -36,16 +36,17 @@ Use `issue park ISSUE --base-version VERSION` to prevent pickup, and `issue resu
 Create a second issue to try the relation commands. Use the `version` returned by `issue label list` for the label write.
 
 ```sh
-shunt issue comment 1 --body 'Checklist drafted.' --blind
+shunt issue comment 1 --body 'Checklist drafted.'
 shunt issue comments 1
 shunt issue label list 1
 shunt issue label add 1 manual-check --base-version "$version"
+shunt issue edit 1 --title 'New title' --description - < description.md
 shunt issue block 1 2
 shunt issue unblock 1 2
 shunt issue duplicate add 2 1
 ```
 
-Use `--body -` to read a comment from stdin. Use `--base-version VERSION` instead of `--blind` if the comment depends on the issue you just read. Members can edit their own comments with `issue comment-edit ISSUE COMMENT --base-revision REVISION --body TEXT`. Take the original `issue_version` as the comment ID and the current `revision` from `issue comments`. Use `issue comment-history ISSUE COMMENT` to read the retained revisions. Use `issue edit ISSUE --task TITLE --base-version VERSION` to change an issue title without changing its description.
+Use `--body -` to read a comment from stdin. For comment append, label changes, and issue edit, pass `--base-version VERSION` if the write depends on the issue you just read. Omit it to apply the write to the current version. Members can edit their own comments with `issue comment-edit ISSUE COMMENT --base-revision REVISION --body TEXT`. Take the original `issue_version` as the comment ID and the current `revision` from `issue comments`. Use `issue comment-history ISSUE COMMENT` to read the retained revisions. For `issue edit`, pass `--title`, `--description`, or both. Omitted fields stay unchanged. Members can use `--description -` to read Markdown from stdin and `--description ''` to clear it.
 
 Labels are exact, case-sensitive names. Use the version from `issue label list` when adding or removing one. A label can change the published route if the instance policy reads it; it does not end a live claim.
 

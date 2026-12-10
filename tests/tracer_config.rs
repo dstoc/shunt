@@ -776,10 +776,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
 
     for (args, method) in [
         (&["issue", "comments", "42"][..], Method::GET),
-        (
-            &["issue", "comment", "42", "--blind", "--body", "note"],
-            Method::POST,
-        ),
+        (&["issue", "comment", "42", "--body", "note"], Method::POST),
     ] {
         let mut comment = owner();
         comment.env("SHUNT_PROJECT", "lab/ops-7").args(args);
@@ -796,14 +793,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
             "/v1/projects/auto/issues/42/comments",
         ),
         (
-            &[
-                "issue",
-                "comment",
-                "lab/ops-7/42",
-                "--blind",
-                "--body",
-                "note",
-            ][..],
+            &["issue", "comment", "lab/ops-7/42", "--body", "note"][..],
             Method::POST,
             "/v1/projects/ops-7/issues/42/comments",
         ),
@@ -1127,10 +1117,10 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         "issue",
         "edit",
         reference,
-        "--task",
+        "--title",
         "edited",
-        "--base-version",
-        "1",
+        "--description",
+        "updated description",
     ]);
     assert!(bounded_output(edit).await.status.success());
     expect(&[(Method::PATCH, "/instances/lab/v1/projects/ops-7/issues/42")]);
@@ -3625,26 +3615,18 @@ async fn integration_comment_makes_one_qualified_request() {
         assert_eq!(bearer, format!("Bearer {KEY}"));
         assert_eq!(
             body,
-            json!({"base_version":2,"blind":false,"request_id":REQUEST,"body":"CI queued"})
+            json!({"base_version":2,"request_id":REQUEST,"body":"CI queued"})
         );
         assert!(seen.try_recv().is_err(), "comment made an extra request");
     }
     for args in [
-        &[
-            "issue",
-            "comment",
-            "42",
-            "--blind",
-            "--body",
-            "missing scope",
-        ][..],
+        &["issue", "comment", "42", "--body", "missing scope"][..],
         &[
             "--project",
             "work/peer",
             "issue",
             "comment",
             "work/ops/42",
-            "--blind",
             "--body",
             "mismatched scope",
         ],
@@ -5222,7 +5204,7 @@ async fn remaining_online_commands_make_one_request() {
                 "issue",
                 "edit",
                 "42",
-                "--task",
+                "--title",
                 "New",
                 "--base-version",
                 "7",
@@ -5234,15 +5216,7 @@ async fn remaining_online_commands_make_one_request() {
             INTEGRATION,
             None,
             Some("work/ops"),
-            vec![
-                "issue",
-                "label",
-                "add",
-                "42",
-                "needs-check",
-                "--base-version",
-                "7",
-            ],
+            vec!["issue", "label", "add", "42", "needs-check"],
             Method::PATCH,
             "/instances/work/v1/projects/ops/issues/42/labels".into(),
         ),
@@ -5386,7 +5360,7 @@ fn every_cli_request_id_is_optional_and_reported_on_error() {
             "1",
         ],
         &["issue", "create", "--title", "Example"],
-        &["issue", "comment", ID, "--body", "Example", "--blind"],
+        &["issue", "comment", ID, "--body", "Example"],
         &[
             "issue",
             "comment-edit",

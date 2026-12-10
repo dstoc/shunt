@@ -336,24 +336,10 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     declarations::claim_fixture(origin, id, key, execution_id);
     let actions = value(&["issue", "actions", "work/ops/1"]);
     assert_eq!(actions["issue_id"], first);
-    let denied_comment = run_cmd(&[
-        "issue",
-        "comment",
-        "work/ops/1",
-        "--body",
-        "denied",
-        "--blind",
-    ]);
+    let denied_comment = run_cmd(&["issue", "comment", "work/ops/1", "--body", "denied"]);
     assert!(!denied_comment.status.success());
     assert!(String::from_utf8_lossy(&denied_comment.stderr).contains("HTTP 409"));
-    let note = value(&[
-        "issue",
-        "comment",
-        "work/ops/2",
-        "--body",
-        "numbered note",
-        "--blind",
-    ]);
+    let note = value(&["issue", "comment", "work/ops/2", "--body", "numbered note"]);
     let note_version = note["issue_version"].as_i64().unwrap();
     let page = value(&["issue", "comments", "2"]);
     assert_eq!(page["items"][0]["body"], "numbered note");

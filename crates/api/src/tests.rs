@@ -3,15 +3,19 @@ use crate::references::{explicit_project_id, positive_issue_number, valid_instan
 use serde_json::{Value, json};
 
 #[test]
-fn comment_wire_forms_keep_their_original_fields() {
+fn comment_wire_forms_normalize_absent_versions() {
     let versioned = json!({"request_id":"7f5cb82f-6f4e-4261-a5f5-30ee060241a2",
                            "base_version":12,"body":"test note"});
-    for req in [
+    for mut req in [
+        json!({"request_id":versioned["request_id"], "body":"test note"}),
         versioned.clone(),
         json!({"blind":false, "base_version":12, "request_id":versioned["request_id"], "body":"test note"}),
         json!({"blind":true, "base_version":null, "request_id":versioned["request_id"], "body":"test note"}),
     ] {
         let value: AppendComment = serde_json::from_value(req.clone()).unwrap();
+        if req.get("base_version").is_some_and(Value::is_null) {
+            req.as_object_mut().unwrap().remove("base_version");
+        }
         assert_eq!(serde_json::to_value(value).unwrap(), req);
     }
     // The old HTTP contract allows omitting blind, but not null or a string.

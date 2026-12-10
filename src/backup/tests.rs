@@ -986,7 +986,7 @@ fn issue_labels_restore_exact_names_and_reject_inconsistent_history() -> Result<
             "default",
             issue,
             Ok(Change {
-                base_version,
+                base_version: Some(base_version),
                 operation,
                 label: label.into(),
             }),

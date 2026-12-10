@@ -377,8 +377,8 @@ A mutation normally declares the base version of the resource it intends to chan
 
 | Operation | Concurrency and visibility |
 | --- | --- |
-| Edit, transition, approve, or attach evidence | Check the base version. A committed issue change advances its version, including changes to comments, artifacts, and effective blocked status. |
-| Post a comment | Check by default. An author appending an observation independent of current state can use `--blind`. A successful blind append still advances the version and records activity. |
+| Transition, approve, or attach evidence | Check the base version. A committed issue change advances its version, including changes to comments, artifacts, and effective blocked status. |
+| Append a comment, change a label, or edit issue text | Check a supplied base version. If the caller omits it, apply the write to the current issue. A committed change still advances the version and records activity. |
 | Add or remove a relation | Use version-free set semantics. An already present addition or already absent removal succeeds silently. Actual changes still pass graph and authority checks. Prefer to advance both endpoint versions and commit one event referencing both. |
 | Change a related issue | Each issue has its own version. If a change makes another issue blocked or unblocked, advance that affected issue and include it in notifications. Unrelated edits to a neighbor’s description do not propagate. |
 

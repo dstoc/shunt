@@ -225,9 +225,9 @@ An integration can also append to an issue currently routed to it in a granted p
 shunt issue comment work/default/1 --base-version 7 --body 'CI is running.'
 ```
 
-Get the current version from `issue actions`. Use `--blind` instead of `--base-version` only if the comment does not depend on what you read. A successful comment advances the issue version, so check the new version before taking a workflow action.
+Get the current version from `issue actions`. Omit `--base-version` if the comment does not depend on what you read. A successful comment advances the issue version, so check the new version before taking a workflow action.
 
-The project grant and route are sufficient to append a comment. Append access alone does not allow listing comments, reading their history, or editing them. The separate `read-issues` capability allows listing comments and reading retained revisions. Integrations cannot edit comments. To retry a lost response, reuse the same `--request-id`, issue, text, and version (or blind mode). The actor must still have a valid key, grant, and route. After restoring a backup, old comments remain in history but integrations cannot replay their old receipts.
+The project grant and route are sufficient to append a comment. Append access alone does not allow listing comments, reading their history, or editing them. The separate `read-issues` capability allows listing comments and reading retained revisions. Integrations cannot edit comments. To retry a lost response, reuse the same `--request-id`, issue, text, and base version (or omit it again). The actor must still have a valid key, grant, and route. After restoring a backup, old comments remain in history but integrations cannot replay their old receipts.
 
 With the corresponding capability granted, integrations can also:
 - Create issues (`shunt --project work/default issue create ...`)
@@ -237,14 +237,14 @@ With the corresponding capability granted, integrations can also:
 
 ### Change issue metadata
 
-`edit-issue` and `edit-labels` apply to issues in granted projects whether or not the issue is routed to the integration. Both commands require the current issue version. Read it with `issue show` and `read-issues`, or use a version you already obtained through an authorized observation of the issue.
+`edit-issue` and `edit-labels` apply to issues in granted projects whether or not the issue is routed to the integration. The `edit-issue` grant permits title edits, not description edits. Supply a base version to limit the write to the version you observed. Read it with `issue show` and `read-issues`, or use a version you already obtained through an authorized observation of the issue.
 
 ```sh
-shunt issue edit work/ops/42 --task "Verify upstream changes" --base-version "$version"
+shunt issue edit work/ops/42 --title "Verify upstream changes" --base-version "$version"
 shunt issue label add work/ops/42 manual-check --base-version "$version"
 ```
 
-Use the current version for each command. A label change returns only `version` and `changed`, even if the label already had the requested state. Listing labels requires `read-issues`.
+Omit `--base-version` to apply the write to the current issue. A label change returns only `version` and `changed`, even if the label already had the requested state. Listing labels requires `read-issues`.
 
 ## Restore behavior
 

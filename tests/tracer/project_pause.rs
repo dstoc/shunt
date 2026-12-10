@@ -650,7 +650,7 @@ fn default_workflow_changes_only_fresh_creates_and_preserves_original_receipts()
                 issue,
                 "--base-version",
                 &base,
-                "--task",
+                "--title",
                 "edited task"
             ])
             .status()

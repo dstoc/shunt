@@ -408,15 +408,23 @@ fn append_in(
             )
         }
     };
-    let blind = request.blind.unwrap_or(false);
+    if request
+        .blind
+        .is_some_and(|blind| blind == request.base_version.is_some())
+        || request.base_version.is_some_and(|version| version < 1)
+    {
+        return Err(Error::Invalid(
+            "expected a positive issue version or no version",
+        ));
+    }
     let request_id = request.request_id.to_string();
     let previous = tx
         .query_row(
-            "SELECT c.issue_id=?2 AND base_version IS ?3 AND body=?4 AND (base_version IS NULL)=?5
-                    AND a.actor=?6 AND a.run_id IS ?7
-                    AND (?8 IS NULL OR EXISTS(
+            "SELECT c.issue_id=?2 AND base_version IS ?3 AND body=?4
+                    AND a.actor=?5 AND a.run_id IS ?6
+                    AND (?7 IS NULL OR EXISTS(
                       SELECT 1 FROM integration_key_history h
-                      WHERE h.credential_id=a.external_credential_id AND h.integration_id=?8
+                      WHERE h.credential_id=a.external_credential_id AND h.integration_id=?7
                         AND NOT EXISTS(
                           SELECT 1 FROM integration_key_history reset
                           JOIN activity marking ON marking.sequence=reset.sequence
@@ -429,7 +437,6 @@ fn append_in(
                 issue,
                 request.base_version,
                 request.body,
-                blind,
                 actor,
                 run,
                 integration
@@ -464,13 +471,6 @@ fn append_in(
         if claimed {
             return Err(Error::Conflict("issue already claimed"));
         }
-    }
-    if blind == request.base_version.is_some()
-        || request.base_version.is_some_and(|version| version < 1)
-    {
-        return Err(Error::Invalid(
-            "provide a positive base version or explicit blind mode",
-        ));
     }
     validate_body(&request.body).map_err(Error::Invalid)?;
     let version = issue_version(tx, issue)?;
