@@ -1,7 +1,10 @@
 //! Credential lifecycle for independently named integrations. Never persist bearers.
 
 use super::*;
-use crate::integration_key::{Change, KeyVersion, KeyView, Mutation, Operation, Provisioned};
+use crate::integration_key::{
+    Change, IntegrationPage, IntegrationSummary, KeyVersion, KeyView, Mutation, Operation,
+    PAGE_LIMIT, Provisioned,
+};
 use ring::rand::{SecureRandom, SystemRandom};
 
 #[cfg(test)]
@@ -193,6 +196,39 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn check_integration_subscription(&self, principal: Principal) -> Result<()> {
         authorize(&self.db, &self.keys, Proof::Established(principal)).map(|_| ())
+    }
+
+    pub(crate) fn integration_list(
+        &self,
+        key: &str,
+        after: Option<&str>,
+    ) -> Result<IntegrationPage> {
+        let tx = self.db.unchecked_transaction()?;
+        execution_access::require_owner(&tx, &self.keys, key)?;
+        if after.is_some_and(|actor| !valid_actor(actor)) {
+            return Err(Error::Invalid("invalid integration list continuation"));
+        }
+        let accepting_keys = restore::identity(&tx)?.is_none();
+        let mut statement = tx.prepare(
+            "SELECT actor,id,credential_id IS NOT NULL FROM integration_key
+             WHERE actor>?1 ORDER BY actor LIMIT ?2",
+        )?;
+        let mut rows = statement.query(params![after.unwrap_or(""), PAGE_LIMIT + 1])?;
+        let mut items = Vec::with_capacity(PAGE_LIMIT);
+        while items.len() < PAGE_LIMIT {
+            let Some(row) = rows.next()? else { break };
+            items.push(IntegrationSummary {
+                actor: row.get(0)?,
+                integration_id: canonical_uuid(&row.get::<_, String>(1)?)?,
+                key_active: accepting_keys && row.get::<_, bool>(2)?,
+            });
+        }
+        let next_after = if rows.next()?.is_some() {
+            items.last().map(|item| item.actor.clone())
+        } else {
+            None
+        };
+        Ok(IntegrationPage { items, next_after })
     }
 
     pub(crate) fn integration_key(&self, key: &str, actor: &str) -> Result<KeyView> {

@@ -19,6 +19,10 @@ shunt --instance work integration key register ci --key-out ./ci.key
 
 The CLI creates a private `0600` file containing the bearer key and prints only public key metadata to stdout. Give `ci.key` only to the integration service, which sets it in `SHUNT_API_KEY`.
 
+### Find enrolled integrations
+
+Run `shunt --instance work integration list` with the instance owner's key. The JSON page shows actor names, integration IDs, and whether each key is active. Revoked integrations remain listed with an inactive key. The list does not return credentials or grant details. Pass `next_after` to `--after` for the next page in the same instance. Use `integration key show ACTOR` or `integration grant show ACTOR` for details.
+
 ### Inspect, rotate, or revoke a key
 
 Read the current key `version` before rotating or revoking:

@@ -109,7 +109,7 @@ enum Command {
         #[command(subcommand)]
         command: usage_export::Command,
     },
-    /// Manage access for the configured integration.
+    /// List integrations or manage their credentials and access.
     Integration {
         #[command(subcommand)]
         command: integration_grant::Command,
@@ -607,6 +607,9 @@ fn command_instance(
                     command: integration_grant::Grant::Show { .. },
                 },
         } => "integration key/grant show",
+        Command::Integration {
+            command: integration_grant::Command::List { .. },
+        } => "integration list",
         Command::Integration { .. }
         | Command::Member {
             command:

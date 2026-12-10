@@ -4863,7 +4863,7 @@ async fn integration_instance_configuration_uses_one_request() {
         assert_eq!(help.contains("routing"), visible);
         assert_eq!(help.contains("List and manage workflows"), visible);
         assert_eq!(
-            help.contains("Manage access for the configured integration"),
+            help.contains("List integrations or manage their credentials and access"),
             key == "sk-shu-owner"
         );
     }
@@ -5669,4 +5669,88 @@ fn mcp_accepts_https_upstream_without_relaxing_origin_validation() {
         "{line}"
     );
     assert!(line.trim_end().ends_with("/mcp"), "{line}");
+}
+
+#[tokio::test]
+async fn integration_list_qualifies_one_instance_without_preflight() {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |method: Method, uri: Uri| {
+            let sent = sent.clone();
+            async move {
+                sent.send((method, uri.to_string())).unwrap();
+                Json(json!({"items":[],"next_after":null}))
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    for (key, args, instance, project, expected) in [
+        (
+            "sk-shu-fixture",
+            &[
+                "--instance",
+                "selection",
+                "integration",
+                "list",
+                "--after",
+                "actor-01",
+            ][..],
+            Some("ambient"),
+            Some("project/default"),
+            Some("/instances/selection/v1/integrations?after=actor-01"),
+        ),
+        (
+            "sk-shu-fixture",
+            &["integration", "list"][..],
+            Some("ambient"),
+            Some("project/default"),
+            Some("/instances/ambient/v1/integrations"),
+        ),
+        (
+            "sk-shu-fixture",
+            &["integration", "list"][..],
+            None,
+            Some("project/default"),
+            Some("/instances/project/v1/integrations"),
+        ),
+        (
+            "sk-shu-fixture",
+            &["integration", "list"][..],
+            None,
+            None,
+            None,
+        ),
+        (
+            "sk-she-fixture",
+            &["--instance", "selection", "integration", "list"][..],
+            None,
+            None,
+            None,
+        ),
+    ] {
+        let mut command = cli();
+        command
+            .env("SHUNT_API_KEY", key)
+            .env("SHUNT_SERVER", &origin)
+            .args(args);
+        if let Some(instance) = instance {
+            command.env("SHUNT_INSTANCE", instance);
+        }
+        if let Some(project) = project {
+            command.env("SHUNT_PROJECT", project);
+        }
+        let output = bounded_output(command).await;
+        if let Some(expected) = expected {
+            assert_eq!(parse_report(output), json!({"items":[],"next_after":null}));
+            assert_eq!(seen.try_recv().unwrap(), (Method::GET, expected.to_owned()));
+        } else {
+            assert!(!output.status.success());
+        }
+        assert!(seen.try_recv().is_err());
+    }
+    server.abort();
 }
