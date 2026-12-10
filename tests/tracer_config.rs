@@ -108,6 +108,103 @@ async fn instance_list_makes_one_request_to_the_deployment_origin() {
     server.abort();
 }
 
+#[tokio::test]
+async fn cli_routes_api_requests_via_http_proxy_and_respects_no_proxy() {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let proxy_task = tokio::spawn(async move {
+        let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+            let sent = sent.clone();
+            async move {
+                sent.send((method, uri, headers["authorization"].clone()))
+                    .unwrap();
+                Json(json!(["proxied"]))
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let direct_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", direct_listener.local_addr().unwrap());
+    let direct_task = tokio::spawn(async move {
+        let app = Router::new().fallback(|| async { Json(json!(["direct"])) });
+        axum::serve(direct_listener, app).await.unwrap();
+    });
+    let instances = |origin: &str, bypass: Option<&str>| {
+        let mut command = cli();
+        command
+            .env("SHUNT_SERVER", origin)
+            .env("HTTP_PROXY", &proxy)
+            .env("SHUNT_API_KEY", "sk-shu-fixture")
+            .args(["instance", "list"]);
+        if let Some(host) = bypass {
+            command.env("NO_PROXY", host);
+        }
+        command
+    };
+
+    let fictional = "http://shunt.invalid:20120";
+    assert_eq!(
+        parse_report(bounded_output(instances(fictional, None)).await),
+        json!(["proxied"])
+    );
+    let (method, uri, bearer) = received.try_recv().unwrap();
+    assert_eq!(method, Method::GET);
+    assert_eq!(uri.to_string(), format!("{fictional}/v1/instances"));
+    assert_eq!(bearer, "Bearer sk-shu-fixture");
+    assert_eq!(
+        parse_report(bounded_output(instances(&origin, Some("127.0.0.1"))).await),
+        json!(["direct"])
+    );
+    assert!(
+        received.try_recv().is_err(),
+        "proxy received an extra request"
+    );
+
+    proxy_task.abort();
+    direct_task.abort();
+}
+
+#[tokio::test]
+async fn cli_uses_https_proxy_connect() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let proxy_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut request = String::new();
+        stream.read_line(&mut request).await.unwrap();
+        stream
+            .get_mut()
+            .write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        request
+    });
+    let mut command = cli();
+    command
+        .env("SHUNT_SERVER", "https://shunt.invalid")
+        .env("https_proxy", proxy)
+        .env("SHUNT_API_KEY", "sk-shu-fixture")
+        .args(["instance", "list"]);
+    assert!(!bounded_output(command).await.status.success());
+    let line = tokio::time::timeout(Duration::from_secs(1), proxy_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(line, "CONNECT shunt.invalid:443 HTTP/1.1\r\n");
+}
+
 #[test]
 fn artifact_attach_rejects_run_and_runner_folder_uploads() {
     const ISSUE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
