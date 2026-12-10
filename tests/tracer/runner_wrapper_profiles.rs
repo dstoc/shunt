@@ -19,6 +19,9 @@ assert command[1:3] == ["execute", "--"]
 assert command[-1] == "wrapped profile argument"
 assert os.environ["SHUNT_API_KEY"].startswith("sk-shr-")
 assert "SHUNT_FIXTURE_PARENT_SECRET" not in os.environ
+assert os.environ["HTTP_PROXY"] == "http://127.0.0.1:9"
+assert os.environ["https_proxy"] == "http://127.0.0.1:9"
+assert os.environ["NO_PROXY"] == "127.0.0.1"
 assert all("sk-sh" not in arg for arg in command)
 payload = sys.stdin.buffer.read()
 assert "run_key" not in json.loads(payload)
@@ -45,6 +48,9 @@ inputs = json.load(sys.stdin)
 assert "run_key" not in inputs
 assert os.environ["SHUNT_API_KEY"].startswith("sk-shr-")
 assert "SHUNT_FIXTURE_PARENT_SECRET" not in os.environ
+assert os.environ["HTTP_PROXY"] == "http://127.0.0.1:9"
+assert os.environ["https_proxy"] == "http://127.0.0.1:9"
+assert os.environ["NO_PROXY"] == "127.0.0.1"
 assert "SHUNT_EXECUTOR_WORKSPACE_PARENT" not in os.environ
 target = pathlib.Path(record)
 temp = target.with_suffix(".tmp")
@@ -187,6 +193,9 @@ command = ["/usr/bin/python3", {}, {}, {}, "regular profile argument"]
             .env("SHUNT_WORKFLOW", "incorrect workflow")
             .env("SHUNT_STATE", "incorrect state")
             .env("SHUNT_FIXTURE_PARENT_SECRET", "unused synthetic secret")
+            .env("HTTP_PROXY", "http://127.0.0.1:9")
+            .env("https_proxy", "http://127.0.0.1:9")
+            .env("NO_PROXY", "127.0.0.1")
             .args(["runner", "--config"])
             .arg(&config)
             .spawn()

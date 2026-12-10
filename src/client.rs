@@ -26,6 +26,22 @@ use crate::store::agent_work::{Availability, Register};
 pub(crate) const SERVER_ENV: &str = "SHUNT_SERVER";
 pub(crate) const DEFAULT_ORIGIN: &str = "http://127.0.0.1:3000";
 
+/// Preserve just the proxy environment across otherwise isolated launches.
+pub(crate) fn proxy_environment() -> impl Iterator<Item = (&'static str, OsString)> {
+    [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ]
+    .into_iter()
+    .filter_map(|name| std::env::var_os(name).map(|value| (name, value)))
+}
+
 static SELECTED_INSTANCE: std::sync::OnceLock<Option<crate::deployment::Id>> =
     std::sync::OnceLock::new();
 
@@ -54,7 +70,6 @@ impl Api {
         let endpoint = canonical_origin(endpoint)?;
         Ok(Self {
             client: Client::builder()
-                .no_proxy()
                 .redirect(Policy::none())
                 .timeout(None)
                 .connect_timeout(Duration::from_secs(3))
@@ -566,6 +581,7 @@ fn spawn_supervisor(
     );
     let mut child = Command::new(std::env::current_exe()?)
         .env_clear()
+        .envs(proxy_environment())
         .env("PATH", crate::path())
         .env(SERVER_ENV, &api.endpoint)
         .arg(SUPERVISE_RUN)
@@ -735,6 +751,7 @@ fn executor_command(
     };
     command
         .env_clear()
+        .envs(proxy_environment())
         .env("PATH", crate::path())
         .env(USAGE_PARENT, capture)
         .env(SERVER_ENV, endpoint)

@@ -11,7 +11,7 @@ use serde_json::Value;
 use shunt::{protocol::*, workspace::Workspace};
 use uuid::Uuid;
 
-use crate::client::{Api, until_acknowledged};
+use crate::client::{Api, proxy_environment, until_acknowledged};
 use crate::store::agents::AgentInputs;
 
 pub(crate) const USAGE_PARENT: &str = "SHUNT_EXECUTOR_USAGE_PARENT";
@@ -217,6 +217,7 @@ fn run_command(
                 .iter()
                 .map(|variable| (&variable.name, &variable.value)),
         )
+        .envs(proxy_environment())
         .envs(env.iter().map(|(key, value)| (*key, value)))
         .stdin(stdin_reader)
         .stdout(stdout_writer)
