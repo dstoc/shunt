@@ -40,6 +40,7 @@ pub(crate) mod project_maintenance;
 pub(crate) mod project_pause;
 mod project_registry;
 pub(crate) use project_registry::AUTO_PROJECT_ID;
+pub(crate) mod profile_backoff;
 mod proposals;
 pub(crate) mod restore;
 pub(crate) mod runner_activity;
@@ -302,6 +303,7 @@ pub struct Store {
     clock: Box<dyn Fn() -> i64 + Send>,
     deployment_backoff_clock: Option<runner_backoff::Clock>,
     deployment_pickup_clock: Option<runner_backoff::Clock>,
+    profile_backoff: profile_backoff::ProfileState,
     dispatch_changed: bool,
     connections: Arc<BTreeMap<Uuid, RunnerConnection>>,
     pending_runner_disconnects: BTreeMap<Uuid, (Uuid, i64)>,
@@ -513,6 +515,7 @@ impl Store {
             clock,
             deployment_backoff_clock: None,
             deployment_pickup_clock: None,
+            profile_backoff: Default::default(),
             db,
             keys,
             repository_lookup_failure: None,

@@ -367,7 +367,7 @@ During the five-minute offline grace period, existing claims stay held unless th
 
 For example, an agent disconnects while holding three issues. An external transition of the first issue immediately revokes that claim. If the agent reconnects in time, it resumes with the other two claims, provided they are still live. If the grace period expires, those two claims expire without strikes and Shunt rechecks their eligibility. The first claim stays revoked and the transitioned issue stays in its destination state.
 
-Honor reported runner backoff before launching more work. Resuming a parked issue restores ordinary eligibility checks.
+Honor reported runner backoff before launching more work. When an execution fails before its first claim, back off the runner profile for 30, 60, 120, 240, then at most 300 seconds. This includes an executor-reported launch failure or interruption. Keep this backoff in server memory across runner reconnects; a server restart clears it. After a cooldown, reserve at most one run on the profile until it claims or settles. A successful claim clears the profile’s failure count. A clean exit without a claim does not count as failure. Backoff does not add strikes, revoke claims, or prevent other profiles and runners from taking the issue. Resuming a parked issue restores ordinary eligibility checks.
 
 Sequence logs per agent run and persist each terminal report once. Keep claim outcomes after the process exits. An operator can inspect the runner, model, effort, held and released issues, logs, outcome, and retry state through the CLI.
 

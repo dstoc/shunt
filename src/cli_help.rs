@@ -21,7 +21,7 @@ use crate::{
     server::{AgentCommentPage, activity::Frame as WatchFrame},
     store::{
         IssueRunHistory, IssueUsage, OwnerIssueDetail,
-        agent_controls::{ActiveAgentRun, SettledAgentPage},
+        agent_controls::{AgentListEntry, SettledAgentPage},
         agent_work::Candidate,
         agents::{ActionReceipt, AgentHistory},
         context::{ContextItemRecord, ContextRevisionReceipt, owner::ContextPage},
@@ -664,7 +664,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                     ),
                     (Owner, "list") => with_json_help(
                         verb.about("List occupied agent slots, or settled runs on your own runners."),
-                        format!("JSON Output\nBy default: assigned, running, or awaiting a verified stop.\n{}\nWith --settled: newest released slots first. Continue with --cursor.\n{}", json_types::<Vec<ActiveAgentRun>>(Some("ActiveAgentRuns")), json_types::<SettledAgentPage>(None)),
+                        format!("JSON Output\nBy default: assigned runs, running runs, runs awaiting a verified stop, and profile cooldowns (retry_at is UTC Unix seconds).\n{}\nWith --settled: newest released slots first. Continue with --cursor.\n{}", json_types::<Vec<AgentListEntry>>(Some("ActiveAgentRuns")), json_types::<SettledAgentPage>(None)),
                     ),
                     _ => verb,
                 }

@@ -72,7 +72,7 @@ Pass the returned `next_cursor` to `--cursor` with the same project and time win
 ## List settled agent runs
 
 Use `shunt --instance work agent list --settled` to see runs on **your own runners**
-in that instance. The default list shows occupied slots instead. A run that never
+in that instance. The default list shows occupied slots and profile cooldowns with a reason and retry time. A run that never
 started appears in the settled list as soon as it settles. An admitted run
 stays in the default list as `stop_pending` until its runner verifies the stop.
 

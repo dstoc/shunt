@@ -60,9 +60,11 @@ fn available_pairs<'a>(
     connection: &'a RunnerConnection,
     project: &str,
     charges: &[shunt::runner_declaration::Charge<'_>],
+    cooldown: impl Fn(&str) -> bool,
 ) -> Vec<ModelEffort<'a>> {
     let mut pairs: Vec<_> = connection
         .available_for_project(project, charges)
+        .filter(|c| cooldown(c.profile))
         .map(|capability| capability.pair)
         .collect();
     pairs.sort_unstable();
@@ -778,7 +780,7 @@ impl Store {
                 if !scheduling::has_consent(tx, issue, user.as_deref())? {
                     continue;
                 }
-                let pairs = available_pairs(connection, project, &[]);
+                let pairs = available_pairs(connection, project, &[], |_| true);
                 any_declared |= !pairs.is_empty();
                 let runner_matches = routed.iter().any(|pair| pairs.contains(pair));
                 if runner_matches {
@@ -791,7 +793,7 @@ impl Store {
                                 .iter()
                                 .map(dispatch::Reservation::charge)
                                 .collect();
-                            let free = available_pairs(connection, project, &charges);
+                            let free = available_pairs(connection, project, &charges, |_| true);
                             free_match = routed.iter().any(|pair| free.contains(pair));
                         }
                     }
@@ -865,6 +867,7 @@ impl Store {
         else {
             return Ok(None);
         };
+        let backoffs = self.profile_backoff.lock()?;
         let tx = self.db.unchecked_transaction()?;
         if restore::identity(&tx)?.is_some()
             || runner_pickup::paused(&tx, runner)?
@@ -886,7 +889,7 @@ impl Store {
             generation,
             connection,
             &self.connections,
-            &charges,
+            (&charges, &backoffs),
             self.scheduling_time(),
         )
     }
@@ -918,6 +921,8 @@ impl Store {
 
         let connections = self.connections.clone();
         let now = self.scheduling_time();
+        let backoff_state = self.profile_backoff.clone();
+        let backoffs = backoff_state.lock()?;
         self.reserve_agent(
             key,
             body.request,
@@ -937,6 +942,7 @@ impl Store {
                     .collect();
                 let mut profiles: Vec<_> = connection
                     .available_for_project(project, &charges)
+                    .filter(|c| backoffs.available(runner, c.profile, &charges, now.backoff))
                     .collect();
                 profiles.sort_unstable_by_key(|capability| (capability.pair, capability.profile));
                 if profiles.is_empty() {
@@ -957,7 +963,7 @@ impl Store {
                     generation,
                     &connection,
                     &connections,
-                    &charges,
+                    (&charges, &backoffs),
                     now,
                 )?
                 .ok_or(Error::Conflict("work is no longer available"))?;
@@ -3161,6 +3167,174 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
         assert!(store.availability(generation)?.is_none());
         fixture.at(710);
         assert!(store.availability(generation)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn preclaim_failure_backs_off_one_profile_without_striking_work() -> anyhow::Result<()> {
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let issue = recovery_tests::issue(&mut store);
+        store.install_destination("test-user", ReplacePolicy {
+            base_revision: 1,
+            source: r#"package shunt.routing
+destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"},{"model":"other-command","effort":"fixed"}]}"#.into(),
+        })?;
+        publish_all(&mut store, PROJECT)?;
+        let mut generation = store.declare(
+            "test-runner",
+            None,
+            multi_pair_declaration(1, 2, &[("local", 2, &[("local-command", "fixed")])])?,
+        )?;
+        let key = format!("sk-shn-{}", "cf".repeat(32));
+        let other = store.register_runner(
+            "test-user",
+            crate::runner_registration::Register {
+                name: "other".into(),
+                bearer: key.clone(),
+            },
+        )?;
+        let alternate = store.declare(&key, None, Declaration::local_command())?;
+        let failed = || Finish {
+            process: ProcessResult::Exited {
+                code: 1,
+                checkouts: vec![],
+            },
+            usage: None,
+        };
+        // Launch and settle through the actual reservation, executor and stop APIs.
+        let mut retry_at = 0;
+        for delay in [30, 60, 120, 240, 300, 300] {
+            fixture.at(retry_at);
+            let available = store.availability(generation)?.unwrap();
+            let request = Register {
+                request: Uuid::new_v4(),
+                available,
+            };
+            let run = store.register_available("test-runner", request.clone())?;
+            assert_eq!(
+                store
+                    .register_available("test-runner", request.clone())?
+                    .run_id,
+                run.run_id
+            );
+            let execution = Uuid::new_v4();
+            store.admit_registered(run.run_id, &run.run_key, execution)?;
+            assert!(
+                store
+                    .finish(run.run_id, &run.run_key, execution, failed())?
+                    .recorded
+            );
+            assert!(
+                !store
+                    .finish(run.run_id, &run.run_key, execution, failed())?
+                    .recorded
+            );
+            store.ownership(
+                run.run_id,
+                "test-runner",
+                OwnershipReport {
+                    execution_id: execution,
+                    observation: Ownership::Stopped,
+                },
+            )?;
+            assert!(
+                store
+                    .register_available(
+                        "test-runner",
+                        Register {
+                            request: Uuid::new_v4(),
+                            available: request.available,
+                        }
+                    )
+                    .is_err(),
+                "a stale availability event must not bypass cooldown"
+            );
+            retry_at += delay;
+            let list = serde_json::to_value(store.list_active_agents("test-user")?)?;
+            assert_eq!(list.as_array().unwrap().len(), 1);
+            assert_eq!(list[0]["status"], "backing_off");
+            assert_eq!(list[0]["profile"], "local");
+            assert_eq!(list[0]["reason"], "failed_before_claim");
+            assert_eq!(list[0]["retry_at"], 1000 + retry_at);
+            assert!(store.availability_for(other.id, alternate)?.is_some());
+            assert_eq!(
+                store.db.query_row(
+                    "SELECT strikes FROM issues WHERE id=?",
+                    [issue.to_string()],
+                    |r| r.get::<_, i64>(0),
+                )?,
+                0
+            );
+            fixture.at(retry_at - 1);
+            assert!(store.availability(generation)?.is_none());
+            if delay == 30 {
+                // Reconnecting cannot bypass the delay, but a different profile can.
+                generation = store.declare(
+                    "test-runner",
+                    None,
+                    multi_pair_declaration(
+                        2,
+                        2,
+                        &[
+                            ("local", 2, &[("local-command", "fixed")]),
+                            ("other", 1, &[("other-command", "fixed")]),
+                        ],
+                    )?,
+                )?;
+                assert!(store.availability(generation)?.is_some());
+                generation = store.declare(
+                    "test-runner",
+                    None,
+                    multi_pair_declaration(3, 2, &[("local", 2, &[("local-command", "fixed")])])?,
+                )?;
+                assert!(store.availability(generation)?.is_none());
+            }
+        }
+        fixture.at(retry_at);
+        let run = store.register_available(
+            "test-runner",
+            Register {
+                request: Uuid::new_v4(),
+                available: store.availability(generation)?.unwrap(),
+            },
+        )?;
+        let execution = Uuid::new_v4();
+        store.admit_registered(run.run_id, &run.run_key, execution)?;
+        let candidate = store
+            .agent_candidates(&run.run_key, run.run_id, execution)?
+            .remove(0);
+        store.take_published_claim(
+            &run.run_key,
+            run.run_id,
+            Claim {
+                execution_id: execution,
+                request: Uuid::new_v4(),
+                candidate,
+            },
+        )?;
+        assert!(
+            store
+                .profile_backoff
+                .lock()?
+                .available(parse_id(RUNNER_ID)?, "local", &[], 0)
+        );
+        store.finish(run.run_id, &run.run_key, execution, failed())?;
+        // A failure while holding the claim is an issue strike, not profile backoff.
+        assert!(
+            store
+                .profile_backoff
+                .lock()?
+                .available(parse_id(RUNNER_ID)?, "local", &[], 0)
+        );
+        assert_eq!(
+            store.db.query_row(
+                "SELECT strikes FROM issues WHERE id=?",
+                [issue.to_string()],
+                |r| r.get::<_, i64>(0),
+            )?,
+            1
+        );
         Ok(())
     }
 
