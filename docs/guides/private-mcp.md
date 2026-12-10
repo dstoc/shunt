@@ -67,6 +67,32 @@ Metadata includes the version number, its immutable UUID, issue version, kind,
 and content type when available. The tools do not return artifact contents,
 link URLs, or folder manifests and cannot attach or remove anything.
 
+### Read artifact content
+
+`read_issue_artifact` uses the same project-scoped `read-artifacts` grant as
+metadata and existing downloads. Pass the project, issue number or UUID,
+exact artifact name, and a positive `version` from metadata. The tool resolves
+that numbered version, then reads the manifest or bytes by its immutable UUID.
+Shunt checks the project grant for both requests, including each folder-member
+read. There is no new grant and no separate download URL.
+
+- Text up to 8 KiB, links, and pull-request URLs are inline. The adapter never
+  fetches a returned URL.
+- Files, larger text, and folder members are MCP embedded resources with a
+  base64 `blob`. Filename, size, SHA-256, content type, and resource URI appear
+  separately in the result metadata. The URI identifies the embedded payload;
+  it is not a download URL or a separate `resources/read` endpoint.
+- A folder read returns its manifest (up to 16 entries) with each relative
+  path, byte count, and SHA-256. To read a file from that folder, repeat the same
+  read with its exact `member_path`. Each artifact or member fits Shunt's
+  existing 64 KiB limit and is returned in one result.
+
+An agent host with access to raw MCP results can write the decoded bytes to
+its workspace, verify the SHA-256, and return only metadata to the model.
+The adapter does not write host paths or control which content other MCP
+hosts expose to their models. Do not print the raw result or blob in chat if
+the goal is to keep file bytes out of model context.
+
 ### Attach inline evidence
 
 `attach_issue_artifact` requires `attach-artifacts` **and** an actionable issue

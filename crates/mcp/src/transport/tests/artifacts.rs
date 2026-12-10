@@ -260,3 +260,66 @@ async fn attach_inline_uses_one_raw_scoped_request_or_zero_for_invalid_inputs() 
     assert_eq!(hits.lock().unwrap().len(), 7); // Never preflight, fetch submitted URLs or retry.
     server.abort();
 }
+
+#[tokio::test]
+async fn artifact_content_uses_exact_scoped_gets_and_bounds_upstream_bytes() {
+    use shunt_api::artifacts::LIMIT;
+    const ROUTE: &str = "/instances/work/v1/projects/ops/issues/23/artifacts";
+    const ID: &str = "309aeaf7-fba8-4d6f-b06b-b0fb53bbb52d";
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let captures = hits.clone();
+    let upstream = Router::new().fallback(move |req: Request<Body>| {
+        assert_eq!(req.method(), axum::http::Method::GET);
+        assert_eq!(req.headers()["authorization"], "Bearer sk-she-for-test");
+        let path = req.uri().path().to_owned();
+        let query = req.uri().query().unwrap_or_default().to_owned();
+        captures.lock().unwrap().push((path.clone(), query));
+        async move {
+            if path == ROUTE {
+                Json(
+                    json!({"version":7,"version_id":ID,"kind":"file","issue_version":11,
+                    "content_type":null}),
+                )
+                .into_response()
+            } else {
+                assert_eq!(path, format!("{ROUTE}/{ID}"));
+                vec![0u8; LIMIT + 1].into_response()
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let api = Api::new(
+        &format!("http://{address}"),
+        "work",
+        "sk-she-for-test".into(),
+    )
+    .unwrap();
+    for input in [
+        json!({"project":"wrong/ops","issue":"23","name":"file","version":7}),
+        json!({"project":"ops","issue":"23","name":"file","version":7,"member_path":"../outside"}),
+        json!({"project":"ops","issue":"23","name":"file"}),
+    ] {
+        assert!(api.read_artifact_content(input).await.is_err());
+    }
+    assert!(hits.lock().unwrap().is_empty());
+    let error = api
+        .read_artifact_content(
+            json!({"project":"ops","issue":"23","name":"QA/Proof & notes?","version":7}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Shunt response exceeds size limit");
+    assert_eq!(
+        hits.lock().unwrap().as_slice(),
+        [
+            (
+                ROUTE.into(),
+                "name=QA%2FProof+%26+notes%3F&version=7".into()
+            ),
+            (format!("{ROUTE}/{ID}"), String::new())
+        ],
+    );
+    task.abort();
+}
