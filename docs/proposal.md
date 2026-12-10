@@ -337,7 +337,7 @@ Always start the agent at the root of a fresh workspace. Check out every resolve
 
 A user can pause and resume their own runners. A member can pause and resume agent pickup for any project in the instance. Persist both settings and check them when advertising available work, admitting an agent launch, and committing a claim. Either pause holds new agent work. Existing claims can finish. Ordinary project edits and authorized actor actions remain available while a project is paused and unarchived. Unarchive a project before resuming its pickup. Resume rechecks current eligibility.
 
-Users can list and cancel agent runs on their own runners. On cancellation, record the acting user, revoke the agent credential, and end its live claims without strikes. Recheck each issue's eligibility in its current workflow state. The runner stops the matching process and acknowledges the stop before reusing that local slot. A disconnected runner reconciles the canceled run before allowing a surviving process to continue. Replaying cancellation preserves the recorded outcome.
+Users can list and cancel agent runs on their own runners. On cancellation, record the acting user, revoke the agent credential, and end its live claims without strikes. Recheck each issue's eligibility in its current workflow state. The runner stops the matching process and acknowledges the stop before reusing that local slot. At fresh daemon startup, a registered runner releases outstanding holds for its settled runs under the same runner key and records an assumed stop separately from a verified stop. Active runs remain charged, and restore holds still require exact reconciliation. Replaying cancellation preserves the recorded outcome.
 
 ### Recovery and outcomes
 
@@ -363,7 +363,7 @@ stateDiagram-v2
     Canceled --> [*]
 ```
 
-During the five-minute offline grace period, existing claims stay held unless they are released or revoked. Reconnect before the deadline resumes the same run after reconciliation with the server’s current claim records. If the deadline passes, mark the run interrupted, revoke its credential, and expire only its remaining live claims. After a runner restart, reconcile run IDs and stop any surviving process whose run has ended. A confirmed crash or execution timeout ends the run and counts as a stall for every claim still live when Shunt settles it.
+During the five-minute offline grace period, existing claims stay held unless they are released or revoked. Reconnect before the deadline resumes the same run after reconciliation with the server’s current claim records. If the deadline passes, mark the run interrupted, revoke its credential, and expire only its remaining live claims. A runner restart keeps active work charged; the server assumes already-settled executions have stopped when a fresh daemon starts with the same runner key. Stream reconnects within an existing daemon do not release the holds. A confirmed crash or execution timeout ends the run and counts as a stall for every claim still live when Shunt settles it.
 
 For example, an agent disconnects while holding three issues. An external transition of the first issue immediately revokes that claim. If the agent reconnects in time, it resumes with the other two claims, provided they are still live. If the grace period expires, those two claims expire without strikes and Shunt rechecks their eligibility. The first claim stays revoked and the transitioned issue stays in its destination state.
 

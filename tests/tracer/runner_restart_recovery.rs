@@ -115,31 +115,18 @@ fn restart_at(checkpoint: RestartAt) {
         .connected
         .recv_timeout(WAIT)
         .expect("replacement runner connection");
-    let charged = active();
-    assert_eq!(charged.len(), 1);
-    assert_eq!(charged[0]["run_id"], old);
-    assert!(!acknowledged.exists());
     let reconcile_event = if let Some(stop) = pending_stop {
         assert_eq!(stop.run, old);
-        assert_eq!(charged[0]["status"], "stop_pending");
-        assert_eq!(instance.history(old)["stop_pending"], true);
-
-        let wrong = Uuid::nil();
-        // The server may tell an unknown owner to stop, but must not
-        // interpret that observation as proof for the original execution.
-        http()
-            .post(format!("{}/v1/runs/{old}/ownership", instance.origin))
-            .bearer_auth(RUNNER)
-            .json(&json!({"execution_id":wrong,"observation":"stopped"}))
-            .send()
-            .unwrap()
-            .error_for_status()
-            .unwrap();
-        assert_eq!(active(), charged);
-        assert_eq!(instance.history(old)["stop_pending"], true);
+        assert_eq!(instance.history(old)["stop_pending"], false);
+        // The late report cannot replace the already-recorded assumption with
+        // a second stop event.
         stop.release();
-        "local_stop_verified"
+        "local_stop_assumed"
     } else {
+        let charged = active();
+        assert_eq!(charged.len(), 1);
+        assert_eq!(charged[0]["run_id"], old);
+        assert!(!acknowledged.exists());
         assert_eq!(charged[0]["status"], "assigned");
         assert!(instance.issue(&["show", issue])["claim"].is_null());
         // No executor ever received this reservation. The owner can cancel
@@ -206,6 +193,9 @@ fn restart_at(checkpoint: RestartAt) {
     assert_eq!(events(old, "issue_claimed").len(), usize::from(had_claim));
     assert_eq!(events(new, "agent_started").len(), 1);
     assert_eq!(events(new, "issue_claimed").len(), 1);
+    if had_claim {
+        assert!(events(old, "local_stop_verified").is_empty());
+    }
     let [released] = events(old, reconcile_event)[..] else {
         panic!("expected exactly one original reconciliation");
     };

@@ -375,7 +375,9 @@ fn finished_executor_keeps_server_slot_until_daemon_proves_stop() {
 }
 
 #[test]
-fn replacement_daemon_cannot_clear_old_local_stop_hold() {
+fn replacement_daemon_releases_settled_hold_without_claiming_verified_stop() {
+    use super::declarations::connect_work;
+
     let root = TempDir::new().unwrap();
     let (server, instance) = NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
@@ -397,31 +399,89 @@ fn replacement_daemon_cannot_clear_old_local_stop_hold() {
     drop(runner);
     fs::write(&release, "").unwrap();
     wait_until(|| instance.history(&run)["settlement"].is_object());
-    let original = instance.history(&run);
+    let mut original = instance.history(&run);
     assert_eq!(original["stop_pending"], true);
-    let (_server, instance) = instance.restart(server);
-    let queued = instance.issue(&["create", "--title", "require old proof"]);
-    let queued_id = queued["issue_id"].as_str().unwrap();
-    let mut daemon = Process(
-        instance
-            .runner(&instance.origin)
-            .args(["--", "/bin/true"])
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let pipe = daemon.0.stderr.take().unwrap();
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(BufReader::new(pipe).lines().next());
-    });
-    let notice = rx.recv_timeout(WAIT).unwrap().unwrap().unwrap();
-    assert!(notice.contains("local stop evidence unavailable"));
-    assert!(notice.contains(&run));
-    let queued = instance.issue(&["show", queued_id]);
-    assert!(queued["claim"].is_null());
+    let (server, instance) = instance.restart(server);
     assert_eq!(holds(&instance.origin), json!([run]));
+    // Reading holds or trying to open an invalid declaration must not release it.
+    let mut invalid = instance.default_declaration();
+    invalid["sequence"] = json!(0);
+    assert!(
+        !connect_work(&instance.origin, RUNNER, &invalid, WAIT)
+            .status()
+            .is_success()
+    );
+    assert_eq!(holds(&instance.origin), json!([run]));
+    let ordinary_reconnect = instance.default_availability();
+    assert_eq!(holds(&instance.origin), json!([run]));
+    drop(ordinary_reconnect);
+
+    instance.issue(&["create", "--title", "use recovered capacity"]);
+    let next = root.path().join("replacement");
+    let replacement = agent_runner(&instance, r#"touch "$1"; complete"#, &[&next]);
+    let fresh_run = run_id(&next, 0);
+    wait_until(|| settled(&instance, &fresh_run));
+    assert_eq!(holds(&instance.origin), json!([]));
+    original["stop_pending"] = json!(false);
     assert_eq!(instance.history(&run), original);
+    let settled =
+        super::deployment::success(instance.instance_cli().args(["agent", "list", "--settled"]));
+    assert_eq!(
+        settled["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["run_id"] == run)
+            .count(),
+        1
+    );
+    drop(replacement);
+    stop_server(server);
+    let db = Connection::open(instance.database()).unwrap();
+    let outcomes: Vec<String> = db
+        .prepare("SELECT kind FROM activity WHERE run_id=? AND kind IN ('local_stop_assumed','local_stop_verified')")
+        .unwrap()
+        .query_map([&run], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(outcomes, ["local_stop_assumed"]);
+    drop(db);
+    // The new audit row is valid lifecycle evidence for maintenance and restore.
+    let snapshot = super::named_backup::Snapshot::new(root.path(), &instance).unwrap();
+    snapshot.verify_and_restore(&root.path().join("restored"));
+}
+
+#[test]
+fn startup_recovery_keeps_an_active_execution_charged() {
+    let root = TempDir::new().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    instance.issue(&["create", "--title", "live run"]);
+    let (_original, assignment) = instance.launch_default_agent();
+    let run = assignment["run_id"].as_str().unwrap();
+    let key = assignment["run_key"].as_str().unwrap();
+    super::quarantine::post(
+        &format!("{}/v1/runs/{run}/start", instance.origin),
+        key,
+        json!({"execution_id": Uuid::new_v4()}),
+    )
+    .error_for_status()
+    .unwrap();
+    let result = super::quarantine::post(
+        &format!("{}/v1/runner/holds", instance.origin),
+        RUNNER,
+        Value::Null,
+    )
+    .error_for_status()
+    .unwrap()
+    .json::<Value>()
+    .unwrap();
+    assert_eq!(result, json!([run]));
+    assert_eq!(holds(&instance.origin), json!([run]));
+    let history = instance.history(run);
+    assert_eq!(history["stop_pending"], true);
+    assert!(history["settlement"].is_null());
 }
 
 #[test]

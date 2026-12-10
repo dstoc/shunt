@@ -208,6 +208,20 @@ impl Registry {
             .transpose()
     }
 
+    pub(crate) fn stop_hold_instances(&self, runner: Credential) -> Result<Vec<super::Id>> {
+        let mut query = self.db.prepare_cached(
+            "SELECT DISTINCT instance FROM deployment_runner_charges
+             WHERE runner_id=? AND credential_generation=? AND charged=1 AND stop_pending=1
+             ORDER BY instance",
+        )?;
+        let rows = query.query_map(
+            params![runner.runner.to_string(), runner.generation],
+            |row| row.get::<_, String>(0),
+        )?;
+        rows.map(|row| row?.parse().map_err(|_| Error::InvalidActivity))
+            .collect()
+    }
+
     pub(crate) fn stop_holds(&self, keys: &Keys, bearer: &str) -> Result<Vec<Uuid>> {
         let credential = authenticate(&self.db, keys, bearer, false)?;
         let mut query = self.db.prepare(

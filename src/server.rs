@@ -416,7 +416,7 @@ fn routes(app: App) -> Router {
                 .delete(revoke_runner_key)
                 .layer(DefaultBodyLimit::max(1024)),
         )
-        .route("/v1/runner/holds", get(holds))
+        .route("/v1/runner/holds", get(holds).post(recover_holds))
         .route(crate::store::runner_activity::PATH, get(runner_activity))
         .route(
             crate::runner_pickup::PATH,
@@ -1703,6 +1703,14 @@ async fn finish(
 async fn holds(State(app): State<App>, h: HeaderMap) -> Result<Json<Vec<String>>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(app.db(move |db| db.holds(&key)).await?))
+}
+
+async fn recover_holds(
+    State(app): State<App>,
+    h: HeaderMap,
+) -> Result<Json<Vec<String>>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(app.change(move |db| db.recover_holds(&key)).await?))
 }
 
 async fn ownership(

@@ -119,7 +119,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 const RUNNER_ID: &str = "11111111-1111-4111-8111-111111111111";
-pub(crate) const SCHEMA_VERSION: u32 = 90;
+pub(crate) const SCHEMA_VERSION: u32 = 91;
 
 #[cfg(test)]
 enum RunAccess {
@@ -556,6 +556,16 @@ impl Store {
                 |r| r.get(0),
             )?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn recover_holds(&mut self, bearer: &str) -> Result<Vec<String>> {
+        let credential = runner_registry::authenticate(&self.db, &self.keys, bearer)?;
+        if credential.retired {
+            return Err(Error::Unauthorized);
+        }
+        let holds = self.settled_stop_holds(credential)?;
+        self.release_startup_holds(credential, &holds)?;
+        self.holds(bearer)
     }
 
     /// Return the runner directive and whether this observation changed dispatch eligibility.

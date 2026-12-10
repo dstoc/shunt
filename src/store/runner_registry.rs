@@ -199,7 +199,7 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                OR NOT EXISTS(SELECT 1 FROM instance_users u WHERE u.id=p.owner)
         ) AND NOT EXISTS(
             SELECT 1 FROM activity a LEFT JOIN runs r ON r.id=a.run_id
-            WHERE a.kind IN ('agent_registered','local_stop_verified')
+            WHERE a.kind IN ('agent_registered','local_stop_verified','local_stop_assumed')
               AND (r.id IS NULL OR a.actor<>r.runner)
         )",
         [],
@@ -492,6 +492,53 @@ impl Store {
         )?;
         tx.commit()?;
         self.dispatch_changed |= settled;
+        Ok(())
+    }
+
+    pub(crate) fn settled_stop_holds(&self, runner: Credential) -> Result<Vec<String>> {
+        // A restored copy must still prove the original deployment is fenced.
+        if restore::identity(&self.db)?.is_some() {
+            return Ok(Vec::new());
+        }
+        let mut query = self.db.prepare_cached(
+            "SELECT id FROM runs WHERE runner=? AND runner_credential=? AND stop_pending=1 AND issue_id IS NULL
+             AND (finish IS NOT NULL OR recovery IS NOT NULL) AND settlement_sequence IS NOT NULL
+             ORDER BY id",
+        )?;
+        Ok(query
+            .query_map(
+                params![runner.runner.to_string(), runner.generation],
+                |row| row.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn release_startup_holds(
+        &mut self,
+        runner: Credential,
+        runs: &[String],
+    ) -> Result<()> {
+        if runs.is_empty() {
+            return Ok(());
+        }
+        let tx = self.db.transaction()?;
+        restore::allow_work(&tx)?;
+        let runner_id = runner.runner.to_string();
+        for run in runs {
+            let changed = tx.execute(
+                "UPDATE runs SET stop_pending=0
+                 WHERE id=? AND runner=? AND runner_credential=? AND stop_pending=1 AND issue_id IS NULL
+                   AND (finish IS NOT NULL OR recovery IS NOT NULL) AND settlement_sequence IS NOT NULL",
+                params![run, runner_id, runner.generation],
+            )?;
+            if changed != 1 {
+                return Err(Error::Conflict("settled runner hold changed"));
+            }
+            agents::run_event(&tx, "local_stop_assumed", &runner_id, run)?;
+        }
+        // The attached registry charge is updated by the run trigger in this transaction.
+        tx.commit()?;
+        self.dispatch_changed = true;
         Ok(())
     }
 

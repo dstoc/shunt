@@ -559,6 +559,10 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
     let sibling_hold = restore_id(sibling_id);
     assert!(winner_hold.is_string() && sibling_hold.is_string());
     assert_ne!(winner_hold, sibling_hold);
+    assert_eq!(
+        json_response(post(&format!("{url}/v1/runner/holds"), RUNNER, Value::Null)),
+        json!([run])
+    );
     let release = |id: &str, hold: &Value| {
         post(
             &restore_path(id),

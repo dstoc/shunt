@@ -532,7 +532,7 @@ fn verify_agent_launch_scopes(db: &Connection) -> Result<()> {
 
 fn verify_sibling_lifecycle(db: &Connection) -> Result<()> {
     // Match the registration, start, settlement, and stop written for the
-    // same run. Only verified stop after settlement clears an admitted hold.
+    // same run. Stop evidence must be recorded after settlement of an admitted hold.
     use crate::store::agents::{INVALID_LIFECYCLE, LIFECYCLE_EVIDENCE};
 
     let consistent: bool = db.query_row(
