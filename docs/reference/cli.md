@@ -76,6 +76,13 @@ Set automatically by Shunt when launching an executor wrapper or harness command
 | `SHUNT_AGENT_EXECUTION` | Harness | Current execution attempt UUID. |
 | `SHUNT_USAGE_FILE` | Harness | Optional output path where the harness can write a JSON usage report. |
 
+The harness inherits the environment of `shunt execute`, including variables
+set by its container or wrapper. The runner still controls which host variables
+reach the executor. Launch context can override inherited settings, except that
+proxy variables set in the executor take precedence. If the executor read its run
+key from `SHUNT_API_KEY_FILE`, the harness gets the resolved `SHUNT_API_KEY`
+instead, so its Shunt CLI sees only one credential setting.
+
 > `SHUNT_*` variable names are reserved and cannot be set through `env` context items.
 
 ## Command groups

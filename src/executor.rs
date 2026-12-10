@@ -207,7 +207,6 @@ fn run_command(
     let mut child = Command::new(&config.command[0])
         .args(&config.command[1..])
         .current_dir(workspace.path())
-        .env_clear()
         .env("PATH", crate::path())
         .env("SHUNT_USAGE_FILE", &usage_path)
         .envs(
@@ -219,6 +218,9 @@ fn run_command(
         )
         .envs(proxy_environment())
         .envs(env.iter().map(|(key, value)| (*key, value)))
+        // The harness gets the resolved run key. Its Shunt CLI cannot accept
+        // both that key and the file setting the executor may have used.
+        .env_remove("SHUNT_API_KEY_FILE")
         .stdin(stdin_reader)
         .stdout(stdout_writer)
         .stderr(stderr_writer)

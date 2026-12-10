@@ -92,11 +92,13 @@ fn workspace_parent(config: &Path, configured: &Path, home: Option<&Path>) -> Re
             .unwrap_or_else(|| Path::new("."))
             .join(configured)
     };
-    let path = path
-        .canonicalize()
-        .context("resolve runner workspace_parent directory")?;
-    ensure!(path.is_dir(), "runner workspace_parent must be a directory");
-    Ok(path)
+    ensure!(
+        !path.as_os_str().as_encoded_bytes().contains(&0),
+        "runner workspace_parent contains NUL"
+    );
+    // The executor may see a different filesystem. Resolve the path without
+    // probing it here; the executor checks it when creating the run workspace.
+    std::path::absolute(path).context("resolve runner workspace_parent path")
 }
 
 fn parse(path: &Path, input: &str) -> Result<Config> {
@@ -249,8 +251,7 @@ command = ["/bin/echo", "read stdin"]
         let root = tempfile::tempdir().unwrap();
         let config = root.path().join("runner.toml");
         let parent = root.path().join("run workspaces");
-        std::fs::create_dir(&parent).unwrap();
-        let absolute = parent.canonicalize().unwrap();
+        assert!(!parent.exists());
         for path in [
             &parent,
             Path::new("run workspaces"),
@@ -258,14 +259,29 @@ command = ["/bin/echo", "read stdin"]
         ] {
             assert_eq!(
                 workspace_parent(&config, path, Some(root.path())).unwrap(),
-                absolute
+                parent
             );
         }
         assert!(workspace_parent(&config, Path::new("~/run workspaces"), None).is_err());
-        assert!(workspace_parent(&config, Path::new("missing"), Some(root.path())).is_err());
+        assert_eq!(
+            workspace_parent(Path::new("configs/runner.toml"), Path::new("missing"), None).unwrap(),
+            std::env::current_dir().unwrap().join("configs/missing")
+        );
         assert!(workspace_parent(&config, Path::new(""), Some(root.path())).is_err());
+        assert!(workspace_parent(&config, Path::new("bad\0path"), None).is_err());
+        assert!(
+            workspace_parent(
+                &config,
+                Path::new("~/workspace"),
+                Some(Path::new("/bad\0home"))
+            )
+            .is_err()
+        );
         std::fs::write(&config, "not a directory").unwrap();
-        assert!(workspace_parent(&config, &config, Some(root.path())).is_err());
+        assert_eq!(
+            workspace_parent(&config, &config, Some(root.path())).unwrap(),
+            config
+        );
     }
 
     #[test]

@@ -49,11 +49,13 @@ shunt runner --config runner.toml
 - A relative `key_file` is relative to the TOML file. The first argument in
   `command` and `executor` must be an absolute executable path.
 - To keep run workspaces out of the system temporary directory, add
-  `workspace_parent = "~/workspaces"` under `[runner]`. Create the parent first
-  and give the runner permission to write there. `~/` uses the runner's
-  `HOME`; other relative paths are relative to the TOML file. All profiles
-  still get separate temporary workspaces, removed on normal executor exit.
-  Omit the setting to keep the existing temporary-directory behavior.
+  `workspace_parent = "~/workspaces"` under `[runner]`. The directory must
+  exist and be writable where `shunt execute` runs. For a container wrapper,
+  use an absolute path inside the container; the path need not exist on the
+  runner host. `~/` still expands using the runner's `HOME`, and other relative
+  paths are relative to the TOML file. Each run gets a separate temporary
+  workspace, removed on normal executor exit. Omit the setting to use the
+  system temporary directory.
 - `runner.slots` caps concurrent runs across all profiles. `profiles.check`
   can use at most one slot, and neither profile can run when both shared slots
   are occupied.
@@ -154,11 +156,12 @@ subdirectories. A run without repositories still gets a workspace. Read the
 launch JSON from stdin to get the run's selected model and effort and its
 context. Read the prompt text from `context.instructions` and skill files from
 `context.skills`. The command also gets the run key and `SHUNT_AGENT_CLI`, which
-identifies the Shunt executable it can use for issue operations. Don't assume
-the daemon's shell environment carries over to the command. Shunt does forward
-standard HTTP proxy and bypass variables across runner, executor, and harness
-launches. A container launcher may set its own proxy and bypass variables inside
-the container. Set `NO_PROXY` for Shunt origins that should use a direct
+identifies the Shunt executable it can use for issue operations. The harness
+inherits the environment of `shunt execute` itself, including `HOME` and any
+other variables set by the container or executor wrapper. Only put variables in
+that environment if the harness should see them. The runner still filters its
+own shell environment before starting the executor, but forwards standard HTTP
+proxy and bypass variables. Set `NO_PROXY` for Shunt origins that should use a direct
 connection; if the proxy inspects TLS, install its CA in the executor and harness
 environment's trusted roots.
 

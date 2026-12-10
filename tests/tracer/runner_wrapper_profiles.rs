@@ -26,6 +26,8 @@ assert all("sk-sh" not in arg for arg in command)
 payload = sys.stdin.buffer.read()
 assert "run_key" not in json.loads(payload)
 assert b"sk-sh" not in payload
+# Model the executor-side filesystem becoming available after runner startup.
+pathlib.Path(os.environ["SHUNT_EXECUTOR_WORKSPACE_PARENT"]).mkdir(exist_ok=True)
 target = pathlib.Path(record)
 temp = target.with_suffix(".tmp")
 temp.write_text(json.dumps({k: os.environ[k] for k in (
@@ -38,6 +40,12 @@ with os.fdopen(write, "wb") as handoff:
     handoff.write(payload)
 os.dup2(read, 0)
 os.close(read)
+os.environ["HOME"] = "/fixture-container/home"
+os.environ["FIXTURE_CONTAINER_SETTING"] = "set by wrapper"
+key_path = target.with_suffix(".run-key")
+with os.fdopen(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as key_file:
+    key_file.write(os.environ.pop("SHUNT_API_KEY"))
+os.environ["SHUNT_API_KEY_FILE"] = str(key_path)
 os.execv(command[0], command)
 "#;
 
@@ -51,7 +59,14 @@ assert "SHUNT_FIXTURE_PARENT_SECRET" not in os.environ
 assert os.environ["HTTP_PROXY"] == "http://127.0.0.1:9"
 assert os.environ["https_proxy"] == "http://127.0.0.1:9"
 assert os.environ["NO_PROXY"] == "127.0.0.1"
-assert "SHUNT_EXECUTOR_WORKSPACE_PARENT" not in os.environ
+assert "SHUNT_API_KEY_FILE" not in os.environ
+if marker == "wrapped profile argument":
+    assert os.environ["HOME"] == "/fixture-container/home"
+    assert os.environ["FIXTURE_CONTAINER_SETTING"] == "set by wrapper"
+    assert pathlib.Path.cwd().parent == pathlib.Path(os.environ["SHUNT_EXECUTOR_WORKSPACE_PARENT"])
+else:
+    assert "HOME" not in os.environ
+    assert "FIXTURE_CONTAINER_SETTING" not in os.environ
 target = pathlib.Path(record)
 temp = target.with_suffix(".tmp")
 temp.write_text(json.dumps({
@@ -141,9 +156,12 @@ fn one_config_launches_distinct_profiles_and_cancels_only_the_wrapped_run() {
     let regular = root.path().join("regular.json");
     let gate = root.path().join("release");
     let config = root.path().join("runner.toml");
-    let workspace_parent = root.path().join("fixture workspaces");
-    fs::create_dir(&workspace_parent).unwrap();
-    let workspace_parent = workspace_parent.canonicalize().unwrap();
+    let workspace_parent = root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("fixture workspaces");
+    assert!(!workspace_parent.exists());
     let quoted = |path: &Path| serde_json::to_string(path.to_str().unwrap()).unwrap();
     fs::write(
         &config,
@@ -184,7 +202,6 @@ command = ["/usr/bin/python3", {}, {}, {}, "regular profile argument"]
     .unwrap();
 
     primary(&["issue", "create", "--title", "Wrapped work"]);
-    secondary(&["issue", "create", "--title", "Regular work"]);
     let stdout = root.path().join("runner.stdout");
     let daemon = Daemon(Process(
         command()
@@ -203,6 +220,8 @@ command = ["/usr/bin/python3", {}, {}, {}, "regular profile argument"]
             .spawn()
             .unwrap(),
     ));
+    wait_until_named("wrapped profile's launch record", || wrapped.is_file());
+    secondary(&["issue", "create", "--title", "Regular work"]);
     wait_until_named("both profiles' launch records", || {
         wrapped.is_file() && regular.is_file()
     });
