@@ -8,7 +8,7 @@ An issue belongs to a project and follows a workflow. A workflow defines the sta
 export SHUNT_PROJECT=work/default
 shunt issue create --title 'Review the checklist' --description 'Confirm the release steps.'
 shunt issue list
-shunt issue list --search checklist --json
+shunt issue list --search checklist --output table
 shunt issue show work/default/1
 shunt issue show 1
 ```
@@ -21,7 +21,7 @@ List searches match literal title text. In JSON, pass a non-null `next_cursor` t
 
 Pass `--description - < description.md` to read Markdown from stdin. The new issue uses the project’s default workflow unless a member or an integration with `create-issue` passes `--workflow-id UUID`. It starts in the selected workflow’s current initial state. Agent runs cannot select a workflow; they propose issues in their own workflow. A proposed issue stays outside the workflow until a member or authorized integration approves it. Use `issue approve ISSUE --base-version VERSION` or `issue reject ISSUE --base-version VERSION`. Approval starts the first state visit. Rejection keeps the issue in history and removes its effect as a blocker.
 
-As a member, use `shunt --project work/default issue list --pending-proposals` to find undecided proposals. The table includes the qualified issue reference and version for review; JSON uses the normal issue page format. After approval or rejection, the issue disappears from this view but remains in the ordinary issue list. Keep the same project and filters when continuing a page. This filter is not available with run or integration keys.
+As a member, use `shunt --project work/default issue list --pending-proposals` to find undecided proposals. Add `--output table` for a table with the qualified issue reference and version for review; JSON uses the normal issue page format. After approval or rejection, the issue disappears from this view but remains in the ordinary issue list. Keep the same project and filters when continuing a page. This filter is not available with run or integration keys.
 
 Where a write takes a base version, use the version you observed. If Shunt reports that it changed, read the issue again before deciding whether the write is still appropriate. Where a command accepts a request ID, save it before sending a write you may need to retry. If the response is lost, reuse that ID with the same inputs.
 

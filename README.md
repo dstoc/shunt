@@ -28,6 +28,8 @@ Read the full principles in the [Shunt manifesto](manifesto.md).
 1. **[Core concepts](docs/guides/concepts.md)** — Understand deployments, instances, projects, workflows, routing, keys, and consent in five minutes.
 2. **[Quickstart: install Shunt and run your first issue](docs/guides/quickstart.md)** — Start a local deployment on Linux, register a runner, and complete an issue with a local command (no model provider required).
 
+Ordinary CLI commands print successful data and receipts as JSON, with any key type, in a terminal or a pipe. For a human-readable view, use `--output table` with `config`, `issue list`, `issue show` (without `--run`), or `artifact list/show`. Other data commands only support JSON. Help, errors, event streams, daemon logs, executor control, and artifact downloads keep their own formats. A successful command with no response body remains silent.
+
 ## Documentation
 
 ### User guides

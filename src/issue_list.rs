@@ -10,9 +10,6 @@ const TITLE_SUMMARY_CHARS: usize = 80;
 pub(crate) struct Options {
     #[command(flatten)]
     query: ListArgs,
-    /// Print the page as JSON.
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(clap::Args)]
@@ -59,7 +56,12 @@ impl From<ListArgs> for IssueList {
 }
 
 impl Options {
-    pub(crate) fn run(self, project: &ConfiguredProject<'_>, selector: Option<&str>) -> Result<()> {
+    pub(crate) fn run(
+        self,
+        project: &ConfiguredProject<'_>,
+        selector: Option<&str>,
+        table: bool,
+    ) -> Result<()> {
         anyhow::ensure!(!self.query.claimed, "--claimed requires a run key");
         let pending = self.query.pending_proposals;
         anyhow::ensure!(
@@ -75,20 +77,24 @@ impl Options {
                 .get(&path, project.owner_key)
                 .query(&IssueList::from(self.query)),
         )?;
-        Self::display(self.json, &bytes, Some(&selected), pending)
+        Self::display(table, &bytes, Some(&selected), pending)
     }
 
-    pub(crate) fn run_for_agent(self, request: reqwest::blocking::RequestBuilder) -> Result<()> {
+    pub(crate) fn run_for_agent(
+        self,
+        table: bool,
+        request: reqwest::blocking::RequestBuilder,
+    ) -> Result<()> {
         anyhow::ensure!(
             !self.query.pending_proposals,
             "--pending-proposals requires a member key"
         );
         let bytes = client::request(request.query(&IssueList::from(self.query)))?;
-        Self::display(self.json, &bytes, None, false)
+        Self::display(table, &bytes, None, false)
     }
 
-    fn display(json: bool, bytes: &[u8], project: Option<&str>, pending: bool) -> Result<()> {
-        if json {
+    fn display(table: bool, bytes: &[u8], project: Option<&str>, pending: bool) -> Result<()> {
+        if !table {
             return crate::print_json(bytes);
         }
 

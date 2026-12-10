@@ -8,7 +8,7 @@ Run `shunt --help` or `shunt <command> --help` for exact flags and JSON schemas:
 
 - **Key-aware help**: When you supply an API key directly or from a file, `--help` adapts to its type (direct-user, integration, runner, or agent run) and shows the commands relevant to that caller.
 - **Typed JSON output**: Commands that emit JSON document their exact output shape in `--help` using TypeScript-style type definitions.
-- **Offline client check**: Run `shunt config` (or `shunt config --json`) to inspect the active `SHUNT_SERVER` origin and whether an API key is configured, without making a network request.
+- **Offline client check**: Run `shunt config` (JSON) or `shunt config --output table` to inspect the active `SHUNT_SERVER` origin and whether an API key is configured, without making a network request.
 
 ## Reference formats
 

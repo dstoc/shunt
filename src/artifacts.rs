@@ -185,9 +185,6 @@ pub enum Command {
         issue: IssueReference,
         #[command(flatten)]
         query: ListNames,
-        /// Print the page as JSON.
-        #[arg(long)]
-        json: bool,
     },
     /// Show an artifact’s versions and folder manifests.
     Show {
@@ -195,9 +192,6 @@ pub enum Command {
         issue: IssueReference,
         #[command(flatten)]
         query: ShowVersions,
-        /// Print the page as JSON.
-        #[arg(long)]
-        json: bool,
     },
     /// Attach a new artifact version.
     #[command(group(clap::ArgGroup::new("artifact_input").required(true)
@@ -270,7 +264,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub fn run(self, endpoint: &str, selector: Option<&str>) -> Result<()> {
+    pub fn run(self, endpoint: &str, selector: Option<&str>, table: bool) -> Result<()> {
         let api = client::Api::new(endpoint)?;
         let key = crate::api_key::read()?;
         let project = ConfiguredProject {
@@ -278,14 +272,14 @@ impl Command {
             owner_key: &key,
         };
         match self {
-            Self::List { issue, query, json } => {
+            Self::List { issue, query } => {
                 let path = project.owner_show_path(&issue, selector)?;
                 let bytes = client::request(
                     api.get(&format!("{path}/artifacts/names"), &key)
                         .query(&query),
                 )
                 .with_context(|| format!("list artifacts at {path}"))?;
-                if json {
+                if !table {
                     return crate::print_json(&bytes);
                 }
                 let page: NamePage = serde_json::from_slice(&bytes)?;
@@ -302,7 +296,7 @@ impl Command {
                 }
                 Ok(())
             }
-            Self::Show { issue, query, json } => {
+            Self::Show { issue, query } => {
                 let path = project.owner_show_path(&issue, selector)?;
                 // At most 33 folder manifests with 16 bounded entries each.
                 let bytes = client::request_bounded(
@@ -316,7 +310,7 @@ impl Command {
                 for revision in std::iter::once(&page.current).chain(&page.history) {
                     revision.validate_manifest()?;
                 }
-                if json {
+                if !table {
                     return crate::print_json(&bytes);
                 }
                 println!("Artifact {:?}", page.name);
