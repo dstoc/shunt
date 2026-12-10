@@ -3,7 +3,7 @@ use std::fmt::Write;
 
 use super::{ContextScope, PromptSource, ResolvedPrompt};
 
-pub const CURRENT_REVISION: u32 = 1;
+pub const CURRENT_REVISION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunBriefing {
@@ -15,15 +15,17 @@ impl RunBriefing {
     pub fn render(
         revision: u32,
         project: &str,
+        workflow_id: &str,
         workflow: &str,
+        state_id: &str,
         state: &str,
     ) -> Result<Self, &'static str> {
         let mut body = match revision {
-            1 => format!(
+            1 | 2 => format!(
                 include_str!("run-briefing-v1.txt"),
                 project = quoted(project),
-                workflow = quoted(workflow),
-                state = quoted(state)
+                workflow = field(revision, workflow, workflow_id, "Workflow ID"),
+                state = field(revision, state, state_id, "State ID")
             ),
             _ => return Err("unsupported run briefing revision"),
         };
@@ -60,6 +62,16 @@ pub enum BuiltinPrompt {
     RunBriefing,
 }
 
+// Reuse the v1 instruction text byte-for-byte. Only v2 includes stable IDs;
+// archived admissions with v1 metadata retain their original byte counts.
+fn field(revision: u32, name: &str, id: &str, label: &str) -> String {
+    if revision == 1 {
+        quoted(name)
+    } else {
+        format!("{}\n{label}: {}", quoted(name), quoted(id))
+    }
+}
+
 // JSON quotes delimit names; also escape C1 controls and Unicode line separators,
 // which JSON allows literally but a terminal or a prompt could display as new lines.
 fn quoted(s: &str) -> String {
@@ -84,13 +96,16 @@ mod tests {
     #[test]
     fn renders_v1_with_quoted_scope_names_and_no_credentials() {
         let briefing = RunBriefing::render(
-            CURRENT_REVISION,
+            1,
             "default",
+            "wf-id",
             "Workflow \"A\"\nline\u{2028}sep\u{2029}c1\u{0085}",
+            "state-id",
             "Implement",
         )
         .unwrap();
-        assert_eq!(briefing.revision(), CURRENT_REVISION);
+        assert_eq!(briefing.revision(), 1);
+        assert!(!briefing.body().contains("Workflow ID:"));
         assert!(briefing.body().contains("Project ID: \"default\"\n"));
         assert!(
             briefing
@@ -117,9 +132,19 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_briefing_revisions() {
-        assert!(RunBriefing::render(0, "default", "Starter", "Implement").is_err());
         assert!(
-            RunBriefing::render(CURRENT_REVISION + 1, "default", "Starter", "Implement").is_err()
+            RunBriefing::render(0, "default", "wf-id", "Starter", "state-id", "Implement").is_err()
+        );
+        assert!(
+            RunBriefing::render(
+                CURRENT_REVISION + 1,
+                "default",
+                "wf-id",
+                "Starter",
+                "state-id",
+                "Implement"
+            )
+            .is_err()
         );
     }
 }

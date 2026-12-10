@@ -3,6 +3,19 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum IssueStatus {
+    Quarantined,
+    Terminal,
+    Backlog,
+    Claimed,
+    Blocked,
+    Parked,
+    Ready,
+}
+
 pub const MAX_PAGE: usize = 32;
 pub const MAX_COMMENT_BYTES: usize = 4096;
 
@@ -38,6 +51,11 @@ pub struct IssueSummary {
     pub number: i64,
     pub title: String,
     pub version: i64,
+    pub workflow_id: String,
+    pub workflow_name: Option<String>,
+    pub workflow_state_name: Option<String>,
+    pub workflow_state_kind: Option<String>,
+    pub effective_status: Option<IssueStatus>,
     pub workflow_revision: u32,
     pub workflow_state: Option<String>,
 }
@@ -59,6 +77,8 @@ pub struct IntegrationIssueView {
     pub description: Option<String>,
     pub version: i64,
     pub workflow_id: String,
+    pub workflow_name: Option<String>,
+    pub effective_status: Option<IssueStatus>,
     pub workflow_revision: i64,
     pub workflow_state: Option<String>,
     pub workflow_state_name: Option<String>,

@@ -149,8 +149,11 @@ pub(crate) struct OwnerIssueDetail {
     strikes: u32,
     previous_attempts: Vec<PreviousAttempt>,
     workflow_state: Option<String>,
+    workflow_id: String,
+    workflow_name: String,
     workflow_state_name: Option<String>,
     workflow_state_category: Option<String>,
+    workflow_state_kind: Option<String>,
     state_entry_version: Option<i64>,
     workflow_revision: u32,
     status: &'static str,
@@ -1004,11 +1007,13 @@ impl Store {
             kind,
             state_name,
             workflow,
+            workflow_name,
             manually_parked,
         ) = tx.query_row(
                 "SELECT i.number,i.task,i.description,i.version,i.strikes,i.workflow_state,i.state_entry_version,
-                        i.duplicate_of,h.revision,s.kind,s.name,i.workflow_id,i.manually_parked
+                        i.duplicate_of,h.revision,s.kind,s.name,i.workflow_id,d.name,i.manually_parked
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
+                 JOIN workflow_definitions d ON d.revision=h.revision
                  LEFT JOIN workflow_states s ON (s.revision,s.id)=(h.revision,i.workflow_state)
                  WHERE i.id=? AND i.project_id=?",
                 params![issue, project],
@@ -1026,7 +1031,8 @@ impl Store {
                         r.get::<_, Option<String>>(9)?,
                         r.get::<_, Option<String>>(10)?,
                         r.get::<_, String>(11)?,
-                        r.get::<_, bool>(12)?,
+                        r.get::<_, String>(12)?,
+                        r.get::<_, bool>(13)?,
                     ))
                 },
             )
@@ -1268,8 +1274,11 @@ impl Store {
             strikes,
             previous_attempts: previous,
             workflow_state: state,
+            workflow_id: workflow,
+            workflow_name,
             workflow_state_name: state_name,
-            workflow_state_category: kind,
+            workflow_state_category: kind.clone(),
+            workflow_state_kind: kind,
             state_entry_version: entry,
             workflow_revision: revision,
             status,

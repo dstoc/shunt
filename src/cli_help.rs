@@ -862,6 +862,11 @@ mod tests {
                 number: i64::MAX,
                 title: "fixture".into(),
                 version: 17,
+                workflow_id: id.to_string(),
+                workflow_name: Some("Starter".into()),
+                workflow_state_name: None,
+                workflow_state_kind: None,
+                effective_status: Some(shunt_api::issues::IssueStatus::Quarantined),
                 workflow_revision: 2,
                 workflow_state: None,
             }],
@@ -872,7 +877,14 @@ mod tests {
         assert!(wire["next_cursor"].is_null());
         assert!(list.contains("next_cursor: string | null"));
         assert!(list.contains("items: Array<IssueSummary>"));
-        check_fields(wire["items"][0].clone(), &list);
+        let mut item = wire["items"][0].clone();
+        assert_eq!(
+            item.as_object_mut().unwrap().remove("effective_status"),
+            Some(json!("quarantined"))
+        );
+        assert!(list.contains("effective_status: IssueStatus | null"));
+        assert!(list.contains("type IssueStatus = \"quarantined\""));
+        check_fields(item, &list);
         assert!(!list.contains("bigint"));
     }
 

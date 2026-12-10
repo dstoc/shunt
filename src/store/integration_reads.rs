@@ -85,12 +85,17 @@ impl Store {
         let id = issues::resolve_project_path_issue(&tx, project, reference)?;
         let issue = id.to_string();
         let mut detail = tx.query_row(
-            "SELECT i.number,i.task,i.description,i.version,i.workflow_id,h.revision,
+            concat!(
+                "SELECT i.number,i.task,i.description,i.version,i.workflow_id,h.revision,
                     i.workflow_state,s.name,s.kind,i.state_entry_version,i.manually_parked,
-                    (SELECT coalesce(p.decision,'pending') FROM proposals p WHERE p.child=i.id)
+                    (SELECT coalesce(p.decision,'pending') FROM proposals p WHERE p.child=i.id),",
+                issues::issue_facts!(),
+                "
              FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
-             LEFT JOIN workflow_states s ON (s.revision,s.id)=(h.revision,i.workflow_state)
-             WHERE i.id=?1 AND i.project_id=?2",
+             ",
+                issues::issue_names_join!(),
+                " WHERE i.id=?1 AND i.project_id=?2"
+            ),
             params![issue, project],
             |row| {
                 Ok(IntegrationIssueView {
@@ -101,6 +106,8 @@ impl Store {
                     description: row.get(2)?,
                     version: row.get(3)?,
                     workflow_id: row.get(4)?,
+                    workflow_name: row.get(13)?,
+                    effective_status: Some(issues::projected_status(row, 15)?),
                     workflow_revision: row.get(5)?,
                     workflow_state: row.get(6)?,
                     workflow_state_name: row.get(7)?,

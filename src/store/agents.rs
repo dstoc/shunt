@@ -83,16 +83,20 @@ pub(super) fn assignment_names(
     } else {
         "local".into()
     };
-    let (workflow_name, state_name) = archived_names(db, state, definition)?;
+    let (_, workflow_name, state_name) = archived_names(db, state, definition)?;
     Ok((format!("{instance}/{project}"), workflow_name, state_name))
 }
 
-fn archived_names(db: &Connection, state: &str, definition: u32) -> Result<(String, String)> {
+fn archived_names(
+    db: &Connection,
+    state: &str,
+    definition: u32,
+) -> Result<(String, String, String)> {
     Ok(db.query_row(
-        "SELECT d.name,s.name FROM workflow_definitions d
+        "SELECT d.workflow_id,d.name,s.name FROM workflow_definitions d
          JOIN workflow_states s ON s.revision=d.revision WHERE d.revision=?1 AND s.id=?2",
         params![definition, state],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?)
 }
 
@@ -335,9 +339,17 @@ fn resolve_inputs(
     let briefing = launch
         .briefing_revision
         .map(|revision| -> Result<_> {
-            let (workflow, state) =
+            let (workflow_id, workflow, state) =
                 archived_names(db, &state_id.to_string(), launch.workflow_revision)?;
-            RunBriefing::render(revision, &project_id, &workflow, &state).map_err(Error::Invalid)
+            RunBriefing::render(
+                revision,
+                &project_id,
+                &workflow_id,
+                &workflow,
+                &state_id.to_string(),
+                &state,
+            )
+            .map_err(Error::Invalid)
         })
         .transpose()?;
     let resolved = context::resolve_launch_context(

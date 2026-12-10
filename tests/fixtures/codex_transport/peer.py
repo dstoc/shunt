@@ -51,7 +51,11 @@ def main(case):
     reply(3, {"thread": {"id": "fixture-thread"}, "model": "fixture-model"})
     notify("thread/started", {"thread": {"id": "fixture-thread"}})
     template = Path(__file__).resolve().parents[3] / "src/context/run-briefing-v1.txt"
-    briefing = template.read_text().rstrip("\n").format(project='"default"', workflow='"Starter"', state='"Implement"')
+    briefing = template.read_text().rstrip("\n").format(
+        project='"default"',
+        workflow='"Starter"\nWorkflow ID: "66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d"',
+        state='"Implement"\nState ID: "b27b9e16-41d0-486a-90cf-b0681f9a0056"',
+    )
     expect("turn/start", 4, {"threadId": "fixture-thread", "effort": "medium",
                              "input": [{"type": "text", "text": briefing + "\n\nSynthetic guidance\n\nNo-op protocol rehearsal."}]})
     thread = {"threadId": "fixture-thread"}

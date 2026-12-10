@@ -17,11 +17,19 @@ fn post(route: &str, key: &str, body: &Value) -> RequestBuilder {
     http().post(route).bearer_auth(key).json(body)
 }
 
-fn expected_briefing(project: &str, workflow: &str, state: &str) -> String {
+fn expected_briefing(
+    project: &str,
+    workflow_id: &str,
+    workflow: &str,
+    state_id: &str,
+    state: &str,
+) -> String {
     shunt::context::briefing::RunBriefing::render(
         shunt::context::briefing::CURRENT_REVISION,
         project,
+        workflow_id,
         workflow,
+        state_id,
         state,
     )
     .unwrap()
@@ -148,7 +156,13 @@ fn frozen_guidance_and_live_journal_survive_transition_retries_and_offline_resto
         launch["context"]["instructions"],
         format!(
             "{}\n\nbase\n\nbroad\n\nstate one",
-            expected_briefing("default", "Starter", "Implement")
+            expected_briefing(
+                "default",
+                "66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d",
+                "Starter",
+                "b27b9e16-41d0-486a-90cf-b0681f9a0056",
+                "Implement"
+            )
         )
     );
     assert_eq!(
@@ -462,7 +476,13 @@ fn expired_agent_cannot_read_its_former_live_journal() {
 fn required_text_holds_then_releases_after_prompt_retirement() {
     let (_root, _server, instance) = named_fixture();
     let state = shunt::workflow::WorkflowStateId::IMPLEMENT;
-    let briefing = expected_briefing("default", "Starter", "Implement");
+    let briefing = expected_briefing(
+        "default",
+        "66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d",
+        "Starter",
+        "b27b9e16-41d0-486a-90cf-b0681f9a0056",
+        "Implement",
+    );
     let remaining = shunt::context::DEFAULT_MAX_INSTRUCTION_BYTES - briefing.len() - 2;
     let exact = format!(
         "{}{}",
@@ -682,7 +702,13 @@ destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fix
         .error_for_status()
         .unwrap();
     let first_launch = ok(launch_inputs(url, run, key, execution));
-    let imported_briefing = expected_briefing("default", "Imported guidance", "Implement");
+    let imported_briefing = expected_briefing(
+        "default",
+        &workflow.to_string(),
+        "Imported guidance",
+        &implement.to_string(),
+        "Implement",
+    );
     assert_eq!(
         first_launch["context"]["instructions"],
         format!("{imported_briefing}\n\nbase\n\nshared context\n\nimported A")
@@ -810,7 +836,13 @@ destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fix
         starter_launch["context"]["instructions"],
         format!(
             "{}\n\nbase\n\nshared context\n\nstarter only",
-            expected_briefing("default", "Starter", "Implement")
+            expected_briefing(
+                "default",
+                "66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d",
+                "Starter",
+                "b27b9e16-41d0-486a-90cf-b0681f9a0056",
+                "Implement"
+            )
         )
     );
     assert_eq!(
@@ -1172,7 +1204,13 @@ fn first_admission_rejects_a_registration_from_an_old_workflow_revision() {
         inputs["context"]["instructions"],
         format!(
             "{}\n\ncontext B",
-            expected_briefing("default", "Starter", "Build")
+            expected_briefing(
+                "default",
+                "66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d",
+                "Starter",
+                "b27b9e16-41d0-486a-90cf-b0681f9a0056",
+                "Build"
+            )
         )
     );
     drop(stream);

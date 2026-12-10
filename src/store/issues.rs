@@ -8,27 +8,66 @@ use crate::issue_reference::IssueReference;
 use shunt_api::issues::MAX_PAGE as PAGE_LIMIT;
 const SCAN_LIMIT: usize = 128;
 
-const ISSUE_LIST_SQL: &str = "SELECT number,i.id,task,version,h.revision,workflow_state,
+// Use only issue-local facts in the response; blockers may cross grant scopes.
+macro_rules! issue_facts {
+    () => {
+        "i.workflow_id,d.name,s.name,s.kind,i.workflow_state IS NULL,
+         EXISTS(SELECT 1 FROM claims live WHERE live.issue_id=i.id
+           AND live.state_entry=i.state_entry_version AND live.outcome IS NULL),
+         EXISTS(SELECT 1 FROM direct_blockers b WHERE b.dependent=i.id AND NOT b.complete AND NOT b.withdrawn),
+         i.manually_parked,i.strikes"
+    };
+}
+pub(super) use issue_facts;
+macro_rules! issue_names_join {
+    () => {
+        " JOIN workflow_definitions d ON d.revision=h.revision
+          LEFT JOIN workflow_states s ON (s.revision,s.id)=(h.revision,i.workflow_state) "
+    };
+}
+pub(super) use issue_names_join;
+
+pub(super) fn projected_status(
+    row: &rusqlite::Row<'_>,
+    start: usize,
+) -> rusqlite::Result<IssueStatus> {
+    let category = match row.get::<_, Option<String>>(start)?.as_deref() {
+        Some("terminal") => StateCategory::Terminal,
+        Some("active") => StateCategory::Active,
+        _ => StateCategory::Backlog,
+    };
+    Ok(IssueStatusInput {
+        category,
+        quarantined: row.get(start + 1)?,
+        has_live_claim: row.get(start + 2)?,
+        has_effective_blocker: row.get(start + 3)?,
+        parked: row.get::<_, bool>(start + 4)?
+            || row.get::<_, u32>(start + 5)? >= STALL_LIMIT.get(),
+    }
+    .effective_status())
+}
+
+const ISSUE_LIST_SQL: &str = concat!("SELECT number,i.id,task,version,h.revision,workflow_state,
             (?3 IS NULL OR instr(lower(task),lower(?3))>0)
             AND (?4 IS NULL OR workflow_state IS ?4)
             AND (?5 IS NULL OR h.revision=?5)
-            AND CASE WHEN ?8 THEN EXISTS(SELECT 1 FROM proposals p WHERE p.child=i.id AND p.decision IS NULL) ELSE 1 END,number
-     FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.project_id=?7 AND number BETWEEN ?1 AND ?2
-     ORDER BY number LIMIT ?6";
+            AND CASE WHEN ?8 THEN EXISTS(SELECT 1 FROM proposals p WHERE p.child=i.id AND p.decision IS NULL) ELSE 1 END,number,",issue_facts!(),"
+     FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id ", issue_names_join!()," WHERE i.project_id=?7 AND number BETWEEN ?1 AND ?2
+     ORDER BY number LIMIT ?6");
 
 // The live-claim index seeks both the authenticated run and the rowid window.
 // Keep claims outermost so unrelated issues never enter the scan.
-const CLAIM_LIST_SQL: &str = "SELECT c.rowid,i.id,i.task,i.version,h.revision,i.workflow_state,
+const CLAIM_LIST_SQL: &str = concat!("SELECT c.rowid,i.id,i.task,i.version,h.revision,i.workflow_state,
             (?3 IS NULL OR instr(lower(i.task),lower(?3))>0)
             AND (?4 IS NULL OR i.workflow_state IS ?4)
             AND (?5 IS NULL OR h.revision=?5)
             AND (?9 IS NULL OR i.number=?9)
-            AND i.project_id=?7 AND c.state_entry IS i.state_entry_version AND i.manually_parked=0,i.number
+            AND i.project_id=?7 AND c.state_entry IS i.state_entry_version AND i.manually_parked=0,i.number,",issue_facts!(),"
      FROM claims c INDEXED BY run_live_claims
      CROSS JOIN issues i ON i.id=c.issue_id
-     CROSS JOIN workflow_heads h ON h.id=i.workflow_id
+     CROSS JOIN workflow_heads h ON h.id=i.workflow_id ",issue_names_join!(),"
      WHERE c.run_id=?8 AND c.outcome IS NULL AND c.rowid>?1 AND c.rowid<=?2
-     ORDER BY c.rowid LIMIT ?6";
+     ORDER BY c.rowid LIMIT ?6");
 
 /// An owner issue operand, resolved inside the authorized operation.
 pub(crate) enum OwnerIssueOperand<'a> {
@@ -74,6 +113,11 @@ pub(crate) struct AgentIssueView {
     title: String,
     description: Option<String>,
     pub(crate) version: i64,
+    workflow_id: String,
+    workflow_name: Option<String>,
+    workflow_state_name: Option<String>,
+    workflow_state_kind: Option<String>,
+    effective_status: IssueStatus,
     workflow_state: Option<String>,
     state_entry_version: Option<i64>,
     workflow_revision: i64,
@@ -584,6 +628,11 @@ impl Store {
                     number: row.get(7)?,
                     title: row.get(2)?,
                     version: row.get(3)?,
+                    workflow_id: row.get(8)?,
+                    workflow_name: row.get(9)?,
+                    workflow_state_name: row.get(10)?,
+                    workflow_state_kind: row.get(11)?,
+                    effective_status: Some(projected_status(row, 11)?),
                     workflow_revision: row.get(4)?,
                     workflow_state: row.get(5)?,
                 });
@@ -636,9 +685,9 @@ impl Store {
 
 pub(super) fn read_agent_issue(db: &Connection, id: Uuid) -> Result<AgentIssueView> {
     Ok(db.query_row(
-        "SELECT i.number,i.task,i.version,i.workflow_state,i.state_entry_version,h.revision,i.description,
-                EXISTS(SELECT 1 FROM claims c WHERE c.issue_id=i.id AND c.outcome IS NULL)
-         FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.id=?",
+        concat!("SELECT i.number,i.task,i.version,i.workflow_state,i.state_entry_version,h.revision,i.description,
+                EXISTS(SELECT 1 FROM claims c WHERE c.issue_id=i.id AND c.outcome IS NULL),",issue_facts!(),"
+         FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id ",issue_names_join!(),"WHERE i.id=?"),
         [id.to_string()],
         |row| {
             Ok(AgentIssueView {
@@ -651,6 +700,12 @@ pub(super) fn read_agent_issue(db: &Connection, id: Uuid) -> Result<AgentIssueVi
                 state_entry_version: row.get(4)?,
                 workflow_revision: row.get(5)?,
                 claimed: row.get(7)?,
+                workflow_id: row.get(8)?,
+                workflow_name: row.get(9)?,
+                workflow_state_name: row.get(10)?,
+                workflow_state_kind: row.get(11)?,
+                effective_status: projected_status(row,11)?,
+
             })
         },
     )?)
