@@ -781,7 +781,7 @@ Add `--capability create-issue` when setting a grant to allow that actor to crea
 shunt --project work/ops issue create --title "Check the scheduled build" --blocked-by work/ops/42
 ```
 
-The HTTP equivalent is `POST /v1/projects/{project}/issues`. Select a project explicitly and use references from that project. New issues start in its default workflow and do not enter quarantine. The request does not accept a requested state. A workflow cannot start in a terminal state, so this endpoint does not create done issues.
+The HTTP equivalent is `POST /v1/projects/{project}/issues`. Select a project explicitly and use references from that project. New issues start in the current initial state of its default workflow or the workflow selected by `workflow_id`. They do not enter quarantine. The request does not accept a requested state. A workflow cannot start in a terminal state, so this endpoint does not create done issues.
 
 In a never-shared instance, the owner's runners are opted in by default. In an instance that has been shared, the issue starts without runner consent. Each runner owner can opt in their own runners with a direct-user key. Use the same request ID and intent to retry. A replacement key for the same actor can recover the receipt only while it has current creation authority. The issue history retains the actor, credential, and grant used for the original creation.
 

@@ -108,6 +108,10 @@ async fn triage_writes_use_one_scoped_request_and_return_only_public_receipts() 
     let description = "\0".repeat(8192);
     let create = json!({"project":"ops","title":title,"description":description,"request_id":ID});
     let create_body = json!({"title":title,"description":description,"request_id":ID,"blocks":[],"blocked_by":[],"duplicate_of":null});
+    let mut selected = create.clone();
+    selected["workflow_id"] = json!(ID);
+    let mut selected_body = create_body.clone();
+    selected_body["workflow_id"] = json!(ID);
     let edit = json!({"project":"ops","issue":"13","title":title,"base_version":4});
     let combined = json!({"project":"ops","issue":"13","title":title,"description":description,"base_version":4});
     let label =
@@ -128,6 +132,14 @@ async fn triage_writes_use_one_scoped_request_and_return_only_public_receipts() 
             "POST",
             ROOT.to_owned(),
             create_body,
+            json!({"issue_id":ID}),
+        ),
+        (
+            "create_issue",
+            selected,
+            "POST",
+            ROOT.to_owned(),
+            selected_body,
             json!({"issue_id":ID}),
         ),
         (
@@ -207,7 +219,7 @@ async fn triage_writes_use_one_scoped_request_and_return_only_public_receipts() 
         ),
         ("create_issue", &create, "request_id", json!("bad")),
         ("create_issue", &create, "blocked_by", json!(["13"])),
-        ("create_issue", &create, "workflow_id", json!(ID)),
+        ("create_issue", &create, "workflow_id", json!("not-a-uuid")),
         ("edit_issue_title", &edit, "issue", json!("../13")),
         ("edit_issue_title", &edit, "title", json!(" ")),
         ("edit_issue_title", &edit, "base_version", json!(0)),

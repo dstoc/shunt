@@ -136,11 +136,9 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
     invalid["requested_state"] = json!(WorkflowStateId::DONE);
     assert_eq!(create(CREATE, external, invalid).status(), 422);
 
-    for selector in [json!(workflow), json!(Uuid::new_v4())] {
-        let mut invalid = original.clone();
-        invalid["workflow_id"] = selector;
-        assert_eq!(create(CREATE, external, invalid).status(), 403);
-    }
+    let mut invalid = body("Unknown workflow selector");
+    invalid["workflow_id"] = json!(Uuid::new_v4());
+    assert_eq!(create(CREATE, external, invalid).status(), 404);
 
     let terminal = Uuid::new_v4();
     let invalid_graph = json!({
@@ -246,6 +244,27 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
             "transitions":[]
         }),
     ));
+    let mut explicit = body("Selected non-default workflow");
+    explicit["workflow_id"] = json!(new_workflow);
+    let selected = ok(create(CREATE, active, explicit));
+    let selected_path = format!("{CREATE}/{}", selected["issue_id"].as_str().unwrap());
+    let selected_before = ok(read(url, owner, &selected_path));
+    assert_eq!(
+        selected_before["workflow_revision"],
+        project_graph["revision"]
+    );
+    assert_eq!(selected_before["workflow_state"], initial.to_string());
+    let mut explicit_default = body("Explicitly selected default workflow");
+    explicit_default["workflow_id"] = json!(workflow);
+    let default_selected = ok(create(CREATE, active, explicit_default));
+    let default_selected_path = format!(
+        "{CREATE}/{}",
+        default_selected["issue_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        ok(read(url, owner, &default_selected_path))["workflow_revision"],
+        original_graph["revision"]
+    );
     let configured = ok(read(url, owner, "/v1/projects/ops/pickup"));
     patch(
         url,
@@ -307,6 +326,16 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
     success(maintenance("restore").arg(&bundle).arg(&copy));
     let (restored_server, restored_instance) = NamedInstance::open(copy, "work", owner.to_owned());
     let restored = restored_instance.url.as_str();
+    let selected_after = ok(read(restored, owner, &selected_path));
+    assert_eq!(
+        selected_after["workflow_revision"],
+        project_graph["revision"]
+    );
+    assert_eq!(selected_after["workflow_state"], initial.to_string());
+    assert_eq!(
+        ok(read(restored, owner, &default_selected_path))["workflow_revision"],
+        original_graph["revision"]
+    );
     assert_eq!(ok(read(restored, owner, &consent))["allowed"], true);
     assert_eq!(ok(read(restored, owner, &shared_consent))["allowed"], true);
     assert_eq!(
@@ -405,7 +434,12 @@ fn integration_creation_requires_ordinary_issue_provenance_in_backup() {
     let original_manifest: Value =
         serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
 
-    for case in ["missing-state", "second-origin"] {
+    for case in [
+        "missing-state",
+        "second-origin",
+        "malformed-selector",
+        "null-selector",
+    ] {
         fs::write(&image, &original_image).unwrap();
         let database = Connection::open(&image).unwrap();
         let update = |statement, params: &[&dyn rusqlite::ToSql]| {
@@ -415,6 +449,16 @@ fn integration_creation_requires_ordinary_issue_provenance_in_backup() {
             update(
                 "UPDATE issues SET workflow_state=NULL,state_entry_version=NULL WHERE id=?1",
                 rusqlite::params![issue],
+            );
+        } else if matches!(case, "malformed-selector" | "null-selector") {
+            let intent = if case == "null-selector" {
+                "[[],[],null,null]"
+            } else {
+                "[[],[],null,42]"
+            };
+            update(
+                "UPDATE issues SET initial_links=?1 WHERE id=?2",
+                rusqlite::params![intent, issue],
             );
         } else {
             // Keep the live state; the second origin alone contradicts ordinary creation.

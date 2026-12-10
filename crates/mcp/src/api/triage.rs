@@ -30,6 +30,7 @@ const _: () =
 struct Create {
     project: String,
     request_id: Uuid,
+    workflow_id: Option<Uuid>,
     title: String,
     description: Option<String>,
 }
@@ -59,7 +60,7 @@ struct Label {
     label: String,
     operation: LabelOperation,
 }
-const CREATE_RECOVERY: &str = "Issue creation outcome unknown. Resend only the original project, request ID, title and description.";
+const CREATE_RECOVERY: &str = "Issue creation outcome unknown. Resend only the original project, request ID, workflow selector, title and description.";
 const EDIT_RECOVERY: &str = "Issue edit outcome unknown. Inspect the current issue before deciding whether to make another edit.";
 
 async fn write(request: reqwest::RequestBuilder, create: bool) -> Result<Response> {
@@ -111,6 +112,7 @@ impl Api {
                 let Create {
                     project,
                     request_id,
+                    workflow_id,
                     title,
                     description,
                 } = parse(args)?;
@@ -129,7 +131,7 @@ impl Api {
                         request_id,
                         title,
                         description,
-                        workflow_id: None,
+                        workflow_id,
                         blocked_by: Default::default(),
                         blocks: Default::default(),
                         duplicate_of: None,
@@ -231,9 +233,9 @@ pub(super) fn tools() -> [Value; 4] {
     let base = json!({"type":"integer","minimum":1,"description":"Observed issue version."});
     let mut create = tool(
         CREATE,
-        "Create an issue in the project's default workflow. Requires create-issue. If the outcome is uncertain, reuse the same request UUID, project and content.",
+        "Create an issue in the selected workflow's initial state. If omitted, use the project's default workflow. Requires create-issue. To retry an uncertain result, use the same request UUID, project, workflow selector and content.",
         schema(
-            json!({"project":project,"request_id":request_id_schema(),"title":title,"description":{"type":"string","maxLength":ISSUE_DESCRIPTION_LIMIT,"description":"Optional description up to 8192 UTF-8 bytes."}}),
+            json!({"project":project,"request_id":request_id_schema(),"workflow_id":{"type":"string","format":"uuid","description":"Optional active workflow UUID within this instance. Defaults to the project's workflow."},"title":title,"description":{"type":"string","maxLength":ISSUE_DESCRIPTION_LIMIT,"description":"Optional description up to 8192 UTF-8 bytes."}}),
             &["project", "title"],
         ),
         false,
