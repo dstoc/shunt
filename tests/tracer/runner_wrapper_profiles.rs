@@ -41,7 +41,11 @@ with os.fdopen(write, "wb") as handoff:
 os.dup2(read, 0)
 os.close(read)
 os.environ["HOME"] = "/fixture-container/home"
-os.environ["SHUNT_FIXTURE_EXECUTOR_SECRET"] = "unused synthetic executor secret"
+os.environ["FIXTURE_CONTAINER_SETTING"] = "set by wrapper"
+key_path = target.with_suffix(".run-key")
+with os.fdopen(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as key_file:
+    key_file.write(os.environ.pop("SHUNT_API_KEY"))
+os.environ["SHUNT_API_KEY_FILE"] = str(key_path)
 os.execv(command[0], command)
 "#;
 
@@ -55,12 +59,14 @@ assert "SHUNT_FIXTURE_PARENT_SECRET" not in os.environ
 assert os.environ["HTTP_PROXY"] == "http://127.0.0.1:9"
 assert os.environ["https_proxy"] == "http://127.0.0.1:9"
 assert os.environ["NO_PROXY"] == "127.0.0.1"
-assert "SHUNT_EXECUTOR_WORKSPACE_PARENT" not in os.environ
-assert "SHUNT_FIXTURE_EXECUTOR_SECRET" not in os.environ
+assert "SHUNT_API_KEY_FILE" not in os.environ
 if marker == "wrapped profile argument":
     assert os.environ["HOME"] == "/fixture-container/home"
+    assert os.environ["FIXTURE_CONTAINER_SETTING"] == "set by wrapper"
+    assert pathlib.Path.cwd().parent == pathlib.Path(os.environ["SHUNT_EXECUTOR_WORKSPACE_PARENT"])
 else:
     assert "HOME" not in os.environ
+    assert "FIXTURE_CONTAINER_SETTING" not in os.environ
 target = pathlib.Path(record)
 temp = target.with_suffix(".tmp")
 temp.write_text(json.dumps({

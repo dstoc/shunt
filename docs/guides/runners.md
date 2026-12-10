@@ -156,11 +156,12 @@ subdirectories. A run without repositories still gets a workspace. Read the
 launch JSON from stdin to get the run's selected model and effort and its
 context. Read the prompt text from `context.instructions` and skill files from
 `context.skills`. The command also gets the run key and `SHUNT_AGENT_CLI`, which
-identifies the Shunt executable it can use for issue operations. Don't assume
-the daemon's shell environment carries over to the command. Shunt does forward
-standard HTTP proxy and bypass variables across runner, executor, and harness
-launches. A container launcher may set its own proxy and bypass variables inside
-the container. Set `NO_PROXY` for Shunt origins that should use a direct
+identifies the Shunt executable it can use for issue operations. The harness
+inherits the environment of `shunt execute` itself, including `HOME` and any
+other variables set by the container or executor wrapper. Only put variables in
+that environment if the harness should see them. The runner still filters its
+own shell environment before starting the executor, but forwards standard HTTP
+proxy and bypass variables. Set `NO_PROXY` for Shunt origins that should use a direct
 connection; if the proxy inspects TLS, install its CA in the executor and harness
 environment's trusted roots.
 
