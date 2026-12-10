@@ -951,6 +951,7 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
     let mut expected = observed.clone();
     expected["version"] = claimed_receipt["issue_version"].clone();
     expected["claimed"] = json!(true);
+    expected["effective_status"] = json!("claimed");
     assert_eq!(claimed, expected);
     let proposal: Value = post(
         &format!("{origin}/v1/agents/{run}/issues"),
@@ -974,6 +975,11 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
             "title": "pending observation",
             "description": null,
             "version": 1,
+            "workflow_id": observed["workflow_id"],
+            "workflow_name": "Starter",
+            "workflow_state_name": null,
+            "workflow_state_kind": null,
+            "effective_status": "quarantined",
             "workflow_state": null,
             "state_entry_version": null,
             "workflow_revision": shunt::workflow::WORKFLOW_REVISION,
