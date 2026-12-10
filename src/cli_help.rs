@@ -877,7 +877,14 @@ mod tests {
         assert!(wire["next_cursor"].is_null());
         assert!(list.contains("next_cursor: string | null"));
         assert!(list.contains("items: Array<IssueSummary>"));
-        check_fields(wire["items"][0].clone(), &list);
+        let mut item = wire["items"][0].clone();
+        assert_eq!(
+            item.as_object_mut().unwrap().remove("effective_status"),
+            Some(json!("quarantined"))
+        );
+        assert!(list.contains("effective_status: IssueStatus | null"));
+        assert!(list.contains("type IssueStatus = \"quarantined\""));
+        check_fields(item, &list);
         assert!(!list.contains("bigint"));
     }
 
