@@ -726,10 +726,12 @@ fn executor_command(
             "executor wrapper requires an assignment target"
         );
         let mut command = Command::new(program);
-        command.args(args).arg(binary);
+        command.args(args);
         command
     } else {
-        Command::new(binary)
+        let mut command = Command::new(binary);
+        command.args(["execute", "--"]);
+        command
     };
     command
         .env_clear()
@@ -747,8 +749,6 @@ fn executor_command(
             .env("SHUNT_STATE", target.state);
     }
     command
-        .arg("execute")
-        .arg("--")
         .args(&config.command.command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
@@ -1038,7 +1038,7 @@ test "$SHUNT_STATE" = 'Ready for review'
 test "$SHUNT_EXECUTOR_USAGE_PARENT" = /tmp/uncreated-usage-fixture
 test -z "${HOME+x}"
 test "$#" = 5
-test "$1" = /absolute/shunt
+test "$1" = /container/shunt
 test "$2" = execute
 test "$3" = --
 test "$4" = /bin/true
@@ -1053,9 +1053,17 @@ printf '%s\n' '47c36ffa-0ffe-4898-b877-2dc2ba48d298'
             },
             workspace_parent: None,
             wrapper: Some(
-                ["/bin/sh", "-ec", script, "fixture"]
-                    .map(Into::into)
-                    .to_vec(),
+                [
+                    "/bin/sh",
+                    "-ec",
+                    script,
+                    "fixture",
+                    "/container/shunt",
+                    "execute",
+                    "--",
+                ]
+                .map(Into::into)
+                .to_vec(),
             ),
         };
         let target = ExecutorTarget {
@@ -1090,6 +1098,39 @@ printf '%s\n' '47c36ffa-0ffe-4898-b877-2dc2ba48d298'
         assert_eq!(
             got.unwrap(),
             Uuid::parse_str("47c36ffa-0ffe-4898-b877-2dc2ba48d298").unwrap()
+        );
+    }
+
+    #[test]
+    fn default_executor_uses_the_running_binary_and_execute_separator() {
+        let config = ExecutorConfig {
+            command: CommandConfig {
+                command: ["/bin/true", "--harness-flag", "a single argument"]
+                    .map(Into::into)
+                    .to_vec(),
+            },
+            wrapper: None,
+            workspace_parent: None,
+        };
+        let command = executor_command(
+            Path::new("/absolute/shunt"),
+            "http://127.0.0.1:34343",
+            Path::new("/tmp/uncreated-usage-fixture"),
+            &config,
+            "sk-shr-fixture",
+            None,
+        )
+        .unwrap();
+        assert_eq!(command.get_program(), "/absolute/shunt");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "execute",
+                "--",
+                "/bin/true",
+                "--harness-flag",
+                "a single argument"
+            ]
         );
     }
 

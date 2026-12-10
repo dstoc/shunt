@@ -154,7 +154,7 @@ slots = 1
 harness = "wrapped-test"
 enabled_agents = ["work/default"]
 models = [{{ model = "local-command", effort = "fixed" }}]
-executor = ["/usr/bin/python3", {}, {}]
+executor = ["/usr/bin/python3", {}, {}, {}, "execute", "--"]
 command = ["/usr/bin/python3", {}, {}, {}, "wrapped profile argument"]
 [profiles.regular]
 slots = 1
@@ -166,6 +166,7 @@ command = ["/usr/bin/python3", {}, {}, {}, "regular profile argument"]
             instance.origin,
             quoted(&wrapper),
             quoted(&wrapped_env),
+            quoted(Path::new(env!("CARGO_BIN_EXE_shunt"))),
             quoted(&harness),
             quoted(&wrapped),
             quoted(&gate),

@@ -210,7 +210,7 @@ slots = 1
 harness = "local-command"
 enabled_agents = ["work/default"]
 models = [{ model = "local-command", effort = "fixed" }]
-executor = ["/bin/env", "test=one argument"]
+executor = ["/bin/env", "test=one argument", "/container/shunt", "execute", "--"]
 command = ["/bin/echo", "read stdin"]
 "#;
 
