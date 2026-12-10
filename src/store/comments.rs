@@ -463,14 +463,6 @@ fn append_in(
     project_archive::allow_issue_write(tx, issue)?;
     if run.is_some() {
         restore::allow_work(tx)?;
-        let claimed: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM claims WHERE issue_id=? AND outcome IS NULL)",
-            [issue],
-            |row| row.get(0),
-        )?;
-        if claimed {
-            return Err(Error::Conflict("issue already claimed"));
-        }
     }
     validate_body(&request.body).map_err(Error::Invalid)?;
     let version = issue_version(tx, issue)?;
