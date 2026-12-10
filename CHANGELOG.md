@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.3](https://github.com/dstoc/shunt/compare/v0.4.2...v0.4.3) (2026-12-10)
+
+
+### Features
+
+* **cli:** add issue queue, settled runs, and proposal discovery ([#350](https://github.com/dstoc/shunt/issues/350)) ([46c7762](https://github.com/dstoc/shunt/commit/46c7762fb9b52b30c5dbad6adf48f96f5292bf7f))
+* **issues:** make common write versions optional and support description edits ([#353](https://github.com/dstoc/shunt/issues/353)) ([1672722](https://github.com/dstoc/shunt/commit/1672722f4de076096d7c124fe1ce13107b6ab090))
+* **mcp:** read issue artifact contents ([#352](https://github.com/dstoc/shunt/issues/352)) ([41076a7](https://github.com/dstoc/shunt/commit/41076a7ba5e453ee47a32d649a5a9303894d2954))
+
 ## [0.4.2](https://github.com/dstoc/shunt/compare/v0.4.1...v0.4.2) (2026-12-09)
 
 
