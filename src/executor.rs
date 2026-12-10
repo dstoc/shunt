@@ -15,6 +15,7 @@ use crate::client::{Api, until_acknowledged};
 use crate::store::agents::AgentInputs;
 
 pub(crate) const USAGE_PARENT: &str = "SHUNT_EXECUTOR_USAGE_PARENT";
+pub(crate) const WORKSPACE_PARENT: &str = "SHUNT_EXECUTOR_WORKSPACE_PARENT";
 
 #[derive(clap::Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +30,8 @@ pub struct CommandConfig {
 pub(crate) struct ExecutorConfig {
     pub(crate) command: CommandConfig,
     pub(crate) wrapper: Option<Vec<OsString>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workspace_parent: Option<std::path::PathBuf>,
 }
 
 impl ExecutorConfig {
@@ -136,7 +139,8 @@ pub fn execute(endpoint: &str, config: CommandConfig) -> Result<()> {
             .iter()
             .map(|repo| (&repo.repository, repo.checkout_dir.as_str()))
             .collect::<Vec<_>>();
-        let workspace = Workspace::prepare(&declarations)?;
+        let parent = std::env::var_os(WORKSPACE_PARENT);
+        let workspace = Workspace::prepare_in(&declarations, parent.as_deref().map(Path::new))?;
         checkouts.clone_from(&workspace.checkouts);
         run_command(&config, &workspace, &launch, &harness_env)
     })();

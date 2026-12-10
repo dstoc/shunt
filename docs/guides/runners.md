@@ -48,6 +48,12 @@ shunt runner --config runner.toml
 
 - A relative `key_file` is relative to the TOML file. The first argument in
   `command` and `executor` must be an absolute executable path.
+- To keep run workspaces out of the system temporary directory, add
+  `workspace_parent = "~/workspaces"` under `[runner]`. Create the parent first
+  and give the runner permission to write there. `~/` uses the runner's
+  `HOME`; other relative paths are relative to the TOML file. All profiles
+  still get separate temporary workspaces, removed on normal executor exit.
+  Omit the setting to keep the existing temporary-directory behavior.
 - `runner.slots` caps concurrent runs across all profiles. `profiles.check`
   can use at most one slot, and neither profile can run when both shared slots
   are occupied.

@@ -36,6 +36,7 @@ struct Server {
 struct Runner {
     key_file: PathBuf,
     slots: u16,
+    workspace_parent: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -74,6 +75,30 @@ fn argv(value: Vec<String>, label: &str) -> Result<Vec<OsString>> {
     Ok(value.into_iter().map(Into::into).collect())
 }
 
+fn workspace_parent(config: &Path, configured: &Path, home: Option<&Path>) -> Result<PathBuf> {
+    ensure!(
+        !configured.as_os_str().is_empty(),
+        "runner workspace_parent is empty"
+    );
+    let path = if let Ok(relative) = configured.strip_prefix("~") {
+        home.filter(|path| path.is_absolute())
+            .context("runner workspace_parent starts with ~ but HOME is not an absolute path")?
+            .join(relative)
+    } else if configured.is_absolute() {
+        configured.to_owned()
+    } else {
+        config
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(configured)
+    };
+    let path = path
+        .canonicalize()
+        .context("resolve runner workspace_parent directory")?;
+    ensure!(path.is_dir(), "runner workspace_parent must be a directory");
+    Ok(path)
+}
+
 fn parse(path: &Path, input: &str) -> Result<Config> {
     let config: FileConfig = toml::from_str(input).map_err(|error| {
         // The TOML source could contain an accidentally pasted credential.
@@ -87,6 +112,13 @@ fn parse(path: &Path, input: &str) -> Result<Config> {
         });
         anyhow::anyhow!("invalid runner TOML configuration at line {line}")
     })?;
+    let home = std::env::var_os("HOME");
+    let workspace_parent = config
+        .runner
+        .workspace_parent
+        .as_deref()
+        .map(|value| workspace_parent(path, value, home.as_deref().map(Path::new)))
+        .transpose()?;
     let mut groups = Vec::with_capacity(config.profiles.len());
     let mut profiles = BTreeMap::new();
     for (name, profile) in config.profiles {
@@ -112,7 +144,11 @@ fn parse(path: &Path, input: &str) -> Result<Config> {
             .executor
             .map(|value| argv(value, "profile executor"))
             .transpose()?;
-        let executor = ExecutorConfig { command, wrapper };
+        let executor = ExecutorConfig {
+            command,
+            wrapper,
+            workspace_parent: workspace_parent.clone(),
+        };
         executor.validate()?;
         profiles.insert(name, executor);
     }
@@ -206,6 +242,30 @@ command = ["/bin/echo", "read stdin"]
         for local_only in [&key[..], "test=one argument", "read stdin", "runner.key"] {
             assert!(!wire.contains(local_only));
         }
+    }
+
+    #[test]
+    fn workspace_parent_resolves_home_and_config_relative_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("runner.toml");
+        let parent = root.path().join("run workspaces");
+        std::fs::create_dir(&parent).unwrap();
+        let absolute = parent.canonicalize().unwrap();
+        for path in [
+            &parent,
+            Path::new("run workspaces"),
+            Path::new("~/run workspaces"),
+        ] {
+            assert_eq!(
+                workspace_parent(&config, path, Some(root.path())).unwrap(),
+                absolute
+            );
+        }
+        assert!(workspace_parent(&config, Path::new("~/run workspaces"), None).is_err());
+        assert!(workspace_parent(&config, Path::new("missing"), Some(root.path())).is_err());
+        assert!(workspace_parent(&config, Path::new(""), Some(root.path())).is_err());
+        std::fs::write(&config, "not a directory").unwrap();
+        assert!(workspace_parent(&config, &config, Some(root.path())).is_err());
     }
 
     #[test]

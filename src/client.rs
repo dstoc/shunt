@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use shunt::protocol::*;
 use shunt::runner_declaration::{Declaration, Group, Pair, PickupScope};
 
-use crate::executor::{CommandConfig, ExecutorConfig, ExecutorInput, USAGE_PARENT};
+use crate::executor::{
+    CommandConfig, ExecutorConfig, ExecutorInput, USAGE_PARENT, WORKSPACE_PARENT,
+};
 use crate::restore::ActivationConflict;
 use crate::store::agent_work::{Availability, Register};
 
@@ -357,6 +359,7 @@ impl RunnerConfig {
                 command: self.command,
             },
             wrapper: None,
+            workspace_parent: None,
         };
         config.validate()?;
         let declaration = direct_declaration(self.enabled_agents)?;
@@ -734,6 +737,9 @@ fn executor_command(
         .env(USAGE_PARENT, capture)
         .env(SERVER_ENV, endpoint)
         .env(crate::api_key::ENV, run_key);
+    if let Some(parent) = &config.workspace_parent {
+        command.env(WORKSPACE_PARENT, parent);
+    }
     if let Some(target) = target {
         command
             .env("SHUNT_PROJECT", target.project)
@@ -1045,6 +1051,7 @@ printf '%s\n' '47c36ffa-0ffe-4898-b877-2dc2ba48d298'
             command: CommandConfig {
                 command: ["/bin/true", "a single argument"].map(Into::into).to_vec(),
             },
+            workspace_parent: None,
             wrapper: Some(
                 ["/bin/sh", "-ec", script, "fixture"]
                     .map(Into::into)
@@ -1093,6 +1100,7 @@ printf '%s\n' '47c36ffa-0ffe-4898-b877-2dc2ba48d298'
                 command: vec!["/bin/true".into()],
             },
             wrapper: Some(vec!["/bin/true".into()]),
+            workspace_parent: None,
         };
         for (key, error) in [
             ("sk-shn-fixture", "does not contain a run key"),
