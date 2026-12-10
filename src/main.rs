@@ -63,8 +63,8 @@ struct Cli {
 enum Command {
     /// Serve a private MCP connection.
     ///
-    /// SHUNT_SERVER selects the upstream Shunt API: use an HTTPS origin or a
-    /// numeric loopback HTTP origin (default: http://127.0.0.1:3000).
+    /// The upstream Shunt API must use an HTTPS origin or a numeric loopback
+    /// HTTP origin (default: http://127.0.0.1:3000).
     Mcp {
         /// Path to the MCP configuration file.
         #[arg(long)]
