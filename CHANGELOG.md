@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.5](https://github.com/dstoc/shunt/compare/v0.4.4...v0.4.5) (2026-12-10)
+
+
+### Features
+
+* log runner and MCP activity to stdout ([#360](https://github.com/dstoc/shunt/issues/360)) ([c00e14c](https://github.com/dstoc/shunt/commit/c00e14c963d3801a0c33c1b1c25732c3f5d76f22))
+
+
+### Bug Fixes
+
+* **runner:** back off failures before the first claim ([#359](https://github.com/dstoc/shunt/issues/359)) ([0f04c48](https://github.com/dstoc/shunt/commit/0f04c48c4ce4e614db041e3d9cf0a4ce86a8e056))
+
 ## [0.4.4](https://github.com/dstoc/shunt/compare/v0.4.3...v0.4.4) (2026-12-10)
 
 
