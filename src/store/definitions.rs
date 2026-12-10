@@ -1025,11 +1025,9 @@ mod tests {
             (original.id.to_string(), original.states[1].id.to_string())
         );
 
-        store.create_workflow(USER, &serde_json::to_vec(&graph(301, "Build"))?)?;
         assert!(matches!(
-            store.create_with_workflow_selector(USER, project, create(Uuid::new_v4(), "Build")),
-            Err(Error::AmbiguousWorkflow(ids))
-                if ids == vec![replacement.id, Uuid::from_u128(301)]
+            store.create_workflow(USER, &serde_json::to_vec(&graph(301, "Build"))?),
+            Err(Error::Invalid("workflow conflicts with another current definition"))
         ));
         assert_eq!(
             store
