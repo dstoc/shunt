@@ -1536,6 +1536,19 @@ fn write_issue_detail(mut out: impl std::io::Write, bytes: &[u8]) -> Result<()> 
     Ok(())
 }
 
+fn print_json(bytes: &[u8]) -> Result<()> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    // A write may already be committed when its receipt cannot reach stdout.
+    use std::io::Write;
+    writeln!(
+        std::io::stdout().lock(),
+        "{}",
+        serde_json::to_string_pretty(&value)?
+    )
+    .context("could not write Shunt response to stdout")?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod issue_detail_table_tests {
     use super::*;
@@ -1575,17 +1588,4 @@ mod issue_detail_table_tests {
         }
         Ok(())
     }
-}
-
-fn print_json(bytes: &[u8]) -> Result<()> {
-    let value: serde_json::Value = serde_json::from_slice(bytes)?;
-    // A write may already be committed when its receipt cannot reach stdout.
-    use std::io::Write;
-    writeln!(
-        std::io::stdout().lock(),
-        "{}",
-        serde_json::to_string_pretty(&value)?
-    )
-    .context("could not write Shunt response to stdout")?;
-    Ok(())
 }
