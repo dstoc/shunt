@@ -482,7 +482,7 @@ Use the direct user key. List runs in the selected instance that still hold a ru
 SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --instance work agent list
 ```
 
-`agent list` calls `GET /v1/agents`. Its JSON array shows the run ID, project, workflow, state, runner, model, effort, and status: `assigned`, `running`, or `stop_pending`. A run awaiting verified stop stays in the list until its runner acknowledges stop. Completed runs without a stop hold are omitted. A cooling profile appears as a separate `backing_off` entry with its runner, profile, reason, and `retry_at` in UTC Unix seconds. Use `shunt --instance work agent history RUN` to inspect a run after it leaves the list.
+`agent list` calls `GET /v1/agents`. Its JSON array shows the run ID, project, workflow, state, runner, model, effort, and status: `assigned`, `running`, or `stop_pending`. A settled run awaiting stop stays in the list until its supervisor acknowledges stop or a fresh daemon starts with the same runner key. Startup releases those settled holds and records an assumed stop; an ordinary stream reconnect does not. Startup does not release active runs or satisfy a restore hold. Completed runs without a stop hold are omitted. A cooling profile appears as a separate `backing_off` entry with its runner, profile, reason, and `retry_at` in UTC Unix seconds. Use `shunt --instance work agent history RUN` to inspect a run after it leaves the list.
 
 ```sh
 SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --instance work agent cancel "$run"
@@ -647,7 +647,7 @@ Use `shunt --instance work agent history "$run_id"` to inspect the run’s stabl
 
 The executor passes a fresh `SHUNT_USAGE_FILE` path to the trusted command for each attempt. Write the complete JSON report there before the command exits, including on a nonzero exit. The executor reads the report and removes its temporary capture directory on normal exit. The daemon removes the attempt directory after it verifies that the execution tree has stopped. This also covers an executor killed while the daemon remains in control. A missing, invalid or oversized report leaves usage unknown. Keep credentials out of the report.
 
-Loss of the daemon or host before cleanup, failure to verify local stop, or a filesystem error can leave a private `shunt-usage-<run-id>-<suffix>` directory in the daemon's temporary directory (`$TMPDIR`, or `/tmp` when unset). After you confirm that the original executor and all its descendants have stopped, remove only the directory owned by the runner account that matches the affected run ID. Any server stop hold still requires its ordinary reconciliation.
+Loss of the daemon or host before cleanup, failure to verify local stop, or a filesystem error can leave a private `shunt-usage-<run-id>-<suffix>` directory in the daemon's temporary directory (`$TMPDIR`, or `/tmp` when unset). After you confirm that the original executor and all its descendants have stopped, remove only the directory owned by the runner account that matches the affected run ID. At daemon startup, Shunt releases settled capacity holds for the same runner and key; this does not clean up the old directory or confirm that a process stopped.
 
 ### Export settled agent runs by time
 

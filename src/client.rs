@@ -515,7 +515,9 @@ fn run_runner(
     config: RunnerCommands,
     slots: usize,
 ) -> Result<()> {
-    let holds = until_acknowledged(api.get("/v1/runner/holds", &key))?;
+    // A fresh daemon may assume its settled predecessors have stopped.
+    // Stream reconnects within this daemon do not repeat startup recovery.
+    let holds = until_acknowledged(api.post("/v1/runner/holds", &key, &()))?;
     for id in serde_json::from_slice::<Vec<Uuid>>(&holds)? {
         runner_activity(RunnerActivity::CapacityHeld { run_id: id });
         eprintln!("runner capacity held for {id}: local stop evidence unavailable");

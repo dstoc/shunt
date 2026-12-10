@@ -70,7 +70,7 @@ pub(super) fn routes(
                 .layer(DefaultBodyLimit::max(256)),
         )
         .route(crate::store::runner_activity::PATH, get(activity))
-        .route("/v1/runner/holds", get(holds))
+        .route("/v1/runner/holds", get(holds).post(recover_holds))
         .route(
             "/v1/work-availability",
             post(availability::open).layer(DefaultBodyLimit::max(4096)),
@@ -168,6 +168,33 @@ async fn holds(
     Ok(Json(
         app.registry(move |db, keys| db.stop_holds(keys, &key))
             .await?,
+    ))
+}
+
+async fn recover_holds(
+    State(app): State<Deployment>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<Uuid>>, ApiError> {
+    let key = bearer(&headers)?;
+    let instances = app.instances.clone();
+    Ok(Json(
+        app.registry(move |db, keys| {
+            let runner = db.authenticate_runner(keys, &key)?;
+            if runner.retired {
+                return Err(Error::Unauthorized);
+            }
+            for id in db.stop_hold_instances(runner)? {
+                let (app, _) = instances.get(&id).ok_or(Error::InvalidActivity)?;
+                let mut store = app.store.lock().map_err(|_| Error::InvalidActivity)?;
+                let holds = store.settled_stop_holds(runner)?;
+                if !holds.is_empty() {
+                    store.release_startup_holds(runner, &holds)?;
+                    app.wake.send_replace(());
+                }
+            }
+            db.stop_holds(keys, &key)
+        })
+        .await?,
     ))
 }
 

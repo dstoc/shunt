@@ -1075,12 +1075,12 @@ pub(crate) const LIFECYCLE_EVIDENCE: &str = "
            min(a.sequence) FILTER (WHERE a.kind='agent_started'
                AND a.actor=r.id AND a.issue_id IS NULL AND a.claim_id IS NULL
                AND a.sequence>r.agent_activity_cutoff) AS started,
-           count(*) FILTER (WHERE a.kind='local_stop_verified') AS stops,
-           min(a.sequence) FILTER (WHERE a.kind='local_stop_verified' AND a.actor=r.runner
+           count(*) FILTER (WHERE a.kind IN ('local_stop_verified','local_stop_assumed')) AS stops,
+           min(a.sequence) FILTER (WHERE a.kind IN ('local_stop_verified','local_stop_assumed') AND a.actor=r.runner
                AND a.issue_id IS NULL AND a.claim_id IS NULL
                AND a.sequence>r.settlement_sequence) AS stopped
     FROM activity a JOIN lifecycle_runs r ON r.id=a.run_id
-    WHERE a.kind IN ('agent_registered','agent_started','local_stop_verified')
+    WHERE a.kind IN ('agent_registered','agent_started','local_stop_verified','local_stop_assumed')
     GROUP BY a.run_id";
 
 pub(crate) const INVALID_LIFECYCLE: &str = "

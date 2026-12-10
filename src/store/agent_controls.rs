@@ -281,11 +281,11 @@ impl Store {
                     r.recovery,r.settlement_timestamp
              FROM activity a CROSS JOIN runs r ON r.id=a.run_id
              CROSS JOIN runners t ON t.id=r.runner
-             WHERE a.sequence<=?1 AND a.sequence>?4 AND a.kind IN ('run_finished','agent_cancelled','local_stop_verified')
+             WHERE a.sequence<=?1 AND a.sequence>?4 AND a.kind IN ('run_finished','agent_cancelled','local_stop_verified','local_stop_assumed')
                AND r.issue_id IS NULL AND r.stop_pending=0 AND r.settlement_sequence IS NOT NULL
                AND t.owner=?2
                AND ((r.execution_id IS NULL AND a.sequence=r.settlement_sequence)
-                    OR (r.execution_id IS NOT NULL AND a.kind='local_stop_verified'))
+                    OR (r.execution_id IS NOT NULL AND a.kind IN ('local_stop_verified','local_stop_assumed')))
              ORDER BY a.sequence DESC LIMIT ?3",
         )?;
         let mut rows = stmt.query(params![

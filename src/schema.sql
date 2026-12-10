@@ -561,6 +561,7 @@ CREATE TABLE activity (
             AND workflow_state IS NOT NULL AND run_id IS NULL AND claim_id IS NULL AND action IS NULL
         WHEN kind IN ('agent_started','agent_cancelled')
             THEN issue_id IS NULL AND run_id IS NOT NULL
+        WHEN kind='local_stop_assumed' THEN issue_id IS NULL AND run_id IS NOT NULL AND claim_id IS NULL
         WHEN kind IN ('run_finished','local_stop_verified','log_appended')
             THEN issue_id IS NOT NULL OR run_id IS NOT NULL
         ELSE issue_id IS NOT NULL
