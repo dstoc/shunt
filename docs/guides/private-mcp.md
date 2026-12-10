@@ -41,7 +41,7 @@ not stdout.
 | `take_routed_issue_action` | Uses the same grant and routing checks. Pass the observed issue version, workflow revision, action ID, and evidence version IDs required by that action. |
 | `list_runs`, `show_run` | Require `read-runs` in the named project. List up to 32 runs per page or show one run and up to 32 claim outcomes. |
 | `list_run_usage`, `show_run_usage` | Require `read-usage` in the named project. List up to 32 settled runs per page or show usage for one settled run. |
-| `create_issue` | Requires `create-issue`. Supply a nonblank title, and an optional description (each at most 8192 UTF-8 bytes). Uses the project default workflow, without initial relations. Retry an uncertain creation only with the same project, UUID, and content. |
+| `create_issue` | Requires `create-issue`. Supply a nonblank title, and an optional description (each at most 8192 UTF-8 bytes). Optional `workflow_id` selects an active workflow in the instance. Otherwise uses the project default. Always starts in the current initial state, without initial relations. Retry an uncertain creation only with the same project, request UUID, workflow selector, and content. |
 | `edit_issue` | Requires `edit-issue`. Set a title, a description, or both in one write. Use an empty description to clear it. Omit `base_version` to use the current issue. |
 | `edit_issue_title` | Requires `edit-issue`. Replaces the title; omit `base_version` to use the current issue. Even an unchanged title advances the version. |
 | `change_issue_label` | Requires `edit-issue` or legacy `edit-labels`. Add or remove one exact, case-sensitive label at the observed issue version. The receipt reports the resulting version and whether the label changed. |

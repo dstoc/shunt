@@ -520,9 +520,6 @@ impl Store {
     ) -> Result<Created> {
         let tx = self.db.transaction()?;
         let creator = authorize(&tx, &self.keys)?;
-        if request.workflow_id.is_some() && creator.direct_user().is_none() {
-            return Err(Error::Unauthorized);
-        }
         if !tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",
             [project],

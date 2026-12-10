@@ -423,7 +423,7 @@ enum Issue {
     },
     /// Create an issue in the selected project.
     Create {
-        /// Workflow UUID. Defaults to the project workflow.
+        /// Workflow UUID for members or integrations. Defaults to the project workflow.
         #[arg(long)]
         workflow_id: Option<Uuid>,
         /// Issue title.
@@ -1239,7 +1239,10 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
                 } => {
                     anyhow::ensure!(
                         workflow_id.is_none()
-                            || api_key::Kind::of(&key) == Some(api_key::Kind::Owner),
+                            || matches!(
+                                api_key::Kind::of(&key),
+                                Some(api_key::Kind::Owner | api_key::Kind::Integration)
+                            ),
                         "issue create does not accept --workflow-id in this context"
                     );
                     let description = issue_create::description(description)?;
