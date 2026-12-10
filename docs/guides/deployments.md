@@ -20,7 +20,9 @@ key without TLS, including on any separate forwarding hop outside the Tailnet.
 For HTTPS, keep Shunt on loopback and run a TLS reverse proxy in front of it.
 Set `SHUNT_SERVER` to the proxy's HTTPS origin. The CLI verifies its
 certificate. If you use a private CA, install it in the system trust store
-where the CLI, runner, and executor run. Shunt itself still serves HTTP.
+where the CLI, runner, executor, and MCP adapter run. The MCP adapter accepts
+HTTPS or numeric loopback HTTP for its upstream Shunt API. Its tunnel-facing
+listener stays on loopback. Shunt itself still serves HTTP.
 
 Run the local maintenance commands from the directory containing
 `server.seed` and `deployment`. If you followed the quickstart in this
