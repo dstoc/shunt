@@ -214,6 +214,19 @@ fn mcp_entry_point_uses_current_integration_reads_and_routed_comments() {
     let issue = call(&url, "show_issue", select.clone());
     assert_eq!(issue["isError"], false, "{issue}");
     assert_eq!(issue["structuredContent"]["title"], "MCP rehearsal");
+    let item = &list["structuredContent"]["items"][0];
+    for field in [
+        "workflow_id",
+        "workflow_name",
+        "workflow_state",
+        "workflow_state_name",
+        "workflow_state_kind",
+        "effective_status",
+    ] {
+        assert!(item[field].is_string(), "{field}: {item}");
+        assert_eq!(item[field], issue["structuredContent"][field], "{field}");
+    }
+    assert_eq!(item["workflow_name"], "Starter");
     assert_eq!(
         call(&url, "show_issue", json!({"project":"outside","issue":"1"}))["isError"],
         true

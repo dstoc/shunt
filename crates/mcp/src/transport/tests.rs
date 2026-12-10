@@ -50,7 +50,7 @@ fn upstream_issue() -> Value {
     json!({
         "issue_id":"f25a732c-325f-4d03-b8f5-672647f7aac9", "project_id":"ops",
         "number":23, "title":"Example", "description":null, "version":12,
-        "workflow_id":"work", "workflow_revision":7, "workflow_state":null,
+        "workflow_id":"work","workflow_name":"Development","effective_status":"quarantined", "workflow_revision":7, "workflow_state":null,
         "workflow_state_name":null, "workflow_state_kind":null, "state_entry_version":null,
         "proposal_status":null, "manually_parked":false, "labels":["example"],
         "duplicate_of":null, "blocked_by":[{"issue_id":"a","canonical_issue_id":"b","extra":true}],
@@ -60,7 +60,7 @@ fn upstream_issue() -> Value {
 
 fn upstream_page() -> Value {
     json!({"items":[{"issue_id":"f25a732c-325f-4d03-b8f5-672647f7aac9","number":23,
-        "title":"Example","version":12,"workflow_revision":7,"workflow_state":null,
+        "title":"Example","version":12,"workflow_name":"Development","workflow_id":"work","effective_status":"quarantined","workflow_state_name":null,"workflow_state_kind":null,"workflow_revision":7,"workflow_state":null,
         "added_later":"kept"}],"next_cursor":null})
 }
 

@@ -206,7 +206,9 @@ with urllib.request.urlopen(request, timeout=5) as response:
     let expected_briefing = shunt::context::briefing::RunBriefing::render(
         shunt::context::briefing::CURRENT_REVISION,
         "default",
+        "66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d",
         "Starter",
+        "b27b9e16-41d0-486a-90cf-b0681f9a0056",
         "Implement",
     )
     .unwrap();
