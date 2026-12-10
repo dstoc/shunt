@@ -72,6 +72,7 @@ async fn triage_writes_use_one_scoped_request_and_return_only_public_receipts() 
     for (name, destructive, replayable) in [
         ("create_issue", false, false),
         ("edit_issue_title", true, false),
+        ("edit_issue", true, false),
         ("change_issue_label", true, false),
     ] {
         let entry = catalog.iter().find(|t| t["name"] == name).unwrap();
@@ -87,12 +88,28 @@ async fn triage_writes_use_one_scoped_request_and_return_only_public_receipts() 
         );
     }
 
+    let input = |name| &catalog.iter().find(|t| t["name"] == name).unwrap()["inputSchema"];
+    assert_eq!(
+        input("edit_issue_title")["required"],
+        json!(["project", "issue", "title"])
+    );
+    assert!(
+        input("edit_issue_title")["properties"]
+            .get("description")
+            .is_none()
+    );
+    assert_eq!(
+        input("edit_issue")["anyOf"],
+        json!([{"required":["title"]},{"required":["description"]}])
+    );
+
     // Valid decoded maxima require a frame larger than the default when escaped.
     let title = format!("x{}", "\0".repeat(8191));
     let description = "\0".repeat(8192);
     let create = json!({"project":"ops","title":title,"description":description,"request_id":ID});
     let create_body = json!({"title":title,"description":description,"request_id":ID,"blocks":[],"blocked_by":[],"duplicate_of":null});
     let edit = json!({"project":"ops","issue":"13","title":title,"base_version":4});
+    let combined = json!({"project":"ops","issue":"13","title":title,"description":description,"base_version":4});
     let label =
         json!({"project":"ops","issue":ID,"base_version":5,"label":"Égalité","operation":"remove"});
     for (name, args, method, path, wire, receipt) in [
@@ -122,6 +139,30 @@ async fn triage_writes_use_one_scoped_request_and_return_only_public_receipts() 
             json!({"updated":true}),
         ),
         (
+            "edit_issue",
+            combined.clone(),
+            "PATCH",
+            format!("{ROOT}/13"),
+            json!({"task":title,"description":description,"base_version":4}),
+            json!({"updated":true}),
+        ),
+        (
+            "edit_issue",
+            json!({"project":"ops","issue":"13","description":"updated"}),
+            "PATCH",
+            format!("{ROOT}/13"),
+            json!({"description":"updated"}),
+            json!({"updated":true}),
+        ),
+        (
+            "edit_issue",
+            json!({"project":"ops","issue":"13","description":""}),
+            "PATCH",
+            format!("{ROOT}/13"),
+            json!({"description":""}),
+            json!({"updated":true}),
+        ),
+        (
             "change_issue_label",
             label.clone(),
             "PATCH",
@@ -139,6 +180,20 @@ async fn triage_writes_use_one_scoped_request_and_return_only_public_receipts() 
         let hits = seen.lock().unwrap();
         assert_eq!(hits.len(), n + 1);
         assert_eq!(hits[n], (method.to_owned(), path, wire));
+    }
+    let n = seen.lock().unwrap().len();
+    let missing = json!({"project":"ops","issue":"13"});
+    for (name, args) in [
+        ("edit_issue", missing.clone()),
+        ("edit_issue_title", missing.clone()),
+        (
+            "edit_issue_title",
+            json!({"project":"ops","issue":"13","title":"x","description":"unexpected"}),
+        ),
+    ] {
+        let (_, result) = run(name, args).await;
+        assert_eq!(result["result"]["isError"], true);
+        assert_eq!(seen.lock().unwrap().len(), n);
     }
     for (name, args, key, value) in [
         ("create_issue", &create, "project", json!("work/ops")),
@@ -194,8 +249,8 @@ async fn triage_writes_use_one_scoped_request_and_return_only_public_receipts() 
             "Inspect the current issue",
         ),
         (
-            "edit_issue_title",
-            &edit,
+            "edit_issue",
+            &combined,
             "base_version",
             json!(7),
             "outcome unknown",

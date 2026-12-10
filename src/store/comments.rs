@@ -15,6 +15,7 @@ enum CommentAuthor<'a> {
         project: &'a str,
         principal: integration_keys::Principal,
         grant_id: Uuid,
+        routed: bool,
     },
 }
 
@@ -118,8 +119,15 @@ impl Store {
             .ok_or(Error::Unauthorized)?;
         let name = integration_keys::actor_name(&tx, principal.integration)?;
         let grant_id = grant.grant.grant_id;
-        let (issue, _) =
-            transitions::require_routed_issue(&tx, project, reference, &name, grant_id)?;
+        let routed = !grant
+            .grant
+            .capabilities
+            .contains(&crate::integration_grant::Capability::EditIssue);
+        let issue = if routed {
+            transitions::require_routed_issue(&tx, project, reference, &name, grant_id)?.0
+        } else {
+            transitions::resolve_integration_issue(&tx, project, reference)?
+        };
         let receipt = append_in(
             &tx,
             &issue.to_string(),
@@ -128,6 +136,7 @@ impl Store {
                 project,
                 principal,
                 grant_id,
+                routed,
             },
             request?,
         )?;
@@ -476,17 +485,27 @@ fn append_in(
             project,
             principal,
             grant_id,
+            routed,
         } => {
             tx.execute(
                 "INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,
                                       external_credential_id,route_actor,route_project_id,route_grant_id)
                  SELECT 'comment_added',?2,id,workflow_state,version,?3,?4,?5,?6 FROM issues WHERE id=?1",
-                params![issue, actor, principal.credential.to_string(), name, project, grant_id.to_string()],
+                params![issue, actor, principal.credential.to_string(), routed.then_some(name),
+                        routed.then_some(project), routed.then(|| grant_id.to_string())],
             )?;
         }
         _ => event(tx, "comment_added", actor, issue, run)?,
     }
     let sequence = tx.last_insert_rowid();
+    if let CommentAuthor::Integration {
+        grant_id,
+        routed: false,
+        ..
+    } = author
+    {
+        issue_metadata::record_grant(tx, sequence, grant_id)?;
+    }
     tx.execute(
         "INSERT INTO issue_comments(issue_id,issue_version,sequence,request_id,base_version,body)
              VALUES(?,?,?,?,?,?)",

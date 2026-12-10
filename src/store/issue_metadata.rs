@@ -4,14 +4,14 @@ use crate::integration_grant::Capability;
 
 #[derive(Clone, Copy)]
 pub(super) enum Field {
-    Title,
+    Text,
     Labels,
 }
 
 impl Field {
     fn capability(self) -> Capability {
         match self {
-            Self::Title => Capability::EditIssue,
+            Self::Text => Capability::EditIssue,
             Self::Labels => Capability::EditLabels,
         }
     }
@@ -46,17 +46,13 @@ impl Editor {
         let principal =
             integration_keys::authorize(tx, keys, integration_keys::Proof::Bearer(key))?;
         let grant = external_project_grants::project_grant_for(tx, principal, project)?
-            .filter(|grant| grant.grant.capabilities.contains(&field.capability()))
+            .filter(|grant| field.capability().allows(&grant.grant.capabilities))
             .ok_or(Error::Unauthorized)?;
         let name = integration_keys::actor_name(tx, principal.integration)?;
         Ok(Self {
             actor: format!("external:{name}"),
             external: Some(grant),
         })
-    }
-
-    pub(super) fn is_integration(&self) -> bool {
-        self.external.is_some()
     }
 
     pub(super) fn record(&self, tx: &Transaction<'_>, issue: &str, kind: &str) -> Result<i64> {
@@ -72,13 +68,18 @@ impl Editor {
             |r| r.get(0),
         )?;
         if let Some(grant) = &self.external {
-            tx.execute(
-                "INSERT INTO external_issue_metadata_audit(sequence,grant_id) VALUES(?,?)",
-                params![sequence, grant.grant.grant_id.to_string()],
-            )?;
+            record_grant(tx, sequence, grant.grant.grant_id)?;
         }
         Ok(sequence)
     }
+}
+
+pub(super) fn record_grant(tx: &Transaction<'_>, sequence: i64, grant_id: Uuid) -> Result<()> {
+    tx.execute(
+        "INSERT INTO external_issue_metadata_audit(sequence,grant_id) VALUES(?,?)",
+        params![sequence, grant_id.to_string()],
+    )?;
+    Ok(())
 }
 
 pub(super) fn verify(db: &Connection) -> anyhow::Result<()> {
@@ -116,12 +117,14 @@ pub(super) fn verify(db: &Connection) -> anyhow::Result<()> {
                  WHERE (p.grant_id,p.project_id)=(g.grant_id,i.project_id)))) IS NOT TRUE
               OR (CASE a.kind
                    WHEN 'issue_edited' THEN g.edit_issue
-                   WHEN 'issue_labels_added' THEN g.edit_labels
-                   WHEN 'issue_labels_removed' THEN g.edit_labels
+                   WHEN 'comment_added' THEN g.edit_issue
+                   WHEN 'issue_labels_added' THEN (g.edit_labels OR g.edit_issue)
+                   WHEN 'issue_labels_removed' THEN (g.edit_labels OR g.edit_issue)
                    ELSE FALSE END) IS NOT TRUE
          ) AND NOT EXISTS (
            SELECT 1 FROM activity a LEFT JOIN external_issue_metadata_audit m USING(sequence)
-           WHERE a.kind IN ('issue_edited','issue_labels_added','issue_labels_removed')
+           WHERE (a.kind IN ('issue_edited','issue_labels_added','issue_labels_removed')
+                  OR (a.kind='comment_added' AND a.route_grant_id IS NULL))
              AND substr(a.actor,1,9)='external:' AND m.sequence IS NULL
          )",
         [],

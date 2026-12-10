@@ -379,3 +379,128 @@ fn offline_commands_verify_routed_integration_comments_and_fence_prior_receipts(
     );
     Ok(())
 }
+
+#[test]
+fn edit_issue_grant_allows_unrouted_and_terminal_appends_but_not_revisions() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let workflow = instance.install_default_workflow(queue_definition());
+    let terminal = workflow["states"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["category"] == "terminal")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    for title in ["Unrouted", "Terminal"] {
+        instance.issue(&["create", "--title", title]);
+    }
+    let moved = instance
+        .cli()
+        .args([
+            "issue",
+            "move",
+            "work/default/2",
+            "--state",
+            terminal,
+            "--base-version",
+            "1",
+        ])
+        .output()?;
+    assert!(moved.status.success(), "{moved:?}");
+    let (_, key) = register(&instance, "editor", &root.path().join("editor.key"));
+    instance.set_policy(1, QA);
+    let grant = |caps: &[&str]| {
+        let url = format!("{}/v1/integrations/editor/grant", instance.url);
+        let before: Value = http()
+            .get(&url)
+            .bearer_auth(&instance.owner)
+            .send()?
+            .error_for_status()?
+            .json()?;
+        http().put(url).bearer_auth(&instance.owner).json(&json!({
+            "expected":before["version"],"grant":{"scope":"selected","project_ids":["default"],"capabilities":caps}
+        })).send()?.error_for_status()?;
+        anyhow::Ok(())
+    };
+    grant(&["edit-labels", "edit-issue-relations"])?;
+    let denied = json!({"request_id":Uuid::new_v4(),"body":"No route to this integration"});
+    assert_eq!(
+        post(&comment_path(&instance, "default", "1"), &key, denied).status(),
+        403
+    );
+
+    grant(&["edit-issue"])?;
+    let request = Uuid::new_v4().to_string();
+    let path = comment_path(&instance, "default", "2");
+    let draft = json!({"request_id":request,"body":"Postmortem on a closed issue"});
+    assert_eq!(
+        post(
+            &comment_path(&instance, "default", "1"),
+            &key,
+            json!({"request_id":Uuid::new_v4(),"body":"Not routed here either"})
+        )
+        .status(),
+        200
+    );
+    let command = instance
+        .cli()
+        .env("SHUNT_API_KEY", &key)
+        .args([
+            "issue",
+            "comment",
+            "work/default/2",
+            "--request-id",
+            &request,
+            "--body",
+            "Postmortem on a closed issue",
+        ])
+        .output()?;
+    assert!(command.status.success(), "{command:?}");
+    let receipt: Value = serde_json::from_slice(&command.stdout)?;
+    assert_eq!(receipt["issue_version"], 3);
+    assert_eq!(post(&path, &key, draft.clone()).json::<Value>()?, receipt);
+    assert_eq!(
+        post(
+            &path,
+            &key,
+            json!({
+                "request_id":Uuid::new_v4(),"body":"Stale","base_version":2
+            })
+        )
+        .status(),
+        409
+    );
+    assert_eq!(
+        http()
+            .patch(format!("{path}/3"))
+            .bearer_auth(&key)
+            .json(&json!({"request_id":Uuid::new_v4(),"base_revision":1,"body":"Denied"}))
+            .send()?
+            .status(),
+        403
+    );
+
+    grant(&["edit-labels"])?;
+    assert_eq!(post(&path, &key, draft).status(), 403);
+    stop_server(server);
+    let snapshot = Snapshot::new(root.path(), &instance)?;
+    let restored = snapshot.verify_and_restore(&root.path().join("restored"));
+    let audit = Connection::open_with_flags(restored, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    assert_eq!(
+        audit.query_row(
+            "SELECT count(*) FROM external_issue_metadata_audit m JOIN activity a USING(sequence)
+         JOIN external_project_grants g USING(grant_id)
+         WHERE a.kind='comment_added' AND a.route_grant_id IS NULL AND g.edit_issue=1",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        2
+    );
+    snapshot.reject_with(
+        "DELETE FROM external_issue_metadata_audit WHERE sequence=(SELECT max(sequence) FROM external_issue_metadata_audit)",
+        [], "invalid integration issue metadata audit", &root.path().join("missing-witness")
+    )?;
+    Ok(())
+}

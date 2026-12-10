@@ -36,7 +36,7 @@ impl Editor {
         let principal = integration_keys::authorize(tx, keys, Proof::Bearer(key))?;
         let grant = external_project_grants::latest_grant(tx, principal.integration)?
             .filter(|grant| {
-                grant.scope != GrantScope::Revoked && grant.capabilities.contains(&capability)
+                grant.scope != GrantScope::Revoked && capability.allows(&grant.capabilities)
             })
             .ok_or(Error::Unauthorized)?;
         let actor = format!(
@@ -140,7 +140,7 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
             SELECT m.*, a.kind, a.issue_id, a.actor, a.claim_id, a.run_id,
                    a.issue_version, a.external_credential_id, a.valid_subject, a.timestamp, i.version,
                    i.project_id AS primary_project, g.scope, g.integration_id, g.generation,
-                   g.sequence AS granted, g.edit_issue_relations, g.park_issue
+                   g.sequence AS granted, (g.edit_issue_relations OR g.edit_issue) AS edit_relations, g.park_issue
             FROM external_issue_graph_audit m
             LEFT JOIN activity a USING(sequence)
             LEFT JOIN issues i ON i.id=a.issue_id
@@ -170,14 +170,14 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                      AND next.sequence<=a.sequence)
                OR CASE
                  WHEN a.kind IN ('blocking_relations_added','blocking_relations_removed') THEN
-                    a.edit_issue_relations AND a.blocker_issue IS NOT NULL AND a.blocker_issue<>a.issue_id
+                    a.edit_relations AND a.blocker_issue IS NOT NULL AND a.blocker_issue<>a.issue_id
                     AND a.old_target IS NULL AND a.new_target IS NULL AND a.revoked_claim IS NULL AND a.run_id IS NULL
                     AND EXISTS(SELECT 1 FROM activity_related r WHERE r.sequence=a.sequence
                         AND r.issue_id=a.blocker_issue AND r.kind=a.kind AND r.run_id IS NULL)
                     AND NOT EXISTS(SELECT 1 FROM activity_related r WHERE r.sequence=a.sequence
                         AND r.issue_id<>a.blocker_issue)
                  WHEN a.kind='duplicate_changed' THEN
-                    a.edit_issue_relations AND a.blocker_issue IS NULL AND a.revoked_claim IS NULL
+                    a.edit_relations AND a.blocker_issue IS NULL AND a.revoked_claim IS NULL
                     AND (a.old_target IS NOT NULL OR a.new_target IS NOT NULL)
                     AND a.old_target IS NOT a.issue_id AND a.new_target IS NOT a.issue_id
                     AND (a.run_id IS NULL OR EXISTS(

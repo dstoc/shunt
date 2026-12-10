@@ -144,8 +144,8 @@ fn scoped_integration_metadata_edits_preserve_versions_routes_and_audit() -> any
         json!(["edit-issue"])
     );
     assert_eq!(
-        change(&key, &labels, label(2, "add", "manual-check")).status(),
-        403
+        change(&key, &labels, label(2, "add", "owner-label")).status(),
+        200
     );
     assert_eq!(edit(&key, "/v1/projects/sibling/issues/1", 1).status(), 403);
     assert_eq!(
@@ -154,15 +154,7 @@ fn scoped_integration_metadata_edits_preserve_versions_routes_and_audit() -> any
     );
     assert_eq!(edit(&key, &format!("/v1/issues/{issue}"), 2).status(), 403);
     assert_eq!(edit(&key, scoped, 1).status(), 409);
-    assert_eq!(
-        change(
-            &key,
-            scoped,
-            json!({"task":"Not applied","description":"Not allowed"})
-        )
-        .status(),
-        403
-    );
+    assert_eq!(change(&key, scoped, json!({})).status(), 422);
 
     let edited = cli(&key)
         .args(["issue", "edit", "work/default/1", "--title", "Edited title"])

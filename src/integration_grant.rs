@@ -21,11 +21,11 @@ pub(crate) enum Capability {
     CreateIssue,
     /// Move issues without taking a configured transition.
     DirectMove,
-    /// Edit issue titles.
+    /// Edit issue titles, descriptions, labels and relations, and append comments.
     EditIssue,
-    /// Add or remove issue blockers and duplicate links.
+    /// Legacy: add or remove issue blockers and duplicate links only.
     EditIssueRelations,
-    /// Add and remove issue labels.
+    /// Legacy: add and remove issue labels only.
     EditLabels,
     /// Read and edit project context.
     ManageContext,
@@ -61,6 +61,14 @@ pub(crate) enum Capability {
     ManageWorkflows,
     /// Inspect and update the instance routing policy.
     ManageRoutingPolicy,
+}
+
+impl Capability {
+    pub(crate) fn allows(self, grants: &Capabilities) -> bool {
+        grants.contains(&self)
+            || (matches!(self, Self::EditLabels | Self::EditIssueRelations)
+                && grants.contains(&Self::EditIssue))
+    }
 }
 
 pub(crate) type Capabilities = BTreeSet<Capability>;

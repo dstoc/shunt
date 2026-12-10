@@ -112,7 +112,7 @@ pub(super) fn tools() -> [Value; 2] {
     };
     let blocker = tool(
         BLOCKER,
-        "Add or remove a specific blocker edge between two issues. Requires edit-issue-relations in both named projects, which may be different projects in this instance. The prerequisite blocks the dependent. Inspect the relation after a conflict or uncertain outcome.",
+        "Add or remove a specific blocker edge between two issues. Requires edit-issue (or the legacy edit-issue-relations grant) in both named projects, which may be different projects in this instance. The prerequisite blocks the dependent. Inspect the relation after a conflict or uncertain outcome.",
         schema(
             json!({"dependent_project":project,"dependent":issue,"prerequisite_project":project,"prerequisite":issue,"operation":{"type":"string","enum":["add","remove"]}}),
             &[
@@ -127,7 +127,7 @@ pub(super) fn tools() -> [Value; 2] {
     );
     let duplicate = tool(
         DUPLICATE,
-        "Set a duplicate target on an alias with add, conditionally change it from one target to another with move, or remove only the specified target. Requires edit-issue-relations. All operands must be in the same project. Inspect the relation after a conflict or uncertain outcome.",
+        "Set a duplicate target on an alias with add, conditionally change it from one target to another with move, or remove only the specified target. Requires edit-issue or the legacy edit-issue-relations grant. All operands must be in the same project. Inspect the relation after a conflict or uncertain outcome.",
         schema(
             json!({"project":project,"alias":issue,"edit":{"type":"object","oneOf":[
                 add_remove("add"),
