@@ -135,6 +135,11 @@ impl Workspace {
     /// Prepare every checkout before the harness starts. The harness always uses
     /// the workspace root. Dropping the temporary directory also drops any partial setup.
     pub fn prepare(repositories: &[(&Repository, &str)]) -> Result<Self> {
+        Self::prepare_in(repositories, None)
+    }
+
+    /// Use the runner's configured parent when present, otherwise the OS temp directory.
+    pub fn prepare_in(repositories: &[(&Repository, &str)], parent: Option<&Path>) -> Result<Self> {
         let mut destinations = BTreeSet::new();
         for (repository, relative) in repositories {
             crate::context::validate_workspace_path(relative).map_err(anyhow::Error::msg)?;
@@ -156,7 +161,11 @@ impl Workspace {
                 "nested checkout destination"
             );
         }
-        let directory = tempfile::tempdir().context("create executor workspace")?;
+        let directory = match parent {
+            Some(path) => tempfile::tempdir_in(path),
+            None => tempfile::tempdir(),
+        }
+        .context("create executor workspace")?;
         let mut checkouts = Vec::with_capacity(repositories.len());
         for (repository, relative) in repositories {
             let path = directory.path().join(relative);

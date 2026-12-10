@@ -45,12 +45,14 @@ inputs = json.load(sys.stdin)
 assert "run_key" not in inputs
 assert os.environ["SHUNT_API_KEY"].startswith("sk-shr-")
 assert "SHUNT_FIXTURE_PARENT_SECRET" not in os.environ
+assert "SHUNT_EXECUTOR_WORKSPACE_PARENT" not in os.environ
 target = pathlib.Path(record)
 temp = target.with_suffix(".tmp")
 temp.write_text(json.dumps({
     "run": os.environ["SHUNT_AGENT_RUN"],
     "project": inputs["context"]["project_id"],
     "marker": marker,
+    "workspace": str(pathlib.Path.cwd()),
 }))
 temp.rename(target)
 deadline = time.monotonic() + 50
@@ -133,6 +135,9 @@ fn one_config_launches_distinct_profiles_and_cancels_only_the_wrapped_run() {
     let regular = root.path().join("regular.json");
     let gate = root.path().join("release");
     let config = root.path().join("runner.toml");
+    let workspace_parent = root.path().join("fixture workspaces");
+    fs::create_dir(&workspace_parent).unwrap();
+    let workspace_parent = workspace_parent.canonicalize().unwrap();
     let quoted = |path: &Path| serde_json::to_string(path.to_str().unwrap()).unwrap();
     fs::write(
         &config,
@@ -143,6 +148,7 @@ url = "{}"
 [runner]
 key_file = "runner.key"
 slots = 2
+workspace_parent = "~/fixture workspaces"
 [profiles.wrapped]
 slots = 1
 harness = "wrapped-test"
@@ -175,6 +181,7 @@ command = ["/usr/bin/python3", {}, {}, {}, "regular profile argument"]
     let daemon = Daemon(Process(
         command()
             .process_group(0)
+            .env("HOME", root.path())
             .env("SHUNT_PROJECT", "incorrect/project")
             .env("SHUNT_WORKFLOW", "incorrect workflow")
             .env("SHUNT_STATE", "incorrect state")
@@ -193,6 +200,11 @@ command = ["/usr/bin/python3", {}, {}, {}, "regular profile argument"]
     let w_run = w["run"].as_str().unwrap();
     let r_run = r["run"].as_str().unwrap();
     assert_ne!(w_run, r_run);
+    let w_workspace = Path::new(w["workspace"].as_str().unwrap());
+    let r_workspace = Path::new(r["workspace"].as_str().unwrap());
+    assert_ne!(w_workspace, r_workspace);
+    assert_eq!(w_workspace.parent(), Some(workspace_parent.as_path()));
+    assert_eq!(r_workspace.parent(), Some(workspace_parent.as_path()));
     assert_eq!(w["project"], "default");
     assert_eq!(r["project"], "ops");
     assert_eq!(w["marker"], "wrapped profile argument");
@@ -246,6 +258,7 @@ command = ["/usr/bin/python3", {}, {}, {}, "regular profile argument"]
         let history = instance.history(r_run);
         history["phase"] == "settled" && history["stop_pending"] == false
     });
+    assert!(!r_workspace.exists());
     drop(daemon);
     drop(server);
 }
