@@ -481,7 +481,7 @@ Use the direct user key. List runs in the selected instance that still hold a ru
 SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --instance work agent list
 ```
 
-`agent list` calls `GET /v1/agents`. Its JSON array shows the run ID, project, workflow, state, runner, model, effort, and status: `assigned`, `running`, or `stop_pending`. A run awaiting verified stop stays in the list until its runner acknowledges stop. Completed runs without a stop hold are omitted. Use `shunt --instance work agent history RUN` to inspect a run after it leaves the list.
+`agent list` calls `GET /v1/agents`. Its JSON array shows the run ID, project, workflow, state, runner, model, effort, and status: `assigned`, `running`, or `stop_pending`. A run awaiting verified stop stays in the list until its runner acknowledges stop. Completed runs without a stop hold are omitted. A cooling profile appears as a separate `backing_off` entry with its runner, profile, reason, and `retry_at` in UTC Unix seconds. Use `shunt --instance work agent history RUN` to inspect a run after it leaves the list.
 
 ```sh
 SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --instance work agent cancel "$run"

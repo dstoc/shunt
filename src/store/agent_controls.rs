@@ -22,8 +22,31 @@ enum ActiveAgentStatus {
     StopPending,
 }
 
+#[derive(serde::Serialize, ts_rs::TS)]
+#[serde(untagged)]
+pub(crate) enum AgentListEntry {
+    Run(ActiveAgentRun),
+    ProfileCooldown(ProfileCooldown),
+}
+
+#[derive(serde::Serialize, ts_rs::TS)]
+pub(crate) struct ProfileCooldown {
+    status: CooldownStatus,
+    runner: Uuid,
+    profile: String,
+    reason: &'static str,
+    retry_at: i64,
+}
+
+#[derive(serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+enum CooldownStatus {
+    BackingOff,
+}
+
 impl Store {
-    pub(crate) fn list_active_agents(&self, key: &str) -> Result<Vec<ActiveAgentRun>> {
+    pub(crate) fn list_active_agents(&self, key: &str) -> Result<Vec<AgentListEntry>> {
+        let backoffs = self.profile_backoff.lock()?;
         let principal = execution_access::direct_principal(&self.db, &self.keys, key)?;
         // Match the partial slot index, which bounds this read to all
         // occupied slots even when the runs table contains unbounded settled history.
@@ -59,7 +82,28 @@ impl Store {
                 status,
             })
         })?;
-        Ok(runs.collect::<rusqlite::Result<Vec<_>>>()?)
+        let mut entries = runs
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .map(AgentListEntry::Run)
+            .collect::<Vec<_>>();
+        let mut runners = self
+            .db
+            .prepare("SELECT id FROM runners WHERE owner=? ORDER BY id")?;
+        let now = self.runner_backoff_now();
+        for row in runners.query_map([principal.id()], |row| row.get::<_, String>(0))? {
+            let runner = parse_id(&row?)?;
+            for (profile, retry_at) in backoffs.active(runner, now) {
+                entries.push(AgentListEntry::ProfileCooldown(ProfileCooldown {
+                    status: CooldownStatus::BackingOff,
+                    runner,
+                    profile: profile.to_owned(),
+                    reason: "failed_before_claim",
+                    retry_at,
+                }));
+            }
+        }
+        Ok(entries)
     }
 
     pub(crate) fn cancel_agent(&mut self, key: &str, run: Uuid) -> Result<()> {

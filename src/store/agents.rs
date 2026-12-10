@@ -756,7 +756,10 @@ impl Store {
         pickup: impl FnOnce(&Transaction<'_>, ClaimPickup<'_>) -> Result<Option<Uuid>>,
     ) -> Result<Uuid> {
         let now = (self.clock)();
-        self.agent_transaction(run, key, execution, |tx, run| {
+        let state = self.profile_backoff.clone();
+        let mut backoffs = state.lock()?;
+        let mut committed_profile = None;
+        let claim = self.agent_transaction(run, key, execution, |tx, run| {
             let issue = request.issue.to_string();
             execution_access::require_run_consent(tx, run, &issue)?;
             let previous = tx.query_row(
@@ -796,8 +799,13 @@ impl Store {
             if super::agent_routes::withdraw(tx, request.issue)?.is_some() {
                 event(tx, "route_exited", "server", &issue, Some(run))?;
             }
+            committed_profile = Some(profile_backoff::run_profile(tx, run)?);
             Ok(id)
-        })
+        })?;
+        if let Some((runner, profile)) = committed_profile {
+            backoffs.clear(runner, &profile);
+        }
+        Ok(claim)
     }
 
     pub(crate) fn claim_action(
@@ -1407,6 +1415,9 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         self.sweep_at((self.clock)())?;
+        let state = self.profile_backoff.clone();
+        let mut backoffs = state.lock()?;
+        let now = self.runner_backoff_now();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1458,6 +1469,16 @@ impl Store {
         } else {
             "completed"
         };
+        let failed_profile = if !matches!(report.process, ProcessResult::Exited { code: 0, .. })
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM claims WHERE run_id=?)",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )? {
+            Some(profile_backoff::run_profile(&tx, &id)?)
+        } else {
+            None
+        };
         let receipt = Receipt {
             run_id: run,
             process: report.process,
@@ -1472,6 +1493,9 @@ impl Store {
         )?;
         record_terminal(&tx, &id, &id)?;
         tx.commit()?;
+        if let Some((runner, profile)) = failed_profile {
+            backoffs.fail(runner, profile, now);
+        }
         Ok(Settlement {
             receipt,
             recorded: true,

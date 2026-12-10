@@ -47,7 +47,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 
-use crate::store::agent_controls::ActiveAgentRun;
+use crate::store::agent_controls::AgentListEntry;
 use crate::store::agent_work::{Act, Claim, Register};
 use crate::store::agents::{ActionReceipt, Admission, INVALID_REPOSITORY_DECLARATION};
 use crate::store::restore::RestoreStatus;
@@ -108,7 +108,9 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         stores.push((instance, store));
     }
     let pickup_clock = Store::restored_pickup_clock(backoff_clock, stores.iter().map(|(_, s)| s))?;
+    let profile_backoff = crate::store::profile_backoff::ProfileState::default();
     for (instance, mut store) in stores {
+        store.set_profile_backoff_state(profile_backoff.clone());
         store.set_deployment_backoff_clock(backoff_clock);
         store.set_deployment_pickup_clock(pickup_clock);
         let app = App::new(store, stopped.clone());
@@ -1581,7 +1583,7 @@ async fn agent_issue_action(
 async fn list_active_agents(
     State(app): State<App>,
     headers: HeaderMap,
-) -> Result<Json<Vec<ActiveAgentRun>>, ApiError> {
+) -> Result<Json<Vec<AgentListEntry>>, ApiError> {
     let key = bearer(&headers)?;
     Ok(Json(app.db(move |db| db.list_active_agents(&key)).await?))
 }

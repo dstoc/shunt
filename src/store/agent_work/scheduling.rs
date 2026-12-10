@@ -271,7 +271,10 @@ pub(super) fn best(
     generation: Uuid,
     conn: &RunnerConnection,
     connections: &BTreeMap<Uuid, RunnerConnection>,
-    charges: &[shunt::runner_declaration::Charge<'_>],
+    (charges, backoffs): (
+        &[shunt::runner_declaration::Charge<'_>],
+        &profile_backoff::ProfileBackoffs,
+    ),
     now: Now,
 ) -> Result<Option<RankedOffer>> {
     let declaration = conn.declaration().ok_or(Error::CapabilityUnavailable)?;
@@ -285,7 +288,9 @@ pub(super) fn best(
     let mut best: Option<RankedOffer> = None;
     let cutoff = activity::high_water(db)?;
     for project in runner_projects(db, declaration)? {
-        let free = available_pairs(conn, &project, charges);
+        let free = available_pairs(conn, &project, charges, |profile| {
+            backoffs.available(runner, profile, charges, now.backoff)
+        });
         if free.is_empty() || project_pause::paused(db, &project)? {
             continue;
         }
