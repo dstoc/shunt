@@ -65,7 +65,7 @@ shunt --instance work integration grant revoke ci --base-version "$grant_version
 
 | Capability | What it allows within granted projects |
 | --- | --- |
-| `create-issue` | Create new issues (`issue create`). |
+| `create-issue` | Create issues in the default or a selected workflow’s initial state (`issue create --workflow-id UUID`). |
 | `direct-move` | Move an approved issue between different backlog, active, or terminal states without taking a configured transition (`issue move`). |
 | `edit-issue` | Change an issue title without changing its description (`issue edit`). |
 | `edit-issue-relations` | Add or remove blockers, and add, move, or remove duplicate links. Every supplied endpoint must be in a granted project. |

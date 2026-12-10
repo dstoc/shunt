@@ -1690,9 +1690,9 @@ async fn local_cli_validation_and_offline_commands_make_zero_requests() {
             "does not accept",
         ),
         (
-            Some(integration),
-            None,
-            None,
+            Some(run),
+            Some(id),
+            Some(id),
             &["issue", "create", "--title", "fixture", "--workflow-id", id],
             "does not accept --workflow-id",
         ),
@@ -5366,6 +5366,14 @@ async fn remaining_online_commands_make_one_request() {
             ],
             Method::POST,
             "/instances/work/v1/projects/ops/issues/42/folders".into(),
+        ),
+        (
+            INTEGRATION,
+            None,
+            Some("work/ops"),
+            vec!["issue", "create", "--title", "Fixture", "--workflow-id", ID],
+            Method::POST,
+            "/instances/work/v1/projects/ops/issues".into(),
         ),
         (
             INTEGRATION,
