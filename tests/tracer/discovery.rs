@@ -63,6 +63,24 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
     assert_eq!(page, response);
     assert_eq!(page["items"][0]["issue_id"], id);
     assert_eq!(page["items"][0]["title"], task);
+    let shown = instance.issue(&["show", "1"]);
+    for field in [
+        "workflow_id",
+        "workflow_name",
+        "workflow_state",
+        "workflow_state_name",
+        "workflow_state_kind",
+        "effective_status",
+    ] {
+        let listed = &page["items"][0][field];
+        assert!(!listed.is_null(), "{field} missing from the list");
+        assert_eq!(&shown[field], listed, "{field}");
+    }
+    assert_eq!(shown["workflow_state_kind"], "active");
+    assert_eq!(
+        shown["workflow_state_category"],
+        shown["workflow_state_kind"]
+    );
     let detail = issue_text(&instance, &["show", "1", "--output", "table"]);
     assert!(detail.contains(&id) && detail.contains("Read\\n") && !detail.contains('\u{1b}'));
     let help = issue_text(&instance, &["list", "--help"]);
