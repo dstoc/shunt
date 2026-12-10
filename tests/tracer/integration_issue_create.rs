@@ -434,7 +434,12 @@ fn integration_creation_requires_ordinary_issue_provenance_in_backup() {
     let original_manifest: Value =
         serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
 
-    for case in ["missing-state", "second-origin", "malformed-selector"] {
+    for case in [
+        "missing-state",
+        "second-origin",
+        "malformed-selector",
+        "null-selector",
+    ] {
         fs::write(&image, &original_image).unwrap();
         let database = Connection::open(&image).unwrap();
         let update = |statement, params: &[&dyn rusqlite::ToSql]| {
@@ -445,10 +450,15 @@ fn integration_creation_requires_ordinary_issue_provenance_in_backup() {
                 "UPDATE issues SET workflow_state=NULL,state_entry_version=NULL WHERE id=?1",
                 rusqlite::params![issue],
             );
-        } else if case == "malformed-selector" {
+        } else if matches!(case, "malformed-selector" | "null-selector") {
+            let intent = if case == "null-selector" {
+                "[[],[],null,null]"
+            } else {
+                "[[],[],null,42]"
+            };
             update(
-                "UPDATE issues SET initial_links='[[],[],null,42]' WHERE id=?1",
-                rusqlite::params![issue],
+                "UPDATE issues SET initial_links=?1 WHERE id=?2",
+                rusqlite::params![intent, issue],
             );
         } else {
             // Keep the live state; the second origin alone contradicts ordinary creation.
