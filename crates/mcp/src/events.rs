@@ -310,9 +310,7 @@ impl<A: Authority, R: Receiver> Engine<A, R> {
             Ok(Read::Reset) => {
                 let fresh = self.api.feed(&feed.project, feed.issue, None).await;
                 if matches!(&fresh, Ok(Read::Frame { .. })) {
-                    eprintln!(
-                        "Shunt MCP: rejected event checkpoint; restarting from a quiet snapshot"
-                    );
+                    crate::activity(format_args!("event_source outcome=checkpoint_reset"));
                 }
                 fresh
             }
@@ -392,20 +390,41 @@ impl<A: Authority, R: Receiver> Engine<A, R> {
             previous,
             false,
         );
-        match self.receiver.post(&url, msg).await {
+        let terminal = match self.receiver.post(&url, msg).await {
             Ok(reply) => match reply.status {
-                200..=299 => store.settle(&job, "received")?,
-                410 => store.remove(&job.subscription, job.change.is_some())?,
-                413 => store.settle(&job, "payload_rejected")?,
-                408 | 425 | 429 | 500..=599 => {
-                    store.defer(&job, (self.now)()?.saturating_add(delay))?
+                200..=299 => {
+                    store.settle(&job, "received")?;
+                    None
                 }
-                _ => store.settle(&job, "rejected")?,
+                410 => {
+                    store.remove(&job.subscription, job.change.is_some())?;
+                    Some("receiver_gone")
+                }
+                408 | 425 | 429 | 500..=599 => {
+                    store.defer(&job, (self.now)()?.saturating_add(delay))?;
+                    None
+                }
+                status => {
+                    let outcome = if status == 413 {
+                        "payload_rejected"
+                    } else {
+                        "rejected"
+                    };
+                    store.settle(&job, outcome)?;
+                    Some(outcome)
+                }
             },
             Err(e) if e.reason == "invalid_destination" => {
-                store.settle(&job, "destination_rejected")?
+                store.settle(&job, "destination_rejected")?;
+                Some("destination_rejected")
             }
-            Err(_) => store.defer(&job, (self.now)()?.saturating_add(delay))?,
+            Err(_) => {
+                store.defer(&job, (self.now)()?.saturating_add(delay))?;
+                None
+            }
+        };
+        if let Some(outcome) = terminal {
+            crate::activity(format_args!("event_delivery outcome={outcome}"));
         }
         Ok(())
     }

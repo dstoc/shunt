@@ -185,9 +185,11 @@ command = ["/usr/bin/python3", {}, {}, {}, "regular profile argument"]
 
     primary(&["issue", "create", "--title", "Wrapped work"]);
     secondary(&["issue", "create", "--title", "Regular work"]);
+    let stdout = root.path().join("runner.stdout");
     let daemon = Daemon(Process(
         command()
             .process_group(0)
+            .stdout(fs::File::create(&stdout).unwrap())
             .env("HOME", root.path())
             .env("SHUNT_PROJECT", "incorrect/project")
             .env("SHUNT_WORKFLOW", "incorrect workflow")
@@ -269,6 +271,43 @@ command = ["/usr/bin/python3", {}, {}, {}, "regular profile argument"]
         history["phase"] == "settled" && history["stop_pending"] == false
     });
     assert!(!r_workspace.exists());
+    let records = || {
+        let activity = fs::read_to_string(&stdout).unwrap();
+        activity
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect::<Vec<_>>()
+    };
+    wait_until_named("both runner lifecycle outcomes", || {
+        [w_run, r_run].iter().all(|run| {
+            records()
+                .iter()
+                .any(|r| r["event"] == "run_ended" && r["run_id"] == *run)
+        })
+    });
+    let activity = fs::read_to_string(&stdout).unwrap();
+    assert!(!activity.contains("sk-sh"));
+    assert!(!activity.contains("wrapped profile argument"));
+    let records = activity
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(records[0]["event"], "runner_started");
+    assert_eq!(records[0]["slots"], 2);
+    for (run, profile, outcome) in [
+        (w_run, "wrapped", "server_requested"),
+        (r_run, "regular", "executor_acknowledged"),
+    ] {
+        let own = records
+            .iter()
+            .filter(|r| r["run_id"] == run)
+            .collect::<Vec<_>>();
+        assert_eq!(own[0]["event"], "run_assigned");
+        assert_eq!(own[0]["profile"], profile);
+        assert_eq!(own[1]["event"], "execution_announced");
+        assert_eq!(own.last().unwrap()["event"], "run_ended");
+        assert_eq!(own.last().unwrap()["outcome"], outcome);
+    }
     drop(daemon);
     drop(server);
 }

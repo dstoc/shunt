@@ -50,6 +50,14 @@ fn call(url: &str, name: &str, args: Value) -> Value {
     rpc(url, 2, "tools/call", json!({"name":name,"arguments":args}))["result"].clone()
 }
 fn start(instance: &NamedInstance, root: &Path, key: &str) -> (Process, String) {
+    let (process, url, _) = start_with_logs(instance, root, key);
+    (process, url)
+}
+fn start_with_logs(
+    instance: &NamedInstance,
+    root: &Path,
+    key: &str,
+) -> (Process, String, mpsc::Receiver<String>) {
     let state = root.join("private");
     fs::create_dir(&state).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
@@ -61,24 +69,62 @@ fn start(instance: &NamedInstance, root: &Path, key: &str) -> (Process, String) 
         .env("SHUNT_API_KEY", key)
         .args(["mcp", "--config"])
         .arg(&config);
-    let mut process = Process(command.stderr(Stdio::piped()).spawn().unwrap());
-    let stderr = process.0.stderr.take().unwrap();
+    let mut process = Process(command.stdout(Stdio::piped()).spawn().unwrap());
+    let stdout = process.0.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut lines = BufReader::new(stderr).lines();
-        let _ = tx.send(lines.next());
-        for _ in lines {}
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            // Keep draining the adapter's output even when a test ignores logs.
+            let _ = tx.send(line);
+        }
     });
-    let line = rx
-        .recv_timeout(WAIT)
-        .expect("MCP readiness")
-        .expect("MCP stopped without a readiness message")
-        .unwrap();
+    let line = rx.recv_timeout(WAIT).expect("MCP readiness");
     let url = line
         .strip_prefix("Shunt MCP listening on ")
         .unwrap_or_else(|| panic!("MCP did not start: {line}"))
         .to_owned();
-    (process, url)
+    (process, url, rx)
+}
+
+#[test]
+fn mcp_activity_uses_stdout_without_logging_client_data() {
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let (_, key) = register_actor_with(
+        instance.instance_cli(),
+        &instance.url,
+        &instance.owner,
+        "ci",
+        &root.path().join("ci.key"),
+    );
+    let (_mcp, url, logs) = start_with_logs(&instance, root.path(), &key);
+    assert_eq!(call(&url, "list_projects", json!({}))["isError"], true);
+    grant(&instance, &["read-projects"]);
+    assert_eq!(call(&url, "list_projects", json!({}))["isError"], false);
+    let rejected = rpc(
+        &url,
+        3,
+        "tools/call",
+        json!({
+            "name":"private-tool-marker\nprivate-line", "arguments":{"body":"private-argument"}
+        }),
+    );
+    assert_eq!(rejected["error"]["code"], -32602);
+    for (tool, outcome) in [
+        ("list_projects", "error"),
+        ("list_projects", "ok"),
+        ("unknown", "rejected"),
+    ] {
+        let next = logs.recv_timeout(WAIT).expect("one log line per tool call");
+        let prefix = format!("Shunt MCP tool={tool} outcome={outcome} duration_ms=");
+        assert!(
+            next.strip_prefix(&prefix)
+                .and_then(|n| n.parse::<u128>().ok())
+                .is_some(),
+            "{next}"
+        );
+    }
+    assert!(logs.try_recv().is_err());
 }
 
 #[test]

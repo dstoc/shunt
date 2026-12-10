@@ -151,7 +151,13 @@ impl Store {
         self.db
             .execute("DELETE FROM subscription WHERE expires<=?1", [now])?;
         self.db.execute("UPDATE subscription SET previous_key=NULL, previous_until=0 WHERE previous_key IS NOT NULL AND previous_until<=?1", [now])?;
-        self.db.execute("UPDATE outbox SET status='attempts_exhausted' WHERE status='pending' AND attempts>=?1 AND due<=?2",params![MAX_ATTEMPTS,now])?;
+        if self.db.execute(
+            "UPDATE outbox SET status='attempts_exhausted' WHERE status='pending' AND attempts>=?1 AND due<=?2",
+            params![MAX_ATTEMPTS,now],
+        )? > 0
+        {
+            crate::activity(format_args!("event_delivery event=shunt.test outcome=attempts_exhausted"));
+        }
         // Routed rows can accumulate indefinitely over the life of a subscription;
         // report exhausted delivery attempts without logging issue, cursor or receiver.
         if self.db.execute(
@@ -159,9 +165,9 @@ impl Store {
             params![MAX_ATTEMPTS, now],
         )? > 0
         {
-            eprintln!(
-                "Shunt MCP: routed delivery attempts exhausted; reconcile with list_routed_issues"
-            );
+            crate::activity(format_args!(
+                "event_delivery event=issue.routed outcome=attempts_exhausted; reconcile with list_routed_issues"
+            ));
         }
         self.db
             .execute("DELETE FROM routed_outbox WHERE status!='pending'", [])?;
@@ -175,7 +181,9 @@ impl Store {
             params![MAX_ATTEMPTS, now],
         )? > 0
         {
-            eprintln!("Shunt MCP: issue change delivery attempts exhausted");
+            crate::activity(format_args!(
+                "event_delivery event=issue.changed outcome=attempts_exhausted"
+            ));
         }
         self.db.execute(
             "DELETE FROM issue_changed_outbox WHERE status!='pending'",

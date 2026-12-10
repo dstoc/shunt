@@ -11,7 +11,7 @@ use axum::{
     routing::post,
 };
 use serde_json::{Value, json};
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Instant};
 use tokio::sync::Semaphore;
 const OTHER_FRAME: usize = if api::knowledge::MAX_JOURNAL_FRAME > api::config::MAX_FRAME {
     api::knowledge::MAX_JOURNAL_FRAME
@@ -137,12 +137,16 @@ async fn handle(State(s): State<Service>, headers: HeaderMap, request: Request) 
         }
         return rpc_error(id.clone(), -32600, "Missing method");
     };
+    let started = Instant::now();
     let params = match frame.get("params") {
         None => json!({}),
         Some(Value::Null) if matches!(method, "ping" | "tools/list" | "events/list") => json!({}),
         Some(value) => value.clone(),
     };
     if !params.is_object() {
+        if method == "tools/call" {
+            tool_activity("unknown", "rejected", started);
+        }
         return rpc_error(id.clone(), -32602, "Invalid parameters");
     }
     let result = match method {
@@ -160,6 +164,7 @@ async fn handle(State(s): State<Service>, headers: HeaderMap, request: Request) 
         "tools/list" => api::catalog(),
         "tools/call" => {
             let Some(name) = params["name"].as_str() else {
+                tool_activity("unknown", "rejected", started);
                 return rpc_error(id.clone(), -32602, "Missing tool name");
             };
             if !matches!(
@@ -182,6 +187,7 @@ async fn handle(State(s): State<Service>, headers: HeaderMap, request: Request) 
                 && !api::relations::recognized(name)
                 && !api::lifecycle::recognized(name)
             {
+                tool_activity("unknown", "rejected", started);
                 return rpc_error(id.clone(), -32602, "Unknown tool");
             }
             let mut args = params
@@ -205,6 +211,7 @@ async fn handle(State(s): State<Service>, headers: HeaderMap, request: Request) 
             } else {
                 s.api.call(name, args).await.map(|details| (details, None))
             };
+            tool_activity(name, if outcome.is_ok() { "ok" } else { "error" }, started);
             match outcome {
                 Ok((details, embedded)) => {
                     let mut content = vec![json!({"type":"text","text":details.to_string()})];
@@ -244,6 +251,15 @@ async fn handle(State(s): State<Service>, headers: HeaderMap, request: Request) 
         _ => return rpc_error(id.clone(), -32601, "Method not found"),
     };
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+}
+fn tool_activity(name: &str, outcome: &'static str, started: Instant) {
+    // Callers supply a catalog name or the fixed "unknown" label only.
+    crate::activity(format_args!(
+        "tool={} outcome={} duration_ms={}",
+        name,
+        outcome,
+        started.elapsed().as_millis()
+    ));
 }
 fn rpc_error(id: Value, code: i32, message: &str) -> Response {
     Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})).into_response()

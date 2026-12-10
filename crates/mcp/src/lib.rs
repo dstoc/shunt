@@ -4,7 +4,19 @@ mod events;
 mod transport;
 use anyhow::{Result, ensure};
 use serde::Deserialize;
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    io::{self, Write},
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+
+// Best effort: a closed log pipe must not stop the HTTP adapter.
+fn activity(message: fmt::Arguments<'_>) {
+    let _ = writeln!(io::stdout().lock(), "Shunt MCP {message}");
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -30,7 +42,7 @@ pub async fn serve(config: Config, server: &str, instance: &str, key: String) ->
         api.clone(),
     )?);
     let app = transport::router(address, api, Arc::clone(&events));
-    eprintln!("Shunt MCP listening on http://{address}/mcp");
+    activity(format_args!("listening on http://{address}/mcp"));
     let source = Arc::clone(&events);
     let ingestion = async move {
         loop {

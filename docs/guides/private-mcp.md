@@ -18,6 +18,16 @@ Run one adapter for **one ChatGPT user, one Shunt instance and one integration k
 
 4. Start `shunt --instance work mcp --config mcp.toml`, replacing `work` with your instance ID. Configure your private tunnel client to reach the reported loopback URL, including `/mcp`. Keep the tunnel and adapter within the same isolated host or network namespace. Host and Origin checks are not proof of a ChatGPT user's identity: another local process able to reach the loopback port could act as this integration. No public listener or OAuth fallback is provided.
 
+## Operator logs
+
+The adapter writes its loopback readiness URL and tool name, outcome, and elapsed
+milliseconds for each call to stdout. Unknown tool names are logged as
+`unknown`. It also reports terminal callback delivery failures, exhausted
+retries, and event checkpoint resets. Routine delivery attempts are silent.
+Logs omit tool arguments, results, request IDs, credentials, upstream and
+callback URLs, and issue data. The MCP protocol still uses the HTTP endpoint,
+not stdout.
+
 ## Tools and access
 
 | Tool | Required authority |
