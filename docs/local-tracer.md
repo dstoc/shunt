@@ -298,9 +298,10 @@ For these commands, a run key in `SHUNT_API_KEY` or either agent ID variable sel
 An admitted agent can also use its run bearer with `GET /v1/issues/{id}` and
 `POST /v1/issues/{id}/comments`. Supply `run_id` and `execution_id` together as
 query parameters. The issue UUID must belong to the run's project. The read
-returns issue fields and whether a live claim exists. New agent comments
-require an unclaimed issue. A restore hold blocks new agent comments. The same
-authorized execution can replay its exact request after the issue is claimed.
+returns issue fields and whether this run holds a live claim. An active claim
+does not block an otherwise authorized comment. A restore hold blocks agent
+comments, including replays. An authorized execution can replay its exact
+request without appending another comment.
 
 ## Reaffirm artifact evidence
 

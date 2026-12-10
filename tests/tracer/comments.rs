@@ -907,12 +907,44 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
 
     let claim = claim_fixture(origin, run, key, execution);
     assert_eq!(instance.issue(&["show", &issue])["claim"]["id"], claim);
-    let fresh = json!({"request_id":Uuid::new_v4(),"blind":true,"body":"fresh on claimed issue"});
-    assert_eq!(append(origin, &issue, key, &scope, &fresh).status(), 409);
+    assert_eq!(
+        append(
+            origin,
+            &issue,
+            key,
+            &scope,
+            &checked(Uuid::new_v4(), 1, "stale on claimed issue"),
+        )
+        .status(),
+        409
+    );
+    let fresh_id = Uuid::new_v4();
+    let fresh = checked(fresh_id, 2, "fresh on claimed issue");
+    let claimed_receipt = agent_cli(&[
+        "comment",
+        &issue,
+        "--base-version",
+        "2",
+        "--request-id",
+        &fresh_id.to_string(),
+        "--body",
+        "fresh on claimed issue",
+    ]);
+    assert_eq!(claimed_receipt["issue_version"], 3);
+    assert_eq!(
+        append(origin, &issue, key, &scope, &fresh)
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap(),
+        claimed_receipt
+    );
     assert_eq!(agent_cli(&comment_args), receipt);
+    assert_eq!(instance.issue(&["show", &issue])["claim"]["id"], claim);
+    assert!(queue().iter().all(|candidate| candidate["issue"] != issue));
     let claimed = run_view(&issue);
     let mut expected = observed.clone();
-    expected["version"] = receipt["issue_version"].clone();
+    expected["version"] = claimed_receipt["issue_version"].clone();
     expected["claimed"] = json!(true);
     assert_eq!(claimed, expected);
     let proposal: Value = post(
@@ -944,18 +976,25 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
         })
     );
     let listed = instance.issue(&["comments", &issue]);
-    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["items"].as_array().unwrap().len(), 2);
     assert_eq!(listed["items"][0]["body"], "agent observation");
+    assert_eq!(listed["items"][1]["body"], "fresh on claimed issue");
     let run_listed = agent_cli(&["comments", &issue]);
-    assert_eq!(
-        run_listed,
-        json!({"items":[{
-        "issue_version": listed["items"][0]["issue_version"],
-        "timestamp": listed["items"][0]["timestamp"],
-        "body": "agent observation"
-    }], "next_after": null})
-    );
+    let visible = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            json!({
+                "issue_version": row["issue_version"],
+                "timestamp": row["timestamp"],
+                "body": row["body"],
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(run_listed, json!({"items": visible, "next_after": null}));
     assert_eq!(listed["items"][0]["sequence"], receipt["sequence"]);
+    assert_eq!(listed["items"][1]["sequence"], claimed_receipt["sequence"]);
     for (page, env) in [(&listed, &[][..]), (&run_listed, &agent_env[..])] {
         let output = issue_command(&["comments", "--help"], env)
             .output()
