@@ -75,7 +75,7 @@ assert launch["launch"]["briefing_revision"] == 2
 assert launch["context"]["instructions"] == expected_briefing + "\n\nstate agent fixture"
 assert launch["context"]["prompts"][0]["source"] == {
     "builtin": "run_briefing",
-    "revision": 1,
+    "revision": 2,
     "scope": {"scope": "global"},
     "position": 0,
 }

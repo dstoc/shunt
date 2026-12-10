@@ -738,6 +738,11 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
             "workflow_state": shunt::workflow::WorkflowStateId::IMPLEMENT,
             "state_entry_version": 1,
             "workflow_revision": shunt::workflow::WORKFLOW_REVISION,
+            "workflow_id": "66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d",
+            "workflow_name": "Starter",
+            "workflow_state_name": "Implement",
+            "workflow_state_kind": "active",
+            "effective_status": "ready",
             "claimed": false,
         })
     );
