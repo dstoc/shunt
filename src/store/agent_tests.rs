@@ -172,6 +172,9 @@ fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Re
             "issue_id": target, "number": 1, "title": "agent project issue one",
             "version": version, "workflow_revision": WORKFLOW_REVISION,
             "workflow_state": WorkflowStateId::IMPLEMENT.as_str(),
+            "workflow_id": workflow, "workflow_name": "Starter",
+            "workflow_state_name": "Implement", "workflow_state_kind": "active",
+            "effective_status": "claimed",
         })
     );
     let first_cursor = first.next_cursor.unwrap();
