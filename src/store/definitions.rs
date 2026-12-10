@@ -1027,7 +1027,9 @@ mod tests {
 
         assert!(matches!(
             store.create_workflow(USER, &serde_json::to_vec(&graph(301, "Build"))?),
-            Err(Error::Invalid("workflow conflicts with another current definition"))
+            Err(Error::Invalid(
+                "workflow conflicts with another current definition"
+            ))
         ));
         assert_eq!(
             store
