@@ -577,9 +577,10 @@ pub(super) fn verify_comments(db: &Connection) -> Result<()> {
     // Admission records the activity cutoff before inserting the start event.
     // A settled run retains its execution ID, so verify the comment against
     // that start and the verified settlement. For integration comments this
-    // checks the actor and routed issue; integration_keys::verify and
-    // external_project_grants::verify check the credential and grant at the
-    // recorded event sequence.
+    // checks the actor and routed issue for route-authorized comments.
+    // For grant-authorized comments, issue_metadata::verify checks the
+    // edit-issue grant witness. In either case the credential is checked
+    // at the recorded event sequence.
     let consistent: bool = db.query_row(
         "WITH starts AS (
             SELECT run_id,min(sequence) AS sequence
@@ -597,17 +598,19 @@ pub(super) fn verify_comments(db: &Connection) -> Result<()> {
                OR a.action IS NOT NULL OR a.workflow_revision IS NOT NULL
                OR a.from_state IS NOT NULL OR a.from_entry_version IS NOT NULL
                OR CASE WHEN a.external_credential_id IS NOT NULL THEN
-                        a.run_id IS NOT NULL OR a.route_project_id IS NOT i.project_id
-                        OR NOT EXISTS (
-                          SELECT 1 FROM integration_key_history h
-                          JOIN integration_key k ON k.id=h.integration_id
-                          JOIN external_project_grants g ON g.integration_id=k.id AND g.grant_id=a.route_grant_id
-                          JOIN actor_route_activity audience
-                            ON (audience.sequence,audience.issue_id,audience.grant_id,audience.project_id)
-                             = (a.sequence,c.issue_id,g.grant_id,i.project_id)
-                          JOIN workflow_states state ON (state.revision,state.id)=(a.definition_revision,a.workflow_state)
-                          WHERE h.credential_id=a.external_credential_id AND k.actor=a.route_actor
-                            AND a.actor=('external:'||k.actor) AND audience.related=0 AND state.kind='active')
+                        a.run_id IS NOT NULL OR CASE WHEN a.route_grant_id IS NULL THEN
+                          a.route_actor IS NOT NULL OR a.route_project_id IS NOT NULL
+                        ELSE a.route_project_id IS NOT i.project_id OR NOT EXISTS (
+                            SELECT 1 FROM integration_key_history h
+                            JOIN integration_key k ON k.id=h.integration_id
+                            JOIN external_project_grants g ON g.integration_id=k.id AND g.grant_id=a.route_grant_id
+                            JOIN actor_route_activity audience
+                              ON (audience.sequence,audience.issue_id,audience.grant_id,audience.project_id)
+                               = (a.sequence,c.issue_id,g.grant_id,i.project_id)
+                            JOIN workflow_states state ON (state.revision,state.id)=(a.definition_revision,a.workflow_state)
+                            WHERE h.credential_id=a.external_credential_id AND k.actor=a.route_actor
+                              AND a.actor=('external:'||k.actor) AND audience.related=0 AND state.kind='active')
+                        END
                        ELSE a.route_actor IS NOT NULL OR a.route_project_id IS NOT NULL OR a.route_grant_id IS NOT NULL
                          OR CASE WHEN a.run_id IS NULL THEN NOT EXISTS(
                               SELECT 1 FROM instance_users u WHERE u.id=a.actor

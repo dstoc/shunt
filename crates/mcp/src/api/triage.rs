@@ -6,17 +6,18 @@ use shunt_api::issues::{
 };
 
 const CREATE: &str = "create_issue";
+const EDIT: &str = "edit_issue";
 const TITLE: &str = "edit_issue_title";
 const LABEL: &str = "change_issue_label";
 
 pub(crate) fn recognized(name: &str) -> bool {
-    matches!(name, CREATE | TITLE | LABEL)
+    matches!(name, CREATE | EDIT | TITLE | LABEL)
 }
 
 // Account for worst-case JSON escapes in each bounded field.
 pub(crate) fn large_frame_limit(name: &str) -> Option<usize> {
     match name {
-        CREATE => Some(6 * (ISSUE_TITLE_LIMIT + ISSUE_DESCRIPTION_LIMIT) + 1024),
+        CREATE | EDIT => Some(6 * (ISSUE_TITLE_LIMIT + ISSUE_DESCRIPTION_LIMIT) + 1024),
         TITLE => Some(6 * ISSUE_TITLE_LIMIT + 1024),
         _ => None,
     }
@@ -39,6 +40,15 @@ struct Title {
     issue: String,
     base_version: Option<i64>,
     title: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edit {
+    project: String,
+    issue: String,
+    base_version: Option<i64>,
+    title: Option<String>,
+    description: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -127,26 +137,53 @@ impl Api {
                 );
                 receipt::<Created>(write(request, true).await?, CREATE_RECOVERY).await
             }
-            TITLE => {
-                let Title {
+            EDIT | TITLE => {
+                let Edit {
                     project,
                     issue,
                     base_version,
                     title,
-                } = parse(args)?;
+                    description,
+                } = if name == TITLE {
+                    let Title {
+                        project,
+                        issue,
+                        base_version,
+                        title,
+                    } = parse(args)?;
+                    Edit {
+                        project,
+                        issue,
+                        base_version,
+                        title: Some(title),
+                        description: None,
+                    }
+                } else {
+                    parse(args)?
+                };
+                ensure!(
+                    title.is_some() || description.is_some(),
+                    "provide a title or description"
+                );
                 ensure!(
                     base_version.is_none_or(|version| version > 0),
                     "expected a positive issue version"
                 );
                 ensure!(
-                    valid_title(&title),
+                    title.as_deref().is_none_or(valid_title),
                     "expected a nonblank title of at most 8192 UTF-8 bytes"
+                );
+                ensure!(
+                    description
+                        .as_ref()
+                        .is_none_or(|d| d.len() <= ISSUE_DESCRIPTION_LIMIT),
+                    "description exceeds 8192 UTF-8 bytes"
                 );
                 let request = self
                     .request(Method::PATCH, self.issue(&project, &issue)?)
                     .json(&EditIssue {
-                        task: Some(title),
-                        description: None,
+                        task: title,
+                        description,
                         base_version,
                     });
                 let response = write(request, false).await?;
@@ -185,7 +222,7 @@ impl Api {
     }
 }
 
-pub(super) fn tools() -> [Value; 3] {
+pub(super) fn tools() -> [Value; 4] {
     let project =
         json!({"type":"string","description":"Project ID within this connection's instance."});
     let issue =
@@ -202,6 +239,19 @@ pub(super) fn tools() -> [Value; 3] {
         false,
     );
     create["annotations"]["destructiveHint"] = json!(false);
+    let mut edit_schema = schema(
+        json!({"project":project,"issue":issue,"base_version":base,"title":title,
+               "description":{"type":"string","maxLength":ISSUE_DESCRIPTION_LIMIT,
+                              "description":"Replacement description, up to 8192 UTF-8 bytes. An empty string clears it."}}),
+        &["project", "issue"],
+    );
+    edit_schema["anyOf"] = json!([{"required":["title"]},{"required":["description"]}]);
+    let mut edit = tool(
+        EDIT,
+        "Replace the title, description, or both in one edit. Omit the version to edit the current issue. Requires edit-issue. Even an unchanged edit advances the version. Inspect before another edit after conflict or uncertain outcome.",
+        edit_schema,
+        false,
+    );
     let mut title = tool(
         TITLE,
         "Replace the title of an issue. Omit the version to edit the current issue. Requires edit-issue. Even an unchanged title advances the version. Inspect before another edit after conflict or uncertain outcome.",
@@ -213,15 +263,15 @@ pub(super) fn tools() -> [Value; 3] {
     );
     let mut label = tool(
         LABEL,
-        "Add or remove one exact case-sensitive label. Omit the version to update the current label set. Requires edit-labels. Inspect before another edit after conflict or uncertain outcome.",
+        "Add or remove one exact case-sensitive label. Omit the version to update the current label set. Requires edit-issue or the legacy edit-labels grant. Inspect before another edit after conflict or uncertain outcome.",
         schema(
             json!({"project":project,"issue":issue,"base_version":base,"operation":{"type":"string","enum":["add","remove"]},"label":{"type":"string","minLength":1,"maxLength":64,"description":"Exact label, at most 64 UTF-8 bytes. No surrounding whitespace or controls."}}),
             &["project", "issue", "operation", "label"],
         ),
         false,
     );
-    for t in [&mut title, &mut label] {
+    for t in [&mut edit, &mut title, &mut label] {
         t["annotations"]["idempotentHint"] = json!(false);
     }
-    [create, title, label]
+    [create, edit, title, label]
 }

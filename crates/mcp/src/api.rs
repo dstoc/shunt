@@ -550,7 +550,7 @@ pub(crate) fn catalog() -> Value {
         tool("list_comment_revisions","List retained versions of a comment, identified by its issue_version from list_issue_comments; requires read-issues.",schema(json!({"project":project,"issue":issue,"comment_version":{"type":"integer","minimum":1},"after":after_version}),&["project","issue","comment_version"]),true),
         tool("list_issues","List issues in a granted project.",schema(json!({"project":project,"limit":{"type":"integer","minimum":1,"maximum":32},"cursor":{"type":"string"}}),&["project"]),true),
         tool("show_issue","Read an issue in a granted project.",schema(json!({"project":project,"issue":issue}),&["project","issue"]),true),
-        tool("append_issue_comment","Append a comment to an issue routed to this integration. Omit the version to append against the current issue. Retry an uncertain result with the same request ID, version and body.",schema(json!({"project":project,"issue":issue,"base_version":{"type":"integer","minimum":1},"request_id":request_id_schema(),"body":{"type":"string","minLength":1,"maxLength":4096}}),&["project","issue","body"]),false)
+        tool("append_issue_comment","Append a comment to an issue in a project granted edit-issue or to an issue currently routed to this integration. Omit the version to append against the current issue. Retry an uncertain result with the same request ID, version and body.",schema(json!({"project":project,"issue":issue,"base_version":{"type":"integer","minimum":1},"request_id":request_id_schema(),"body":{"type":"string","minLength":1,"maxLength":4096}}),&["project","issue","body"]),false)
     ]});
     catalog["tools"].as_array_mut().unwrap().extend(
         config::tools()

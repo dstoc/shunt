@@ -42,14 +42,15 @@ not stdout.
 | `list_runs`, `show_run` | Require `read-runs` in the named project. List up to 32 runs per page or show one run and up to 32 claim outcomes. |
 | `list_run_usage`, `show_run_usage` | Require `read-usage` in the named project. List up to 32 settled runs per page or show usage for one settled run. |
 | `create_issue` | Requires `create-issue`. Supply a nonblank title, and an optional description (each at most 8192 UTF-8 bytes). Uses the project default workflow, without initial relations. Retry an uncertain creation only with the same project, UUID, and content. |
+| `edit_issue` | Requires `edit-issue`. Set a title, a description, or both in one write. Use an empty description to clear it. Omit `base_version` to use the current issue. |
 | `edit_issue_title` | Requires `edit-issue`. Replaces the title; omit `base_version` to use the current issue. Even an unchanged title advances the version. |
-| `change_issue_label` | Requires `edit-labels`. Add or remove one exact, case-sensitive label at the observed issue version. The receipt reports the resulting version and whether the label changed. |
-| `change_issue_blocker` | Requires `edit-issue-relations` in both named projects. Add or remove a blocker edge within this instance. |
+| `change_issue_label` | Requires `edit-issue` or legacy `edit-labels`. Add or remove one exact, case-sensitive label at the observed issue version. The receipt reports the resulting version and whether the label changed. |
+| `change_issue_blocker` | Requires `edit-issue` or legacy `edit-issue-relations` in both named projects. Add or remove a blocker edge within this instance. |
 | `park_issue` / `resume_issue` | Requires `park-issue`. Park an established issue (withdraws any claim) or resume eligible work. Supply the observed issue version. Resume does not guarantee a run. |
 | `direct_move_issue` | Requires `direct-move`. Move a known approved issue directly to a different state by UUID, optionally in a different workflow. Supply the observed issue version. This does not run a named transition and can revoke an active claim. |
 | `review_issue_proposal` | Requires `review-proposals`. Approve or reject a known pending proposal using its observed version. This tool cannot discover proposals. |
-| `change_issue_duplicate` | Requires `edit-issue-relations`. Add, conditionally move or remove a duplicate target in one project. |
-| `append_issue_comment` | The project must be granted and the issue must currently be routed to the integration. `read-issues` alone is not enough. |
+| `change_issue_duplicate` | Requires `edit-issue` or legacy `edit-issue-relations`. Add, conditionally move or remove a duplicate target in one project. |
+| `append_issue_comment` | Requires a project grant and either `edit-issue` or a current route to the integration. `read-issues` alone is not enough. |
 
 Project and issue tools take a project ID in the configured instance, except for the instance-wide project list. The [configuration tools](#instance-configuration) operate on the whole instance. A caller cannot override the instance, credential or server. Each tool makes one Shunt request. For comments, title edits, and label changes, supply the observed `base_version` to reject a stale write or omit it to write against the current issue. If the result is uncertain, resend the same arguments and request ID. For an intentional new comment after a version conflict, inspect the issue first and use a fresh request ID and base version. The adapter never silently retries with a newer version.
 

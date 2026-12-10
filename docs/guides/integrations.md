@@ -67,10 +67,10 @@ shunt --instance work integration grant revoke ci --base-version "$grant_version
 | --- | --- |
 | `create-issue` | Create new issues (`issue create`). |
 | `direct-move` | Move an approved issue between different backlog, active, or terminal states without taking a configured transition (`issue move`). |
-| `edit-issue` | Change an issue title without changing its description (`issue edit`). |
-| `edit-issue-relations` | Add or remove blockers, and add, move, or remove duplicate links. Every supplied endpoint must be in a granted project. |
+| `edit-issue` | Edit titles, descriptions, labels, blockers, and duplicate links, and append new comments, without requiring a route. Every relation endpoint must be in a granted project. |
+| `edit-issue-relations` (legacy) | Add or remove blockers, and add, move, or remove duplicate links only. Every supplied endpoint must be in a granted project. |
 | `park-issue` | Park and resume issues. Parking ends any live claim on that issue without adding a strike. This does not allow standalone claim revocation. |
-| `edit-labels` | Add or remove issue labels (`issue label add`, `issue label remove`). |
+| `edit-labels` (legacy) | Add or remove issue labels only (`issue label add`, `issue label remove`). |
 | `manage-context` | Read and write project-scoped launch context items (`context`). Excludes instance-wide shared items. |
 | `manage-journals` | Read, append, and rewrite project state journals (`journal`). |
 | `read-projects` | List granted projects and inspect their default workflow, pause, and archive settings. |
@@ -227,7 +227,7 @@ shunt issue comment work/default/1 --base-version 7 --body 'CI is running.'
 
 Get the current version from `issue actions`. Omit `--base-version` if the comment does not depend on what you read. A successful comment advances the issue version, so check the new version before taking a workflow action.
 
-The project grant and route are sufficient to append a comment. Append access alone does not allow listing comments, reading their history, or editing them. The separate `read-issues` capability allows listing comments and reading retained revisions. Integrations cannot edit comments. To retry a lost response, reuse the same `--request-id`, issue, text, and base version (or omit it again). The actor must still have a valid key, grant, and route. After restoring a backup, old comments remain in history but integrations cannot replay their old receipts.
+The project grant and current route are sufficient to append a comment. With `edit-issue`, the issue does not need to be routed to the integration, even if it is terminal. Append access alone does not allow listing comments, reading their history, or editing them. The separate `read-issues` capability allows listing comments and reading retained revisions. Integrations cannot edit comments. To retry a lost response, reuse the same `--request-id`, issue, text, and base version (or omit it again). The actor must still have a valid key, project grant, and either `edit-issue` or the current route. After restoring a backup, old comments remain in history but integrations cannot replay their old receipts.
 
 With the corresponding capability granted, integrations can also:
 - Create issues (`shunt --project work/default issue create ...`)
@@ -237,10 +237,10 @@ With the corresponding capability granted, integrations can also:
 
 ### Change issue metadata
 
-`edit-issue` and `edit-labels` apply to issues in granted projects whether or not the issue is routed to the integration. The `edit-issue` grant permits title edits, not description edits. Supply a base version to limit the write to the version you observed. Read it with `issue show` and `read-issues`, or use a version you already obtained through an authorized observation of the issue.
+`edit-issue` applies whether or not an issue is routed to the integration. Set a title, description, or both in one edit. Pass an empty description to clear it. Existing `edit-issue` grants gain these permissions on upgrade; review grants if an integration should not have them. The legacy `edit-labels` and `edit-issue-relations` grants remain accepted and retain only their narrower write permissions. `direct-move` remains separate. Supply a base version to limit the write to the version you observed. Read it with `issue show` and `read-issues`, or use a version you already obtained through an authorized observation of the issue.
 
 ```sh
-shunt issue edit work/ops/42 --title "Verify upstream changes" --base-version "$version"
+shunt issue edit work/ops/42 --title "Verify upstream changes" --description "Check the new upstream API." --base-version "$version"
 shunt issue label add work/ops/42 manual-check --base-version "$version"
 ```
 

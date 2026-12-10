@@ -68,7 +68,9 @@ pub(super) async fn append_selected(
         ""
     };
     let path = if integration {
-        format!("/v1/integration/projects/{project}/issues/{reference}/workflow")
+        format!(
+            "/v1/projects/{project}/issues/{reference} with read-issues, or GET /v1/integration/projects/{project}/issues/{reference}/workflow for a routed issue"
+        )
     } else {
         format!("/v1/projects/{project}/issues/{reference}{hint}")
     };

@@ -102,7 +102,41 @@ fn issue_graph_delegation_limits_operands_not_derived_dependents() {
         "work/ops/1",
     ]);
     refused(&["issue", "park", "work/default/1", "--base-version", "2"]);
+    refused(&[
+        "issue",
+        "edit",
+        "work/default/1",
+        "--title",
+        "No metadata authority",
+    ]);
+    refused(&[
+        "issue",
+        "label",
+        "add",
+        "work/default/1",
+        "no-label-authority",
+    ]);
+    refused(&[
+        "issue",
+        "comment",
+        "work/default/1",
+        "--body",
+        "No unrouted comment authority",
+    ]);
 
+    // The new unified grant still checks every operand and does not grant moves.
+    activate(&["default"], &["edit-issue"]);
+    refused(&["issue", "block", "work/ops/1", "work/default/1"]);
+    refused(&["issue", "unblock", "work/default/1", "work/private/1"]);
+    refused(&[
+        "issue",
+        "move",
+        "work/default/1",
+        "--state",
+        WorkflowStateId::IMPLEMENT.as_str(),
+        "--base-version",
+        "2",
+    ]);
     activate(&["default", "ops"], &[graph]);
     accepted(&["issue", "block", "work/ops/1", "work/default/1"]);
     accepted(&["issue", "block", "work/ops/1", "work/default/1"]);
@@ -115,7 +149,7 @@ fn issue_graph_delegation_limits_operands_not_derived_dependents() {
     activate(&["default"], &[graph]);
     refused(&["issue", "block", "work/ops/1", "work/default/1"]);
     refused(&["issue", "unblock", "work/ops/1", "work/default/1"]);
-    activate(&["default", "ops"], &[graph]);
+    activate(&["default", "ops"], &["edit-issue"]);
     accepted(&["issue", "unblock", "work/ops/1", "work/default/1"]);
     let before = inspect("work/private/1");
     accepted(&[
@@ -184,5 +218,8 @@ fn issue_graph_delegation_limits_operands_not_derived_dependents() {
         &parked["version"].to_string(),
     ]);
     assert_ne!(inspect("work/default/1")["effective_status"], "parked");
-    drop(server);
+    super::restore::stop_server(server);
+    super::named_backup::Snapshot::new(root.path(), &instance)
+        .unwrap()
+        .verify_and_restore(&root.path().join("restored"));
 }

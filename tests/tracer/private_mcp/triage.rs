@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn mcp_entry_point_keeps_triage_grants_separate_and_versions_authoritative() {
+fn mcp_entry_point_supports_unified_edit_grant_and_version_checks() {
     let root = tempfile::tempdir().unwrap();
     let (_server, instance) = NamedInstance::start(root.path(), "work");
     let (_, key) = register_actor_with(
@@ -42,7 +42,13 @@ fn mcp_entry_point_keeps_triage_grants_separate_and_versions_authoritative() {
     rejected("edit_issue_title", title.clone(), 403);
     grant(&instance, &["edit-issue"]);
     rejected("create_issue", create, 403);
-    rejected("change_issue_label", label.clone(), 403);
+    assert_eq!(
+        result(
+            "change_issue_label",
+            json!({"project":"default","issue":"1","label":"Unified","operation":"add"})
+        ),
+        json!({"changed":true,"version":2})
+    );
     assert_eq!(
         result(
             "edit_issue_title",
@@ -51,28 +57,59 @@ fn mcp_entry_point_keeps_triage_grants_separate_and_versions_authoritative() {
         json!({"updated":true})
     );
     rejected("edit_issue_title", title, 409);
+    assert_eq!(
+        result(
+            "edit_issue",
+            json!({"project":"default","issue":id,"description":"New description","base_version":3})
+        ),
+        json!({"updated":true})
+    );
+    let shown = instance.issue(&["show", "1"]);
+    assert_eq!(shown["title"], "Triage");
+    assert_eq!(shown["description"], "New description");
+    assert_eq!(
+        result(
+            "edit_issue",
+            json!({"project":"default","issue":"1","title":"Edited","description":""})
+        ),
+        json!({"updated":true})
+    );
+    rejected(
+        "edit_issue",
+        json!({"project":"default","issue":"1","description":"stale","base_version":4}),
+        409,
+    );
     grant(&instance, &["edit-labels"]);
+    rejected(
+        "edit_issue",
+        json!({"project":"default","issue":id,"description":"Denied"}),
+        403,
+    );
     assert_eq!(
         result(
             "change_issue_label",
             json!({"project":"default","issue":"1","label":"Manual","operation":"add"})
         ),
-        json!({"changed":true,"version":3})
+        json!({"changed":true,"version":6})
     );
     rejected("change_issue_label", label.clone(), 409);
-    label["base_version"] = json!(3);
+    label["base_version"] = json!(6);
     assert_eq!(
         result("change_issue_label", label.clone()),
-        json!({"changed":false,"version":3})
+        json!({"changed":false,"version":6})
     );
     label["operation"] = json!("remove");
     assert_eq!(
         result("change_issue_label", label),
-        json!({"changed":true,"version":4})
+        json!({"changed":true,"version":7})
     );
     rejected("show_issue", json!({"project":"default","issue":id}), 403);
     let issue = instance.issue(&["show", "1"]);
-    assert_eq!(issue["version"], 4);
-    assert_eq!(issue["description"], "Original");
-    assert_eq!(instance.issue(&["label", "list", "1"])["labels"], json!([]));
+    assert_eq!(issue["version"], 7);
+    assert_eq!(issue["title"], "Edited");
+    assert!(issue["description"].is_null());
+    assert_eq!(
+        instance.issue(&["label", "list", "1"])["labels"],
+        json!(["Unified"])
+    );
 }

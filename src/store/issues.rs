@@ -280,7 +280,7 @@ impl Store {
             &self.keys,
             key,
             project,
-            issue_metadata::Field::Title,
+            issue_metadata::Field::Text,
         )?;
         let project = project.unwrap_or(agent_work::PROJECT);
         if !tx.query_row(
@@ -322,9 +322,6 @@ impl Store {
         editor: &issue_metadata::Editor,
     ) -> Result<()> {
         let edit = edit?;
-        if editor.is_integration() && edit.description.is_some() {
-            return Err(Error::Unauthorized);
-        }
         if edit.task.is_none() && edit.description.is_none() {
             return Err(Error::Invalid("provide a title or description"));
         }
