@@ -601,6 +601,74 @@ pub(super) fn workflow_head(db: &Connection, id: Uuid) -> Result<u32> {
     .ok_or(Error::MissingWorkflow)
 }
 
+/// UUIDs are never interpreted as names, even if the ID does not exist.
+pub(super) fn selector_name(selector: &str) -> Result<Option<&str>> {
+    if Uuid::parse_str(selector).is_ok() {
+        return Ok(None);
+    }
+    if !shunt::workflow::valid_artifact_name(selector) || selector.trim() != selector {
+        return Err(Error::Invalid(
+            "expected a UUID or exact workflow/state name",
+        ));
+    }
+    Ok(Some(selector))
+}
+
+pub(super) fn ambiguous_workflow(mut candidates: Vec<Uuid>) -> Error {
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates.truncate(shunt_api::issues::WORKFLOW_CANDIDATE_LIMIT);
+    Error::AmbiguousWorkflow(candidates)
+}
+
+/// Call only after authorizing access to the instance workflow catalog.
+pub(super) fn resolve_workflow_selector(db: &Connection, selector: &str) -> Result<Uuid> {
+    let Some(name) = selector_name(selector)? else {
+        return parse_id(selector);
+    };
+    let mut statement = db.prepare(
+        "SELECT h.id FROM active_workflow_heads h
+         JOIN workflow_definitions d ON d.revision=h.revision
+         WHERE d.name=?1 COLLATE BINARY ORDER BY h.id LIMIT ?2",
+    )?;
+    let candidates = statement
+        .query_map(
+            params![name, shunt_api::issues::WORKFLOW_CANDIDATE_LIMIT],
+            |row| row.get::<_, String>(0),
+        )?
+        .map(|candidate| parse_id(&candidate?))
+        .collect::<Result<Vec<_>>>()?;
+    match candidates.as_slice() {
+        [] => Err(Error::MissingWorkflow),
+        [id] => Ok(*id),
+        _ => Err(ambiguous_workflow(candidates)),
+    }
+}
+
+pub(super) fn resolve_state_selector(
+    db: &Connection,
+    workflow: &str,
+    selector: &str,
+) -> Result<String> {
+    let Some(name) = selector_name(selector)? else {
+        return Ok(parse_id(selector)?.to_string());
+    };
+    let mut statement = db.prepare(
+        "SELECT s.id FROM active_workflow_heads h
+         JOIN workflow_states s ON s.revision=h.revision
+         WHERE h.id=?1 AND s.name=?2 COLLATE BINARY LIMIT 2",
+    )?;
+    let mut rows = statement.query(params![workflow, name])?;
+    let id = rows
+        .next()?
+        .ok_or(Error::Conflict("workflow has no state with that name"))?
+        .get(0)?;
+    if rows.next()?.is_some() {
+        return Err(Error::Conflict("state name is ambiguous; use its UUID"));
+    }
+    Ok(id)
+}
+
 fn read(db: &Connection, revision: u32) -> anyhow::Result<Option<WorkflowDefinition>> {
     let Some((initial, id, name, description)): Option<(String,String,String,Option<String>)> = db.query_row(
         "SELECT initial,workflow_id,name,description FROM workflow_definitions WHERE revision=?",
@@ -857,6 +925,131 @@ fn prepare_missing_live_state_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_and_move_resolve_names_without_changing_canonical_intent() -> anyhow::Result<()> {
+        const USER: &str = "test-user";
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let graph = |number, name: &str| WorkflowDefinition {
+            id: Uuid::from_u128(number),
+            revision: 0,
+            name: name.into(),
+            description: None,
+            initial_state_id: Uuid::from_u128(number + 1),
+            states: vec![
+                State {
+                    id: Uuid::from_u128(number + 1),
+                    name: "Start".into(),
+                    category: StateCategory::Active,
+                    position: 0,
+                },
+                State {
+                    id: Uuid::from_u128(number + 2),
+                    name: "Ready for review".into(),
+                    category: StateCategory::Active,
+                    position: 1,
+                },
+            ],
+            transitions: vec![],
+        };
+        let mut original =
+            store.create_workflow(USER, &serde_json::to_vec(&graph(101, "Build"))?)?;
+        let request_id = Uuid::new_v4();
+        let create = |request_id, selector: &str| CreateIssue::<String, String> {
+            request_id,
+            workflow_id: Some(selector.into()),
+            title: "Test selectors".into(),
+            description: None,
+            blocked_by: Default::default(),
+            blocks: Default::default(),
+            duplicate_of: None,
+        };
+        let project = Some(agent_work::PROJECT);
+        let build = store
+            .create_with_workflow_selector(USER, project, create(request_id, "Build"))?
+            .issue_id;
+        let saved: String = store.db.query_row(
+            "SELECT initial_links FROM issues WHERE id=?",
+            [build.to_string()],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&saved)?,
+            serde_json::json!([[], [], null, original.id])
+        );
+        original.name = "New build".into();
+        store.edit_workflow(USER, original.id, &serde_json::to_vec(&original)?)?;
+        let replacement =
+            store.create_workflow(USER, &serde_json::to_vec(&graph(201, "Build"))?)?;
+        assert_eq!(
+            store
+                .create_with_workflow_selector(USER, project, create(request_id, "Build"))?
+                .issue_id,
+            build
+        );
+        assert!(matches!(
+            store.create_with_workflow_selector(USER, project, create(request_id, "New build")),
+            Err(Error::Conflict(_))
+        ));
+        let second = store
+            .create_with_workflow_selector(USER, project, create(Uuid::new_v4(), "Build"))?
+            .issue_id;
+        let move_to = |state: &str, workflow: Option<&str>| DirectMove {
+            state: state.to_owned(),
+            workflow_id: workflow.map(str::to_owned),
+            base_version: 1,
+        };
+        assert!(matches!(
+            store.move_issue_with_selectors(
+                USER,
+                project,
+                second,
+                move_to("ready for review", None)
+            ),
+            Err(Error::Conflict(_))
+        ));
+        store.move_issue_with_selectors(
+            USER,
+            project,
+            second,
+            move_to("Ready for review", Some("New build")),
+        )?;
+        let current: (String, String) = store.db.query_row(
+            "SELECT workflow_id,workflow_state FROM issues WHERE id=?",
+            [second.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(
+            current,
+            (original.id.to_string(), original.states[1].id.to_string())
+        );
+
+        assert!(matches!(
+            store.create_workflow(USER, &serde_json::to_vec(&graph(301, "Build"))?),
+            Err(Error::Invalid(
+                "workflow conflicts with another current definition"
+            ))
+        ));
+        assert_eq!(
+            store
+                .create_with_workflow_selector(USER, project, create(request_id, "Build"))?
+                .issue_id,
+            build,
+        );
+        store.create_with_workflow_selector(
+            USER,
+            project,
+            create(Uuid::new_v4(), &replacement.id.to_string()),
+        )?;
+        let uuid_name = Uuid::from_u128(501).to_string();
+        store.create_workflow(USER, &serde_json::to_vec(&graph(401, &uuid_name))?)?;
+        assert!(matches!(
+            store.create_with_workflow_selector(USER, project, create(Uuid::new_v4(), &uuid_name)),
+            Err(Error::MissingWorkflow)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn workflow_comparison_ignores_actor_order_but_not_external_names() {

@@ -32,15 +32,33 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
     let display = issue_text(&instance, &["list", "--output", "table"]);
     let prefix = "Read first \u{1b}[2J\u{8}\u{202e} ";
     let suffix = "é".repeat(80 - prefix.chars().count());
-    let starter_active = WorkflowStateId::IMPLEMENT.as_str();
-    assert_eq!(
-        display,
-        format!(
-            "     REFERENCE  {:36}  TITLE\nwork/default/1  {starter_active}  \"Read first \\u{{1b}}[2J\\u{{8}}\\u{{202e}} {suffix}\"…\n",
-            "STATE"
-        )
-    );
     let page = instance.issue(&["list"]);
+    let item = &page["items"][0];
+    let state = item["workflow_state_name"].as_str().unwrap();
+    let state_id = item["workflow_state"].as_str().unwrap();
+    let category = item["workflow_state_kind"].as_str().unwrap();
+    let status = item["effective_status"].as_str().unwrap();
+    let expected_title = format!("\"Read first \\u{{1b}}[2J\\u{{8}}\\u{{202e}} {suffix}\"…");
+    let lines: Vec<_> = display.lines().collect();
+    assert_eq!(lines.len(), 2, "{display}");
+    assert_eq!(
+        lines[0].split_whitespace().collect::<Vec<_>>(),
+        ["REFERENCE", "STATE", "CATEGORY", "STATUS", "TITLE"]
+    );
+    let metadata = lines[1].strip_suffix(&expected_title).unwrap();
+    assert_eq!(
+        metadata.split_whitespace().collect::<Vec<_>>(),
+        ["work/default/1", state, category, status]
+    );
+    assert!(!display.contains(state_id), "{display}");
+    let verbose = issue_text(&instance, &["list", "--output", "table", "--verbose"]);
+    for value in [
+        state_id,
+        item["workflow_name"].as_str().unwrap(),
+        item["workflow_id"].as_str().unwrap(),
+    ] {
+        assert!(verbose.contains(value), "{value}: {verbose}");
+    }
     let selected = instance
         .cli()
         .args(["--project", "work/default", "issue", "list", "--json"])
@@ -83,6 +101,13 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
     );
     let detail = issue_text(&instance, &["show", "1", "--output", "table"]);
     assert!(detail.contains(&id) && detail.contains("Read\\n") && !detail.contains('\u{1b}'));
+    for value in [state, state_id, category, status] {
+        assert!(detail.contains(value), "{value}: {detail}");
+    }
+    let wrong = issue_command(&instance, &["list", "--verbose"]);
+    assert!(!wrong.status.success());
+    assert!(wrong.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("--verbose requires --output table"));
     let help = issue_text(&instance, &["list", "--help"]);
     assert!(help.contains("--output") && help.contains("JSON Output (default)"));
     assert!(help.contains("--cursor") && help.contains("using the same filters"));

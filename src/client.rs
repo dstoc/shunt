@@ -170,9 +170,7 @@ pub(crate) fn request_runner_activity(request: RequestBuilder) -> Result<Vec<u8>
 
 pub(crate) fn request_issue_move(request: RequestBuilder) -> Result<Vec<u8>> {
     send(request, Some(4), None, |response| {
-        reject_conflict_detail(response, 128, |reason| {
-            reason == shunt::protocol::STALE_ISSUE_MOVE
-        })
+        rejected_issue_selection(response, true)
     })
 }
 
@@ -205,6 +203,50 @@ pub(crate) fn request_workflow_retirement(
         Some(shunt::workflow_graph::MAX_WORKFLOW_EDIT_BYTES as u64),
         |response| reject_conflict_detail(response, 512, |reason| reason.starts_with(&prefix)),
     )
+}
+
+pub(crate) fn request_issue_selection(request: RequestBuilder) -> Result<Vec<u8>> {
+    send(request, Some(4), None, |response| {
+        rejected_issue_selection(response, false)
+    })
+}
+
+fn rejected_issue_selection(response: Response, move_command: bool) -> anyhow::Error {
+    use shunt_api::issues::{AmbiguousWorkflow, WORKFLOW_CANDIDATE_LIMIT};
+
+    if response.status() != StatusCode::CONFLICT {
+        return rejected(response);
+    }
+    let mut reason = String::new();
+    if response.take(513).read_to_string(&mut reason).is_ok() && reason.len() <= 512 {
+        if let Ok(AmbiguousWorkflow {
+            workflow_candidates,
+        }) = serde_json::from_str(&reason)
+            && (2..=WORKFLOW_CANDIDATE_LIMIT).contains(&workflow_candidates.len())
+            && workflow_candidates.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            let candidates = workflow_candidates
+                .iter()
+                .map(Uuid::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return anyhow::anyhow!(
+                "Shunt request rejected (HTTP 409): workflow name is ambiguous; use a workflow UUID ({candidates})"
+            );
+        }
+        if (move_command && reason == shunt::protocol::STALE_ISSUE_MOVE)
+            || matches!(
+                reason.as_str(),
+                "workflow has no state with that name" | "state name is ambiguous; use its UUID"
+            )
+        {
+            return anyhow::anyhow!(
+                "Shunt request rejected (HTTP 409): {}",
+                reason.escape_debug()
+            );
+        }
+    }
+    anyhow::anyhow!("Shunt request rejected (HTTP 409)")
 }
 
 fn reject_conflict_detail(

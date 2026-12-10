@@ -442,11 +442,30 @@ impl IssueCreator {
 }
 
 impl Store {
+    #[cfg(test)]
     pub(crate) fn create(
         &mut self,
         key: &str,
         selected: Option<&str>,
         request: CreateIssue<String>,
+    ) -> Result<Created> {
+        self.create_authorized(key, selected, request)
+    }
+
+    pub(crate) fn create_with_workflow_selector(
+        &mut self,
+        key: &str,
+        selected: Option<&str>,
+        request: CreateIssue<String, String>,
+    ) -> Result<Created> {
+        self.create_authorized(key, selected, request)
+    }
+
+    fn create_authorized<W: ToString>(
+        &mut self,
+        key: &str,
+        selected: Option<&str>,
+        request: CreateIssue<String, W>,
     ) -> Result<Created> {
         let project = selected.unwrap_or(agent_work::PROJECT);
         self.create_resolving(
@@ -479,6 +498,11 @@ impl Store {
                 Err(error) => Err(error),
             },
             |tx, reference| issues::resolve_scoped_issue(tx, project, &reference),
+            |tx, keys| {
+                use instance_configuration::{Authorization, Permission};
+                Authorization::check(tx, keys, key, Permission::ReadWorkflows)?;
+                Ok(())
+            },
         )
     }
 
@@ -494,6 +518,7 @@ impl Store {
             request,
             |_, _| Ok(IssueCreator::Direct(actor.into())),
             |tx, reference| issues::resolve_scoped_issue(tx, project, &reference),
+            |_, _| Ok(()),
         )
     }
 
@@ -508,15 +533,17 @@ impl Store {
             request,
             |_, _| Ok(IssueCreator::Direct("user".into())),
             |_, id| Ok(id),
+            |_, _| Ok(()),
         )
     }
 
-    fn create_resolving<T: Ord>(
+    fn create_resolving<T: Ord, W: ToString>(
         &mut self,
         project: &str,
-        request: CreateIssue<T>,
+        request: CreateIssue<T, W>,
         authorize: impl FnOnce(&Transaction<'_>, &Keys) -> Result<IssueCreator>,
         resolve: impl Fn(&Transaction<'_>, T) -> Result<Uuid>,
+        authorize_names: impl FnOnce(&Transaction<'_>, &Keys) -> Result<()>,
     ) -> Result<Created> {
         let tx = self.db.transaction()?;
         let creator = authorize(&tx, &self.keys)?;
@@ -532,8 +559,52 @@ impl Store {
         let actor = creator.event_actor();
         let direct_user = creator.direct_user();
         let integration = creator.integration();
+        let selector = request.workflow_id.as_ref().map(ToString::to_string);
+        let name = selector
+            .as_deref()
+            .map(definitions::selector_name)
+            .transpose()?
+            .flatten();
+        if name.is_some() {
+            authorize_names(&tx, &self.keys)?;
+        }
+        let existing = tx
+            .query_row(
+                "SELECT id,create_task,create_description,initial_links,create_actor,create_integration
+                 FROM issues WHERE project_id=? AND request_id=?",
+                params![project, request.request_id.to_string()],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?)),
+            )
+            .optional()?;
+        const REPLAY_CONFLICT: Error =
+            Error::Conflict("request ID already used for a different create");
+        if let Some((_, title, description, _, user, external)) = &existing
+            && ((user.as_deref(), external.as_deref()) != (direct_user, integration.as_deref())
+                || title != &request.title
+                || description != &request.description)
+        {
+            return Err(REPLAY_CONFLICT);
+        }
+        let workflow_id = match (selector.as_deref(), name, &existing) {
+            // The creation event pins the original definition. Use its immutable name
+            // when retrying instead of resolving a possibly reassigned current name.
+            (Some(_), Some(name), Some((id, ..))) => {
+                let original: Option<String> = tx
+                    .query_row(
+                        "SELECT d.workflow_id FROM activity a
+                         JOIN workflow_definitions d ON d.revision=a.definition_revision
+                         WHERE a.issue_id=?1 AND a.kind='issue_created' AND d.name=?2 COLLATE BINARY",
+                        params![id, name],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Some(parse_id(&original.ok_or(REPLAY_CONFLICT)?)?)
+            }
+            (Some(selector), _, _) => Some(definitions::resolve_workflow_selector(&tx, selector)?),
+            (None, _, _) => None,
+        };
         let request = CreateIssue {
-            workflow_id: request.workflow_id,
+            workflow_id,
             request_id: request.request_id,
             title: request.title,
             description: request.description,
@@ -560,22 +631,9 @@ impl Store {
             Some(workflow) => serde_json::to_string(&(blocked_by, blocks, duplicate_of, workflow))?,
             None => serde_json::to_string(&(blocked_by, blocks, duplicate_of))?,
         };
-        let existing = tx
-            .query_row(
-                "SELECT id,create_task,create_description,initial_links,create_actor,create_integration FROM issues WHERE project_id=? AND request_id=?",
-                params![project, request.request_id.to_string()],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?)),
-            )
-            .optional()?;
-        if let Some((id, title, description, links, user, external)) = existing {
-            if (user.as_deref(), external.as_deref()) != (direct_user, integration.as_deref())
-                || title != request.title
-                || description != request.description
-                || intention != links
-            {
-                return Err(Error::Conflict(
-                    "request ID already used for a different create",
-                ));
+        if let Some((id, _, _, links, _, _)) = existing {
+            if intention != links {
+                return Err(REPLAY_CONFLICT);
             }
             return Ok(Created {
                 issue_id: parse_id(&id)?,

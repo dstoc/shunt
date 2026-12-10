@@ -656,6 +656,15 @@ enum ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (code, message) = match self {
+            Self::Domain(Error::AmbiguousWorkflow(workflow_candidates)) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(shunt_api::issues::AmbiguousWorkflow {
+                        workflow_candidates,
+                    }),
+                )
+                    .into_response();
+            }
             Self::Domain(Error::ArtifactGates(gates)) => {
                 return (StatusCode::CONFLICT, Json(json!({
                     "artifact_gates": gates,
@@ -669,6 +678,7 @@ impl IntoResponse for ApiError {
                         StatusCode::NOT_FOUND
                     }
                     Error::Conflict(_)
+                    | Error::AmbiguousWorkflow(_)
                     | Error::LaunchInstructionLimit { .. }
                     | Error::WorkflowStateInUse { .. }
                     | Error::WorkflowInUse { .. }
@@ -710,11 +720,11 @@ async fn create(
     State(app): State<App>,
     Path(project): Path<String>,
     h: HeaderMap,
-    Json(req): Json<CreateIssue<String>>,
+    Json(req): Json<CreateIssue<String, String>>,
 ) -> Result<Json<Created>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(
-        app.change(move |db| db.create(&key, Some(&project), req))
+        app.change(move |db| db.create_with_workflow_selector(&key, Some(&project), req))
             .await?,
     ))
 }

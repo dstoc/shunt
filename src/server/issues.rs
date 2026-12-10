@@ -131,13 +131,13 @@ pub(super) async fn move_issue(
     State(app): State<App>,
     Path(OwnerIssuePath { project, id }): Path<OwnerIssuePath>,
     headers: HeaderMap,
-    body: Result<Json<DirectMove>, JsonRejection>,
+    body: Result<Json<DirectMove<String, String>>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
     let body = body
         .map(|Json(body)| body)
         .map_err(|_| Error::Invalid("invalid issue move"));
-    app.change(move |db| db.move_issue(&key, project.as_deref(), id.as_str(), body?))
+    app.change(move |db| db.move_issue_with_selectors(&key, project.as_deref(), id.as_str(), body?))
         .await
         .map(|()| StatusCode::NO_CONTENT.into_response())
 }
@@ -245,6 +245,12 @@ pub(super) struct AgentListQuery {
     number: Option<i64>,
     search: Option<String>,
     state: Option<String>,
+    workflow: Option<String>,
+    effective_status: Option<shunt_api::issues::IssueStatus>,
+    #[serde(default)]
+    include_duplicates: bool,
+    #[serde(default)]
+    include_terminal: bool,
     workflow_revision: Option<u32>,
     limit: Option<usize>,
     cursor: Option<String>,
@@ -254,6 +260,10 @@ impl From<AgentListQuery> for IssueList {
     fn from(query: AgentListQuery) -> Self {
         Self {
             claimed: query.claimed,
+            workflow: query.workflow,
+            effective_status: query.effective_status,
+            include_duplicates: query.include_duplicates,
+            include_terminal: query.include_terminal,
             pending_proposals: false,
             number: query.number,
             search: query.search,

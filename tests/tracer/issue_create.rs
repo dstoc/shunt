@@ -160,7 +160,8 @@ fn member_selects_live_workflow_once_and_retries_original_intent() {
     let create = |request| post(&collection, member, request);
     let body = |title: &str| json!({"title":title,"request_id":Uuid::new_v4()});
     for (selector, status) in [
-        (json!("not-a-uuid"), 422),
+        (json!(123), 422),
+        (json!("no such workflow"), 404),
         (json!(Uuid::new_v4()), 404),
         (json!(retired_id), 404),
     ] {
