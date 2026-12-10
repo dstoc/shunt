@@ -1,12 +1,34 @@
 use super::*;
 
 pub(super) fn routes() -> Router<App> {
-    Router::new().route(
-        crate::integration_key::PATH,
-        get(show_integration_key)
-            .put(change_integration_key)
-            .layer(DefaultBodyLimit::max(4096)),
-    )
+    Router::new()
+        .route(crate::integration_key::COLLECTION, get(list))
+        .route(
+            crate::integration_key::PATH,
+            get(show_integration_key)
+                .put(change_integration_key)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageQuery {
+    after: Option<String>,
+}
+
+async fn list(
+    State(app): State<App>,
+    headers: HeaderMap,
+    query: Result<Query<PageQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<crate::integration_key::IntegrationPage>, ApiError> {
+    let key = bearer(&headers)?;
+    let Query(query) =
+        query.map_err(|_| ApiError::Domain(Error::Invalid("invalid integration list query")))?;
+    Ok(Json(
+        app.db(move |db| db.integration_list(&key, query.after.as_deref()))
+            .await?,
+    ))
 }
 
 async fn show_integration_key(

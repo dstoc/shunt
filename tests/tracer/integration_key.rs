@@ -529,3 +529,105 @@ fn restore_invalidates_even_an_inactive_source_observation_and_refuses_env_fallb
     assert!(log.contains("SHUNT_EXTERNAL_KEY is no longer supported"));
     assert!(!log.contains(EXTERNAL));
 }
+
+#[test]
+fn integration_discovery_pages_identities_and_keeps_revoked_actors() {
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let list = |after: Option<&str>| {
+        let mut cli = instance.instance_cli();
+        cli.args(["integration", "list"]);
+        if let Some(after) = after {
+            cli.args(["--after", after]);
+        }
+        success(&mut cli)
+    };
+    assert_eq!(list(None), json!({"items":[],"next_after":null}));
+
+    let mut expected = Vec::new();
+    let mut active_integration = None;
+    for n in 0..34 {
+        let actor = format!("actor-{:02}", 33 - n);
+        let path = format!("/v1/integrations/{actor}/key");
+        let change = |body: Value| {
+            http()
+                .put(format!("{}{path}", instance.url))
+                .bearer_auth(&instance.owner)
+                .json(&body)
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .unwrap()
+        };
+        let enrolled = change(json!({"operation":"register","expected":null}));
+        if n == 0 {
+            active_integration = Some(enrolled["bearer"].as_str().unwrap().to_owned());
+        }
+        let active = n != 1;
+        if !active {
+            change(json!({"operation":"revoke","expected":enrolled["version"]}));
+        }
+        expected.push(
+            json!({"actor":actor,"integration_id":enrolled["integration_id"],"key_active":active}),
+        );
+    }
+    expected.reverse();
+    let first = list(None);
+    assert_eq!(first["items"], json!(expected[..32]));
+    assert_eq!(first["next_after"], "actor-31");
+    assert_eq!(
+        list(first["next_after"].as_str()),
+        json!({"items":expected[32..],"next_after":null})
+    );
+    assert_eq!(
+        list(Some("actor-99")),
+        json!({"items":[],"next_after":null})
+    );
+
+    let key_file = root.path().join("member.key");
+    let proof = success(
+        command()
+            .args(["member", "key", "--key-file"])
+            .arg(&key_file),
+    );
+    success(instance.instance_cli().args([
+        "member",
+        "grant",
+        "viewer",
+        "--fingerprint",
+        proof["fingerprint"].as_str().unwrap(),
+    ]));
+    let member = fs::read_to_string(key_file).unwrap();
+    for denied in [
+        active_integration.as_deref().unwrap(),
+        member.trim(),
+        RUNNER,
+    ] {
+        assert_eq!(get(&instance.url, "/v1/integrations", denied).status(), 403);
+    }
+    assert_eq!(
+        get(
+            &instance.url,
+            "/v1/integrations?after=INVALID",
+            &instance.owner
+        )
+        .status(),
+        422
+    );
+    assert!(
+        !get(&instance.origin, "/v1/integrations", &instance.owner)
+            .status()
+            .is_success()
+    );
+    assert!(
+        !get(
+            &instance.origin,
+            "/instances/other/v1/integrations",
+            &instance.owner
+        )
+        .status()
+        .is_success()
+    );
+}
