@@ -211,7 +211,7 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
         &[
             "edit",
             &second,
-            "--task",
+            "--title",
             &task,
             "--base-version",
             &claimed["version"].to_string(),

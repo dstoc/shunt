@@ -31,12 +31,9 @@ pub(crate) struct AppendCommentArgs {
     /// Maximum 4,096 UTF-8 bytes. Use --body=-text for a leading dash.
     #[arg(long)]
     pub body: String,
-    /// Issue version returned by issue show.
-    #[arg(long, required_unless_present = "blind", conflicts_with = "blind")]
-    pub base_version: Option<i64>,
-    /// Append against the current issue version.
+    /// Apply only if the issue is still at this version. Omit to use the current version.
     #[arg(long)]
-    pub blind: bool,
+    pub base_version: Option<i64>,
     /// Reuse this ID to retry the same comment.
     #[arg(long, default_value_t = Uuid::new_v4(), hide_default_value = true)]
     pub request_id: Uuid,
@@ -47,7 +44,7 @@ impl AppendCommentArgs {
         Ok(AppendComment {
             body: resolve_cli_body(self.body)?,
             base_version: self.base_version,
-            blind: Some(self.blind),
+            blind: None,
             request_id: self.request_id,
         })
     }

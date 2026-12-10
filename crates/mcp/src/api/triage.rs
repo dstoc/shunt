@@ -37,7 +37,7 @@ struct Create {
 struct Title {
     project: String,
     issue: String,
-    base_version: i64,
+    base_version: Option<i64>,
     title: String,
 }
 #[derive(Deserialize)]
@@ -45,7 +45,7 @@ struct Title {
 struct Label {
     project: String,
     issue: String,
-    base_version: i64,
+    base_version: Option<i64>,
     label: String,
     operation: LabelOperation,
 }
@@ -134,7 +134,10 @@ impl Api {
                     base_version,
                     title,
                 } = parse(args)?;
-                ensure!(base_version > 0, "expected a positive issue version");
+                ensure!(
+                    base_version.is_none_or(|version| version > 0),
+                    "expected a positive issue version"
+                );
                 ensure!(
                     valid_title(&title),
                     "expected a nonblank title of at most 8192 UTF-8 bytes"
@@ -142,7 +145,8 @@ impl Api {
                 let request = self
                     .request(Method::PATCH, self.issue(&project, &issue)?)
                     .json(&EditIssue {
-                        task: title,
+                        task: Some(title),
+                        description: None,
                         base_version,
                     });
                 let response = write(request, false).await?;
@@ -160,7 +164,10 @@ impl Api {
                     label,
                     operation,
                 } = parse(args)?;
-                ensure!(base_version > 0, "expected a positive issue version");
+                ensure!(
+                    base_version.is_none_or(|version| version > 0),
+                    "expected a positive issue version"
+                );
                 ensure!(
                     valid_label(&label),
                     "expected a label of 1 to 64 UTF-8 bytes without control characters or surrounding whitespace"
@@ -197,19 +204,19 @@ pub(super) fn tools() -> [Value; 3] {
     create["annotations"]["destructiveHint"] = json!(false);
     let mut title = tool(
         TITLE,
-        "Replace the title of an issue at its observed version. Requires edit-issue. Even an unchanged title advances the version. Inspect before another edit after conflict or uncertain outcome.",
+        "Replace the title of an issue. Omit the version to edit the current issue. Requires edit-issue. Even an unchanged title advances the version. Inspect before another edit after conflict or uncertain outcome.",
         schema(
             json!({"project":project,"issue":issue,"base_version":base,"title":title}),
-            &["project", "issue", "base_version", "title"],
+            &["project", "issue", "title"],
         ),
         false,
     );
     let mut label = tool(
         LABEL,
-        "Add or remove one exact case-sensitive label at an observed issue version. Requires edit-labels. Inspect before another edit after conflict or uncertain outcome.",
+        "Add or remove one exact case-sensitive label. Omit the version to update the current label set. Requires edit-labels. Inspect before another edit after conflict or uncertain outcome.",
         schema(
             json!({"project":project,"issue":issue,"base_version":base,"operation":{"type":"string","enum":["add","remove"]},"label":{"type":"string","minLength":1,"maxLength":64,"description":"Exact label, at most 64 UTF-8 bytes. No surrounding whitespace or controls."}}),
-            &["project", "issue", "base_version", "operation", "label"],
+            &["project", "issue", "operation", "label"],
         ),
         false,
     );

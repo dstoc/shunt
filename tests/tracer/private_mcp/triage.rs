@@ -44,13 +44,19 @@ fn mcp_entry_point_keeps_triage_grants_separate_and_versions_authoritative() {
     rejected("create_issue", create, 403);
     rejected("change_issue_label", label.clone(), 403);
     assert_eq!(
-        result("edit_issue_title", title.clone()),
+        result(
+            "edit_issue_title",
+            json!({"project":"default","issue":id,"title":"Triage"})
+        ),
         json!({"updated":true})
     );
     rejected("edit_issue_title", title, 409);
     grant(&instance, &["edit-labels"]);
     assert_eq!(
-        result("change_issue_label", label.clone()),
+        result(
+            "change_issue_label",
+            json!({"project":"default","issue":"1","label":"Manual","operation":"add"})
+        ),
         json!({"changed":true,"version":3})
     );
     rejected("change_issue_label", label.clone(), 409);

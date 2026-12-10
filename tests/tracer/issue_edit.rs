@@ -78,10 +78,7 @@ fn owner_edits_compete_at_one_version_and_invalidate_stale_claim_candidates() {
     for task in ["   ".to_owned(), "x".repeat(8193)] {
         assert_eq!(edit(url, issue, owner, edit_body(&task)).status(), 422);
     }
-    assert_eq!(
-        edit(url, issue, owner, json!({"task":"absent base"})).status(),
-        422
-    );
+    assert_eq!(edit(url, issue, owner, json!({})).status(), 422);
     assert_eq!(
         edit(
             url,
@@ -122,7 +119,7 @@ fn owner_edits_compete_at_one_version_and_invalidate_stale_claim_candidates() {
                 "issue",
                 "edit",
                 issue,
-                "--task",
+                "--title",
                 "CLI edit",
                 "--base-version",
                 &version.to_string(),
@@ -217,4 +214,66 @@ fn owner_edits_compete_at_one_version_and_invalidate_stale_claim_candidates() {
     assert_eq!(instance.history(run)["stop_pending"], false);
     assert_eq!(next["state"], WorkflowStateId::IMPLEMENT.as_str());
     assert!(instance.issue(&["show", queued])["claim"].is_null());
+}
+
+#[test]
+fn cli_issue_edit_patches_selected_fields_in_one_version() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let id = instance.issue(&["create", "--title", "Old", "--description", "Original"]);
+    let issue = id["issue_id"].as_str().unwrap();
+    let command = || {
+        let mut cmd = instance.cli();
+        cmd.env("SHUNT_PROJECT", "work/default")
+            .args(["issue", "edit", issue]);
+        cmd
+    };
+    assert!(!command().output().unwrap().status.success());
+    let output = command()
+        .args(["--title", "Renamed", "--description", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child = output;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"## Edited\n\nBody\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let shown = instance.issue(&["show", issue]);
+    assert_eq!(shown["title"], "Renamed");
+    assert_eq!(shown["description"], "## Edited\n\nBody\n");
+    assert_eq!(shown["version"], 2);
+    assert_eq!(
+        edit(
+            &instance.url,
+            issue,
+            &instance.owner,
+            json!({
+                "task":"Not applied","description":"x".repeat(8193)
+            })
+        )
+        .status(),
+        422
+    );
+    assert_eq!(instance.issue(&["show", issue]), shown);
+    assert!(
+        command()
+            .args(["--description", ""])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let cleared = instance.issue(&["show", issue]);
+    assert_eq!(cleared["title"], "Renamed");
+    assert!(cleared["description"].is_null());
+    assert_eq!(cleared["version"], 3);
 }

@@ -139,7 +139,7 @@ async fn only_valid_tool_calls_use_the_fixed_upstream_once_each() {
             None,
         )
     };
-    let write = json!({"project":"ops","issue":"23","base_version":12,"request_id":"7f5cb82f-6f4e-4261-a5f5-30ee060241a2","body":"test note"});
+    let write = json!({"project":"ops","issue":"23","request_id":"7f5cb82f-6f4e-4261-a5f5-30ee060241a2","body":"test note"});
     let call = json!({"name":"append_issue_comment","arguments":write});
     assert_eq!(
         frame(
@@ -397,7 +397,7 @@ async fn only_valid_tool_calls_use_the_fixed_upstream_once_each() {
     );
     assert_eq!(
         h[2].body,
-        json!({"request_id":write["request_id"],"base_version":12,"body":"test note"})
+        json!({"request_id":write["request_id"],"body":"test note"})
     );
     task.abort();
 }

@@ -75,11 +75,13 @@ pub struct IntegrationIssueView {
 }
 
 /// The shared request body; the project and issue are path operands, not fields.
-/// Some clients explicitly send `blind: false`; versioned clients may omit it.
+/// Omit the base version to append against the current issue. The HTTP-only
+/// legacy flag, if present, must agree with whether a base version was supplied.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppendComment {
     pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub base_version: Option<i64>,
     #[serde(
         default,
@@ -90,7 +92,7 @@ pub struct AppendComment {
     pub request_id: Uuid,
 }
 
-// Absence means false, but an explicit null is not a boolean on the wire.
+// An explicit null is not a boolean on the legacy wire.
 fn provided_bool<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     bool::deserialize(d).map(Some)
 }
@@ -145,7 +147,8 @@ pub fn valid_label(label: &str) -> bool {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LabelChange {
-    pub base_version: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_version: Option<i64>,
     pub label: String,
     pub operation: LabelOperation,
 }
@@ -171,8 +174,12 @@ pub fn valid_title(title: &str) -> bool {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EditIssue {
-    pub task: String,
-    pub base_version: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_version: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]

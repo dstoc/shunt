@@ -120,7 +120,7 @@ fn edit(instance: &NamedInstance, title: &str, base: &str) {
         "issue",
         "edit",
         "work/default/1",
-        "--task",
+        "--title",
         title,
         "--base-version",
         base,

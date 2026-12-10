@@ -154,16 +154,18 @@ fn scoped_integration_metadata_edits_preserve_versions_routes_and_audit() -> any
     );
     assert_eq!(edit(&key, &format!("/v1/issues/{issue}"), 2).status(), 403);
     assert_eq!(edit(&key, scoped, 1).status(), 409);
+    assert_eq!(
+        change(
+            &key,
+            scoped,
+            json!({"task":"Not applied","description":"Not allowed"})
+        )
+        .status(),
+        403
+    );
+
     let edited = cli(&key)
-        .args([
-            "issue",
-            "edit",
-            "work/default/1",
-            "--task",
-            "Edited title",
-            "--base-version",
-            "2",
-        ])
+        .args(["issue", "edit", "work/default/1", "--title", "Edited title"])
         .output()?;
     assert!(
         edited.status.success() && edited.stdout.is_empty(),

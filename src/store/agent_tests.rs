@@ -3583,7 +3583,7 @@ fn run_issue_watch_filters_peer_claim_and_consent_and_binds_cursor_to_execution(
             Ok(crate::issue_labels::Change {
                 operation,
                 label: "watch fixture".into(),
-                base_version: version,
+                base_version: Some(version),
             }),
         )?;
         assert!(changed);

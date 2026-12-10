@@ -111,7 +111,7 @@ fn comment_stdin_and_literal_arguments_round_trip_exactly() {
 
     let mut pipe = Process(
         named_comment_command(&instance, &id)
-            .args(["--blind", "--body", "-"])
+            .args(["--body", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
@@ -127,11 +127,11 @@ fn comment_stdin_and_literal_arguments_round_trip_exactly() {
 
     let at_literal = named_comment_command(&instance, &id)
         .current_dir(root.path())
-        .args(["--blind", "--body", "@note.txt"])
+        .args(["--body", "@note.txt"])
         .output()
         .unwrap();
     assert!(at_literal.status.success(), "{:?}", at_literal);
-    instance.issue(&["comment", &id, "--body=--blind", "--blind"]);
+    instance.issue(&["comment", &id, "--body=--blind"]);
     assert_eq!(
         post(
             &named_comments(url, &id),
@@ -201,7 +201,7 @@ destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id ==
     let first = instance.issue(&["comments", &issue])["items"][0].clone();
     assert_eq!(first["body"], marker);
     assert_eq!(first["issue_version"], 2);
-    let blind = instance.issue(&["comment", &issue, "--blind", "--body", "Later note"]);
+    let blind = instance.issue(&["comment", &issue, "--body", "Later note"]);
     assert_eq!(blind["issue_version"], 3);
     stop_server(server);
 
@@ -400,7 +400,7 @@ fn owner_comments_select_the_exact_project_and_keep_existing_write_fences() {
     assert_eq!(instance.issue(&["show", reference])["issue_id"], sibling);
     assert_eq!(instance.issue(&["show", "1"])["issue_id"], local);
 
-    let default_receipt = instance.issue(&["comment", &local, "--blind", "--body", "local"]);
+    let default_receipt = instance.issue(&["comment", &local, "--body", "local"]);
     let request = Uuid::new_v4();
     let note = "sibling observation";
     let request_id = request.to_string();
@@ -764,7 +764,7 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
             &["show", &issue][..],
             &["list", "--json"],
             &["comments", &issue],
-            &["comment", &issue, "--blind", "--body", "denied"],
+            &["comment", &issue, "--body", "denied"],
         ] {
             let output = denied_cli(args, env);
             assert!(!output.status.success());
@@ -779,7 +779,7 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
     for args in [
         &["show", "999"][..],
         &["comments", "999"],
-        &["comment", "999", "--blind", "--body", "denied"],
+        &["comment", "999", "--body", "denied"],
         &["show", &issue, "--run", run],
     ] {
         let output = denied_cli(args, &agent_env);

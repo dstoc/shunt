@@ -70,12 +70,12 @@ impl Store {
                 "label must be 1 to 64 bytes without control characters or surrounding whitespace",
             ));
         }
-        if change.base_version < 1 {
+        if change.base_version.is_some_and(|base| base < 1) {
             return Err(Error::Invalid("expected a positive issue version"));
         }
         project_archive::allow_write(&tx, project)?;
         let version = comments::issue_version(&tx, &issue)?;
-        if version != change.base_version {
+        if change.base_version.is_some_and(|base| base != version) {
             return Err(Error::Conflict("stale issue version"));
         }
         let mut labels = read(&tx, &issue)?;
@@ -185,7 +185,7 @@ mod tests {
 
     fn request(version: i64, operation: Operation, label: &str) -> Result<Change> {
         Ok(Change {
-            base_version: version,
+            base_version: Some(version),
             operation,
             label: label.into(),
         })

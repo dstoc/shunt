@@ -322,8 +322,17 @@ impl Store {
         editor: &issue_metadata::Editor,
     ) -> Result<()> {
         let edit = edit?;
-        blockers::validate_title(&edit.task)?;
-        if edit.base_version < 1 {
+        if editor.is_integration() && edit.description.is_some() {
+            return Err(Error::Unauthorized);
+        }
+        if edit.task.is_none() && edit.description.is_none() {
+            return Err(Error::Invalid("provide a title or description"));
+        }
+        if let Some(title) = &edit.task {
+            blockers::validate_title(title)?;
+        }
+        blockers::validate_description(edit.description.as_deref())?;
+        if edit.base_version.is_some_and(|base| base < 1) {
             return Err(Error::Invalid("expected a positive issue version"));
         }
         let issue = id.into().resolve(tx, Some(project))?;
@@ -336,15 +345,17 @@ impl Store {
             .optional()?
             .ok_or(Error::Missing)?;
         project_archive::allow_write(tx, project)?;
-        if version != edit.base_version {
+        if edit.base_version.is_some_and(|base| base != version) {
             return Err(Error::Conflict("stale issue version"));
         }
         let next = version
             .checked_add(1)
             .ok_or(Error::Conflict("issue version exhausted"))?;
         tx.execute(
-            "UPDATE issues SET task=?,version=? WHERE id=?",
-            params![edit.task, next, issue],
+            "UPDATE issues SET task=coalesce(?1,task),
+                description=CASE WHEN ?2 IS NULL THEN description ELSE nullif(?2,'') END,
+                version=?3 WHERE id=?4",
+            params![edit.task, edit.description, next, issue],
         )?;
         editor.record(tx, &issue, "issue_edited")?;
         Ok(())
@@ -827,8 +838,9 @@ mod tests {
         let before = activity::high_water(&store.db).unwrap();
         let edit = |base_version| {
             Ok(EditIssue {
-                task: "updated task".into(),
-                base_version,
+                task: Some("updated task".into()),
+                description: None,
+                base_version: Some(base_version),
             })
         };
         for id in [sibling_first, Uuid::nil()] {

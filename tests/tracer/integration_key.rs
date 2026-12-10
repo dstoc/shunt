@@ -257,7 +257,7 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
         422
     );
 
-    let _ = instance.issue(&["comment", &issue, "--blind", "--body", "after key rotation"]);
+    let _ = instance.issue(&["comment", &issue, "--body", "after key rotation"]);
     let qualified_owner = in_ops(&["show", "1"]);
     assert_eq!(qualified_owner["issue_id"], qualified_issue);
     let qualified_body = json!({"base_version":qualified_owner["version"],"workflow_revision":qualified_owner["workflow_revision"]});

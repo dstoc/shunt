@@ -79,6 +79,12 @@ async fn triage_writes_use_one_scoped_request_and_return_only_public_receipts() 
         assert_eq!(entry["annotations"]["destructiveHint"], destructive);
         assert_eq!(entry["annotations"]["idempotentHint"], replayable);
         assert_eq!(entry["inputSchema"]["additionalProperties"], false);
+        assert!(
+            !entry["inputSchema"]["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("base_version"))
+        );
     }
 
     // Valid decoded maxima require a frame larger than the default when escaped.

@@ -2170,8 +2170,9 @@ destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
             "ops",
             issue,
             Ok(crate::issue_edit::EditIssue {
-                task: "named".into(),
-                base_version: 1,
+                task: Some("named".into()),
+                description: None,
+                base_version: Some(1),
             }),
         )?;
         assert_eq!(

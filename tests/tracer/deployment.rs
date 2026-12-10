@@ -1709,16 +1709,9 @@ fn qualified_run_references_require_the_authenticated_instance() {
     );
     assert!(String::from_utf8_lossy(&wrong.stderr).contains("HTTP 404"));
     let author = |reference: &str| {
-        cli(&[
-            "issue",
-            "comment",
-            reference,
-            "--body",
-            "Scoped comment",
-            "--blind",
-        ])
-        .output()
-        .unwrap()
+        cli(&["issue", "comment", reference, "--body", "Scoped comment"])
+            .output()
+            .unwrap()
     };
     let authored = author("work/default/1");
     assert!(authored.status.success(), "{authored:?}");

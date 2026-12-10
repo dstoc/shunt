@@ -103,7 +103,7 @@ fn routed_integration_comments_require_current_authority_even_on_retry() {
     let request = Uuid::new_v4().to_string();
     let note = "Started checking the proposed change.";
     let base = before["version"].as_i64().unwrap();
-    let draft = json!({"request_id":request,"base_version":base,"body":note});
+    let draft = json!({"request_id":request,"body":note});
     for (target, key) in [
         (path.clone(), qa.as_str()),
         (path.clone(), "sk-she-unregistered"),
@@ -118,8 +118,6 @@ fn routed_integration_comments_require_current_authority_even_on_retry() {
         "issue",
         "comment",
         "work/ops/1",
-        "--base-version",
-        &base.to_string(),
         "--request-id",
         &request,
         "--body",
@@ -129,6 +127,26 @@ fn routed_integration_comments_require_current_authority_even_on_retry() {
     let retry = |key| post(&path, key, draft.clone());
     let read = |key| http().get(&path).bearer_auth(key).send().unwrap();
     assert_eq!(retry(&ci).json::<Value>().unwrap(), receipt);
+    assert_eq!(
+        post(
+            &path,
+            &ci,
+            json!({"request_id":request,"blind":true,"body":note})
+        )
+        .json::<Value>()
+        .unwrap(),
+        receipt
+    );
+    assert_eq!(
+        post(
+            &path,
+            &ci,
+            json!({"request_id":request,"base_version":base,"body":note})
+        )
+        .status(),
+        409
+    );
+
     let current = observation(&instance, &ci, "ops");
     assert_eq!(current["route_decision"], before["route_decision"]);
     assert_eq!(current["version"], receipt["issue_version"]);
@@ -263,7 +281,6 @@ fn offline_commands_verify_routed_integration_comments_and_fence_prior_receipts(
         "work/default/1",
         "--request-id",
         &request,
-        "--blind",
         "--body",
         "Preserve this observation",
     ];
@@ -278,7 +295,6 @@ fn offline_commands_verify_routed_integration_comments_and_fence_prior_receipts(
         "issue",
         "comment",
         "work/default/1",
-        "--blind",
         "--body",
         "After key rotation",
     ]));
@@ -354,7 +370,6 @@ fn offline_commands_verify_routed_integration_comments_and_fence_prior_receipts(
         "issue",
         "comment",
         "work/default/1",
-        "--blind",
         "--body",
         "New restore epoch",
     ]));
