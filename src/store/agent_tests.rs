@@ -164,6 +164,13 @@ fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Re
 
     assert!(store.show_for_agent(&key, scope, target)?.claimed);
     assert!(!store.show_for_agent(&key, scope, peer)?.claimed);
+    let absent_state = store.list_issues_for_agent(
+        &key,
+        scope,
+        query(json!({"claimed":true,"state":Uuid::new_v4()})),
+    )?;
+    assert!(absent_state.items.is_empty());
+    assert!(absent_state.next_cursor.is_none());
     let first = store.list_issues_for_agent(&key, scope, query(json!({"limit": 1})))?;
     assert_eq!(first.items.len(), 1);
     assert_eq!(

@@ -28,24 +28,21 @@ impl Filters {
                 ORDER BY h.id LIMIT ?4", params![project,operand,name.is_some(),shunt_api::issues::WORKFLOW_CANDIDATE_LIMIT])
         }).transpose()?;
         let state = query.state.as_deref().map(|selector| {
-            let name = definitions::selector_name(selector)?;
-            if name.is_some() && workflow.is_none() {
-                return Err(Error::Invalid("a state name requires --workflow; otherwise use a state UUID"));
-            }
-            let operand = name.map(str::to_owned).unwrap_or_else(|| Uuid::parse_str(selector).unwrap().to_string());
+            // A canonical ID is an opaque equality filter, not a catalog
+            // lookup. Unknown and inaccessible IDs both match no visible rows.
+            let Some(name) = definitions::selector_name(selector)? else {
+                return Ok(Uuid::parse_str(selector).unwrap().to_string());
+            };
+            let workflow = workflow.as_ref().ok_or(Error::Invalid(
+                "a state name requires --workflow; otherwise use a state UUID",
+            ))?;
             if catalog {
-                if let Some(workflow) = workflow.as_ref() {
-                    if name.is_some() {
-                        return definitions::resolve_state_selector(db,workflow,selector);
-                    }
-                }
-                return lookup_visible(db,"SELECT DISTINCT s.id FROM current_workflow_states s
-                    WHERE (?1 IS NULL OR s.workflow_id=?1) AND s.id=?2 LIMIT 2",params![workflow,operand]);
+                return definitions::resolve_state_selector(db, workflow, selector);
             }
             lookup_visible(db, "SELECT DISTINCT s.id FROM workflow_heads h JOIN workflow_states s ON s.revision=h.revision
-                WHERE (?2 IS NULL OR h.id=?2) AND ((?4 AND s.name=?3) OR (NOT ?4 AND s.id=?3))
+                WHERE h.id=?2 AND s.name=?3
                 AND EXISTS(SELECT 1 FROM issues i WHERE i.project_id=?1 AND i.workflow_id=h.id AND i.workflow_state=s.id)
-                ORDER BY s.id LIMIT 2",params![project,workflow,operand,name.is_some()])
+                ORDER BY s.id LIMIT 2", params![project, workflow, name])
         }).transpose()?;
         Ok(Self { workflow, state })
     }
@@ -114,7 +111,7 @@ mod tests {
         assert_eq!(numbers(json!({}))?, [1, 5, 6]);
         assert_eq!(numbers(json!({"include_duplicates":true}))?, [1, 3, 5, 6]);
         assert_eq!(numbers(json!({"include_terminal":true}))?, [1, 2, 5, 6]);
-        assert_eq!(numbers(json!({"effective_status":"terminal"}))?, []);
+        assert!(numbers(json!({"effective_status":"terminal"}))?.is_empty());
         assert_eq!(
             numbers(
                 json!({"include_terminal":true,"include_duplicates":true,"effective_status":"terminal"})
