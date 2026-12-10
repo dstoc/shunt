@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.4](https://github.com/dstoc/shunt/compare/v0.4.3...v0.4.4) (2026-12-10)
+
+
+### Features
+
+* **cli:** honor standard HTTP proxy settings ([#357](https://github.com/dstoc/shunt/issues/357)) ([5f1bdb3](https://github.com/dstoc/shunt/commit/5f1bdb33fa25dd1a378ed5505c5ef4c9e700f32b))
+* **mcp:** accept HTTPS Shunt upstream origins ([#358](https://github.com/dstoc/shunt/issues/358)) ([21038ec](https://github.com/dstoc/shunt/commit/21038ec812f28e8b8407aeea3dd1614efacfc2f4))
+* **runner:** configure the run workspace parent ([#354](https://github.com/dstoc/shunt/issues/354)) ([1cd5009](https://github.com/dstoc/shunt/commit/1cd50092ced4b04c08ebfd01ec41010fdb558514))
+* **runner:** honor the full configured executor prefix ([#356](https://github.com/dstoc/shunt/issues/356)) ([5c455fc](https://github.com/dstoc/shunt/commit/5c455fce3eae91ed26c3a56892d1d0ad860a73b0))
+
 ## [0.4.3](https://github.com/dstoc/shunt/compare/v0.4.2...v0.4.3) (2026-12-10)
 
 
