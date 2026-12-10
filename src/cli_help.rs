@@ -135,7 +135,14 @@ fn enrich(command: Command) -> Command {
                 sub, "JSON Output\nAn empty source means no policy is installed.", None))
         })
         .mut_subcommand("integration", |integration| {
-            integration.mut_subcommand("key", |key| {
+            integration.mut_subcommand("list", |list| {
+                typed_help::<crate::integration_key::IntegrationPage>(
+                    list,
+                    "JSON Output
+Pass next_after to --after to continue within the same instance.",
+                    None,
+                )
+            }).mut_subcommand("key", |key| {
                 key.mut_subcommands(|sub| typed_help::<crate::integration_key::KeyView>(
                     sub, "JSON Output\nThe bearer is never written to stdout.", None
                 ))
@@ -588,7 +595,8 @@ fn for_kind(command: Command, kind: Kind) -> Command {
             })
         })
         .mut_subcommand("integration", |sub| {
-            sub.mut_subcommand("key", |key| {
+            sub.mut_subcommand("list", |list| list.hide(kind != Owner))
+                .mut_subcommand("key", |key| {
                 key.hide(kind != Owner).mut_subcommands(|verb| verb.hide(kind != Owner))
             })
         })

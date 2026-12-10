@@ -190,6 +190,12 @@ pub(crate) enum DesiredGrant {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    /// List enrolled integration identities (instance owner only).
+    List {
+        /// Continue after the actor name returned as next_after.
+        #[arg(long)]
+        after: Option<ActorName>,
+    },
     /// Manage credentials for a named external actor.
     Key {
         #[command(subcommand)]
@@ -246,6 +252,7 @@ impl Command {
         let api = client::Api::new(endpoint)?;
         let key = crate::api_key::read()?;
         let command = match self {
+            Self::List { after } => return crate::integration_key::list(&api, &key, after),
             Self::Grant { command } => command,
             Self::Key { command } => return command.run(endpoint),
         };

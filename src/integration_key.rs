@@ -8,6 +8,37 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) const PATH: &str = "/v1/integrations/{actor}/key";
+pub(crate) const COLLECTION: &str = "/v1/integrations";
+pub(crate) const PAGE_LIMIT: usize = 32;
+
+#[derive(Serialize, ts_rs::TS)]
+pub(crate) struct IntegrationSummary {
+    pub actor: String,
+    pub integration_id: Uuid,
+    pub key_active: bool,
+}
+
+#[derive(Serialize, ts_rs::TS)]
+pub(crate) struct IntegrationPage {
+    pub items: Vec<IntegrationSummary>,
+    pub next_after: Option<String>,
+}
+
+pub(crate) fn list(
+    api: &crate::client::Api,
+    key: &str,
+    after: Option<ActorName>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        crate::api_key::Kind::of(key) == Some(crate::api_key::Kind::Owner),
+        "integration list requires an instance owner key"
+    );
+    let mut request = api.get(COLLECTION, key);
+    if let Some(after) = after {
+        request = request.query(&[("after", after.as_str())]);
+    }
+    crate::print_json(&crate::client::request_bounded(request, 8192)?)
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ActorName(String);
