@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.6](https://github.com/dstoc/shunt/compare/v0.4.5...v0.4.6) (2026-12-10)
+
+
+### Bug Fixes
+
+* allow comments on claimed issues ([#362](https://github.com/dstoc/shunt/issues/362)) ([63ceec2](https://github.com/dstoc/shunt/commit/63ceec233c02c4a9b168125e8a3fd1741d264820))
+* inherit the executor environment and validate workspace paths in place ([4090b7b](https://github.com/dstoc/shunt/commit/4090b7be1493c26ad557eb6c920b69d4c5d147b0))
+* release settled runner holds at startup ([540c12f](https://github.com/dstoc/shunt/commit/540c12f1091db2f5f56883ecefe1637a45d4ae8a))
+
 ## [0.4.5](https://github.com/dstoc/shunt/compare/v0.4.4...v0.4.5) (2026-12-10)
 
 
