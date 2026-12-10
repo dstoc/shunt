@@ -4329,7 +4329,7 @@ async fn deployment_project_commands_route_locally_without_lookup() {
                 sent.send((method, uri)).unwrap();
                 Json(if list {
                     json!({"items":[{"issue_id": ID, "number":42, "title":"Scoped fixture",
-                           "version":1, "workflow_revision":1, "workflow_state":"ready"}],
+                           "version":1, "workflow_id": ID, "workflow_revision":1, "workflow_state":"ready"}],
                            "next_cursor": null})
                 } else {
                     json!({})
