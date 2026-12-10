@@ -62,6 +62,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Serve a private MCP connection.
+    ///
+    /// SHUNT_SERVER selects the upstream Shunt API: use an HTTPS origin or a
+    /// numeric loopback HTTP origin (default: http://127.0.0.1:3000).
     Mcp {
         /// Path to the MCP configuration file.
         #[arg(long)]
@@ -735,7 +738,6 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
             Err(std::env::VarError::NotPresent) => client::DEFAULT_ORIGIN.to_owned(),
             Err(_) => anyhow::bail!("invalid Shunt origin"),
         };
-        let origin = client::canonical_origin(&endpoint)?;
         let contents =
             std::fs::read_to_string(config).context("could not read MCP configuration")?;
         let config: shunt_mcp::Config =
@@ -744,7 +746,7 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
             .worker_threads(2)
             .enable_all()
             .build()?
-            .block_on(shunt_mcp::serve(config, &origin, instance.as_str(), key));
+            .block_on(shunt_mcp::serve(config, &endpoint, instance.as_str(), key));
     }
     let instance_selected = instance.is_some();
     client::select_instance(instance)?;

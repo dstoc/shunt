@@ -120,22 +120,40 @@ struct Comment {
     request_id: Uuid,
     body: String,
 }
+fn upstream_origin(origin: &str) -> Result<Url> {
+    let invalid = || {
+        anyhow::anyhow!("expected an HTTPS origin or numeric loopback HTTP origin in SHUNT_SERVER")
+    };
+    // URL parsing normalizes dot segments, missing slashes, some whitespace,
+    // and empty userinfo. Check the supplied spelling before that can happen.
+    let (scheme, authority) = origin.split_once("://").ok_or_else(invalid)?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    ensure!(
+        (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+            && !authority.is_empty()
+            && !authority.contains(['/', '\\', '@', '?', '#'])
+            && !authority.ends_with(':')
+            && !origin.chars().any(|c| c.is_control() || c.is_whitespace()),
+        invalid()
+    );
+    let url = Url::parse(origin).map_err(|_| invalid())?;
+    ensure!(url.host().is_some(), invalid());
+    if url.scheme() == "http" {
+        let host = if let Some(ipv6) = authority.strip_prefix('[') {
+            ipv6.split_once(']').map(|(host, _)| host)
+        } else {
+            authority.split(':').next()
+        };
+        ensure!(
+            host.is_some_and(|host| host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())),
+            invalid()
+        );
+    }
+    Ok(url)
+}
 impl Api {
     pub(crate) fn new(origin: &str, instance: &str, key: String) -> Result<Self> {
-        let url = Url::parse(origin).map_err(|_| anyhow::anyhow!("invalid Shunt origin"))?;
-        ensure!(
-            url.scheme() == "http"
-                && url.host_str().is_some_and(|host| host
-                    .trim_matches(['[', ']'])
-                    .parse::<IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback()))
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.path() == "/"
-                && url.query().is_none()
-                && url.fragment().is_none(),
-            "expected a numeric loopback Shunt HTTP origin"
-        );
+        let url = upstream_origin(origin)?;
         ensure!(valid_instance_id(instance), "invalid instance ID");
         ensure!(
             key.strip_prefix("sk-she-")
@@ -545,4 +563,57 @@ pub(crate) fn catalog() -> Value {
             .chain(lifecycle::tools()),
     );
     catalog
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::upstream_origin;
+
+    #[test]
+    fn upstream_origin_accepts_https_and_numeric_loopback_http() {
+        for (input, expected) in [
+            (
+                "https://shunt.example.ts.net",
+                "https://shunt.example.ts.net",
+            ),
+            ("HTTPS://shunt.example:443/", "https://shunt.example"),
+            ("https://[::1]:8443", "https://[::1]:8443"),
+            ("http://127.0.0.2:3000/", "http://127.0.0.2:3000"),
+            ("http://[::1]:3000", "http://[::1]:3000"),
+        ] {
+            assert_eq!(
+                upstream_origin(input)
+                    .unwrap()
+                    .origin()
+                    .ascii_serialization(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_origin_rejects_non_origins_and_non_loopback_http() {
+        for input in [
+            "http://shunt.example.ts.net",
+            "http://100.64.0.2:3000",
+            "http://localhost",
+            "http://127.1",
+            "https://agent:secret@shunt.example",
+            "https://@shunt.example",
+            "https://shunt.example/path",
+            "https://shunt.example/.",
+            "https://shunt.example/%2e",
+            "https://shunt.example?",
+            "https://shunt.example#",
+            "https:shunt.example",
+            "https:///shunt.example",
+            "https://shunt.example:",
+            "https://shunt.example:65536",
+            "https://shunt.example\\/",
+            "https://shunt.example\n",
+            "ftp://shunt.example",
+        ] {
+            assert!(upstream_origin(input).is_err(), "accepted {input:?}");
+        }
+    }
 }

@@ -41,7 +41,7 @@ In an agent run, the temporary run key already identifies the run's instance and
 
 | Variable | Used by | Purpose |
 | --- | --- | --- |
-| `SHUNT_SERVER` | CLI, runner | HTTP or HTTPS origin of the Shunt server. Defaults to `http://127.0.0.1:3000`. Omit paths, queries, fragments, and credentials. |
+| `SHUNT_SERVER` | CLI, runner, MCP | HTTP or HTTPS origin of the Shunt server. Defaults to `http://127.0.0.1:3000`. Omit paths, queries, fragments, and credentials. For MCP, plain HTTP requires a numeric loopback address. |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` | CLI, runner, executor | Standard HTTP proxy and bypass settings for Shunt API requests. Lower-case forms also work. Set `NO_PROXY` for Shunt origins the client should reach directly. This does not change MCP networking. |
 | `SHUNT_API_KEY` | CLI, runner, executor | Typed bearer credential (direct-user, integration, runner, or agent run key). |
 | `SHUNT_API_KEY_FILE` | CLI, runner, executor | Read the bearer credential from this file instead of `SHUNT_API_KEY`. |

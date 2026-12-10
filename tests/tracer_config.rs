@@ -5603,3 +5603,62 @@ async fn cli_journal_retries_with_id_from_unacknowledged_write() {
     }
     server.abort();
 }
+
+#[test]
+fn mcp_accepts_https_upstream_without_relaxing_origin_validation() {
+    use std::io::BufRead;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = dir.path().join("mcp.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "listen = \"127.0.0.1:0\"\nstate_file = \"{}\"\ncallback_origin = \"https://receiver.example\"\n",
+            dir.path().join("mcp.sqlite").display()
+        ),
+    )
+    .unwrap();
+    let mcp = |origin: &str| {
+        let mut command = cli();
+        command
+            .env("SHUNT_SERVER", origin)
+            .env("SHUNT_API_KEY", "sk-she-fixture")
+            .args(["--instance", "work", "mcp", "--config"])
+            .arg(&config);
+        command
+    };
+
+    for origin in ["http://100.64.0.3", "https://shunt.example/."] {
+        let out = mcp(origin).output().unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(
+                "expected an HTTPS origin or numeric loopback HTTP origin in SHUNT_SERVER"
+            )
+        );
+    }
+
+    let mut child = mcp("https://shunt.example.ts.net")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::BufReader::new(stderr).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let line = rx.recv_timeout(Duration::from_secs(5));
+    let _ = child.kill();
+    child.wait().unwrap();
+    let line = line.unwrap();
+    assert!(
+        line.starts_with("Shunt MCP listening on http://127.0.0.1:"),
+        "{line}"
+    );
+    assert!(line.trim_end().ends_with("/mcp"), "{line}");
+}

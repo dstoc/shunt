@@ -4,7 +4,7 @@ Run one adapter for **one ChatGPT user, one Shunt instance and one integration k
 
 ## Start the adapter
 
-1. Use an integration key for the selected Shunt instance. Configure `SHUNT_API_KEY` and the numeric loopback HTTP origin in `SHUNT_SERVER` as for the [integration CLI](integrations.md). A member, runner or run key does not work.
+1. Use an integration key for the selected Shunt instance. Configure `SHUNT_API_KEY` as for the [integration CLI](integrations.md); a member, runner or run key does not work. Set `SHUNT_SERVER` to the upstream Shunt API origin, such as `https://shunt.example.ts.net` or `http://127.0.0.1:3000` (the default). Plain HTTP is allowed only with a numeric loopback address. Omit credentials, paths, queries and fragments. The adapter verifies HTTPS certificates, connects directly without a client proxy, and does not follow redirects. This does not change the loopback `/mcp` endpoint used by the tunnel.
 2. Create a private directory owned by the adapter user (mode `0700`) for its SQLite subscription file. Each connection needs its own file. The adapter requires a regular file, mode `0600` or stricter, and holds an exclusive lock while running. Protect it like a secret: it contains callback signing keys. Do not use a Shunt database or share state across connections.
 3. Create `mcp.toml` with these three fields:
 
