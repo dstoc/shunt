@@ -73,6 +73,8 @@ pub enum Error {
     Missing,
     #[error("workflow or revision not found")]
     MissingWorkflow,
+    #[error("workflow name is ambiguous; use its UUID")]
+    AmbiguousWorkflow(Vec<Uuid>),
     #[error("artifact version or name not found for this issue")]
     MissingArtifact,
     #[error("{0}")]

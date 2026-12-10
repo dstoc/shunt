@@ -1,4 +1,5 @@
 mod claim_cursor;
+mod list_filters;
 
 use super::*;
 use crate::issue_edit::EditIssue;
@@ -51,6 +52,9 @@ const ISSUE_LIST_SQL: &str = concat!("SELECT number,i.id,task,version,h.revision
             (?3 IS NULL OR instr(lower(task),lower(?3))>0)
             AND (?4 IS NULL OR workflow_state IS ?4)
             AND (?5 IS NULL OR h.revision=?5)
+            AND (?9 IS NULL OR i.workflow_id=?9)
+            AND (?8 OR ?10 OR i.duplicate_of IS NULL)
+            AND (?8 OR ?11 OR s.kind IS NOT 'terminal')
             AND CASE WHEN ?8 THEN EXISTS(SELECT 1 FROM proposals p WHERE p.child=i.id AND p.decision IS NULL) ELSE 1 END,number,",issue_facts!(),"
      FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id ", issue_names_join!()," WHERE i.project_id=?7 AND number BETWEEN ?1 AND ?2
      ORDER BY number LIMIT ?6");
@@ -61,7 +65,7 @@ const CLAIM_LIST_SQL: &str = concat!("SELECT c.rowid,i.id,i.task,i.version,h.rev
             (?3 IS NULL OR instr(lower(i.task),lower(?3))>0)
             AND (?4 IS NULL OR i.workflow_state IS ?4)
             AND (?5 IS NULL OR h.revision=?5)
-            AND (?9 IS NULL OR i.number=?9)
+            AND (?9 IS NULL OR i.number=?9) AND (?10 IS NULL OR i.workflow_id=?10)
             AND i.project_id=?7 AND c.state_entry IS i.state_entry_version AND i.manually_parked=0,i.number,",issue_facts!(),"
      FROM claims c INDEXED BY run_live_claims
      CROSS JOIN issues i ON i.id=c.issue_id
@@ -412,19 +416,38 @@ impl Store {
             let tx = self.db.unchecked_transaction()?;
             let selected = project.ok_or(Error::Invalid("an explicit project is required"))?;
             self.work_project(key, Some(selected))?;
-            return Self::list_issues_in(&tx, selected, query?, None);
+            return Self::list_issues_in(
+                &tx,
+                selected,
+                query?,
+                None,
+                "member",
+                true,
+                &self.keys.claim_list_cursor_seed(),
+            );
         }
         if crate::api_key::Kind::of(key) == Some(crate::api_key::Kind::Integration) {
             let project = project.ok_or(Error::Unauthorized)?;
             let tx = self.db.unchecked_transaction()?;
-            external_project_grants::read_project_grant(
+            let grant = external_project_grants::read_project_grant(
                 &tx,
                 &self.keys,
                 key,
                 project,
                 crate::integration_grant::Capability::ReadIssues,
             )?;
-            return Self::list_issues_in(&tx, project, query?, None);
+            use crate::integration_grant::Capability;
+            let catalog = grant.capabilities.contains(&Capability::ReadWorkflows)
+                || grant.capabilities.contains(&Capability::ManageWorkflows);
+            return Self::list_issues_in(
+                &tx,
+                project,
+                query?,
+                None,
+                &grant.grant_id.to_string(),
+                catalog,
+                &self.keys.claim_list_cursor_seed(),
+            );
         }
         let (project, _) = self.work_project(key, project)?;
         self.list_project_issues(project, query?)
@@ -449,30 +472,47 @@ impl Store {
         (run, execution): (Uuid, Uuid),
         query: Result<IssueList>,
     ) -> Result<IssuePage> {
-        let cursor_seed = query
-            .as_ref()
-            .is_ok_and(|query| query.claimed)
-            .then(|| self.keys.claim_list_cursor_seed());
+        let cursor_seed = self.keys.claim_list_cursor_seed();
         self.agent_transaction(run, key, execution, |tx, run| {
             let (project, _) = agents::agent_scope(tx, run)?;
-            let claim_scope = cursor_seed.as_ref().map(|seed| (run, execution, seed));
+
             let query = query?;
             if query.pending_proposals {
                 return Err(Error::Unauthorized);
             }
-            Self::list_issues_in(tx, &project, query, claim_scope)
+            Self::list_issues_in(
+                tx,
+                &project,
+                query,
+                Some((run, execution)),
+                "run",
+                false,
+                &cursor_seed,
+            )
         })
     }
 
     pub(crate) fn list_project_issues(&self, project: &str, query: IssueList) -> Result<IssuePage> {
-        Self::list_issues_in(&self.db, project, query, None)
+        let tx = self.db.unchecked_transaction()?;
+        Self::list_issues_in(
+            &tx,
+            project,
+            query,
+            None,
+            "member",
+            true,
+            &self.keys.claim_list_cursor_seed(),
+        )
     }
 
     fn list_issues_in(
         db: &Connection,
         project: &str,
         query: IssueList,
-        agent: Option<(&str, Uuid, &ring::hmac::Key)>,
+        agent: Option<(&str, Uuid)>,
+        visibility: &str,
+        catalog: bool,
+        seed: &ring::hmac::Key,
     ) -> Result<IssuePage> {
         let claim_scope = if query.claimed {
             Some(agent.ok_or(Error::Invalid("claimed issue listing requires a run key"))?)
@@ -492,25 +532,52 @@ impl Store {
                 "expected 1 to 256 bytes of title search text",
             ));
         }
-        if query
-            .state
-            .as_ref()
-            .is_some_and(|state| state.is_empty() || state.len() > 64)
-        {
-            return Err(Error::Invalid(
-                "expected 1 to 64 bytes of workflow state ID",
-            ));
-        }
         if query.number.is_some_and(|number| number < 1) || query.workflow_revision == Some(0) {
             return Err(Error::Invalid(
                 "expected a positive issue number and workflow revision",
             ));
         }
 
-        if let Some((run, execution, cursor_seed)) = claim_scope {
-            let claim_cursor = claim_cursor::ClaimCursor::new(project, run, execution, &query)?;
-            let (after, through) = if let Some(cursor) = query.cursor.as_deref() {
-                claim_cursor.open(cursor_seed, cursor)?
+        let filters = list_filters::Filters::resolve(db, project, catalog, &query)?;
+        let binding: (Option<String>,String) = db.query_row(
+            "SELECT (SELECT file_id FROM deployment_instance_binding WHERE singleton=1),routing_epoch
+             FROM restore_control WHERE singleton=1",[],|r| Ok((r.get(0)?, r.get(1)?)))?;
+        let cursor = claim_cursor::Cursor {
+            claimed: query.claimed,
+            aad: serde_json::to_vec(&(
+                "shunt/project-issue-list/v2",
+                binding,
+                project,
+                visibility,
+                agent,
+                (
+                    query.claimed,
+                    query.pending_proposals,
+                    query.include_duplicates,
+                    query.include_terminal,
+                ),
+                (
+                    query.number,
+                    query.search.as_deref().map(str::to_ascii_lowercase),
+                    query.workflow_revision,
+                    query.effective_status,
+                ),
+                (
+                    &query.workflow,
+                    &filters.workflow,
+                    &query.state,
+                    &filters.state,
+                ),
+            ))?,
+        };
+        let bounds = query
+            .cursor
+            .as_deref()
+            .map(|token| cursor.open(seed, token))
+            .transpose()?;
+        if let Some((run, _execution)) = claim_scope {
+            let (after, through) = if let Some(bounds) = bounds {
+                bounds
             } else {
                 // Later claims are excluded from subsequent pages. Claims
                 // released since the first page must no longer appear.
@@ -527,59 +594,22 @@ impl Store {
                 after,
                 through,
                 query.search,
-                query.state,
+                filters.state,
                 query.workflow_revision,
                 SCAN_LIMIT + 1,
                 project,
                 run,
-                query.number
+                query.number,
+                filters.workflow
             ])?;
-            return Self::read_issue_page(rows, limit, after, |last| {
-                claim_cursor.seal(cursor_seed, last, through)
+            return Self::read_issue_page(rows, limit, after, query.effective_status, |last| {
+                cursor.seal(seed, last, through)
             });
         }
-
-        // Namespace this narrower view separately from ordinary issue cursors.
-        // Bind it to the database file and restore epoch. Authorization is checked
-        // on every request; the cursor is a position, never an access token.
-        let prefix = if query.pending_proposals {
-            let epoch: String = db.query_row(
-                "SELECT routing_epoch FROM restore_control WHERE singleton=1",
-                [],
-                |r| r.get(0),
-            )?;
-            let file: Option<String> = db
-                .query_row(
-                    "SELECT file_id FROM deployment_instance_binding WHERE singleton=1",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let scope = serde_json::to_vec(&(
-                file,
-                epoch,
-                project,
-                query.number,
-                query.search.as_deref().map(str::to_ascii_lowercase),
-                &query.state,
-                query.workflow_revision,
-            ))?;
-            format!(
-                "pending:{}:",
-                hex::encode(ring::digest::digest(&ring::digest::SHA256, &scope))
-            )
-        } else {
-            String::new()
+        let (after, through) = match bounds {
+            Some(bounds) => bounds,
+            None => (0, issue_number_high_water(db, project)?),
         };
-        let cursor = query
-            .cursor
-            .as_deref()
-            .map(|s| {
-                s.strip_prefix(&prefix)
-                    .ok_or(Error::Invalid("issue list cursor outside this filter"))
-            })
-            .transpose()?;
-        let (after, through) = Self::issue_list_window(db, project, cursor)?;
         // Intersect the cursor and number filter before SQLite chooses its seek bounds.
         let start = after + 1;
         let lower = query.number.unwrap_or(start).max(start);
@@ -591,14 +621,17 @@ impl Store {
             lower,
             upper,
             query.search,
-            query.state,
+            filters.state,
             query.workflow_revision,
             SCAN_LIMIT + 1,
             project,
-            query.pending_proposals
+            query.pending_proposals,
+            filters.workflow,
+            query.include_duplicates,
+            query.include_terminal
         ])?;
-        Self::read_issue_page(rows, limit, after, |last| {
-            Ok(format!("{prefix}{project}.{last}.{through}"))
+        Self::read_issue_page(rows, limit, after, query.effective_status, |last| {
+            cursor.seal(seed, last, through)
         })
     }
 
@@ -606,6 +639,7 @@ impl Store {
         mut rows: rusqlite::Rows<'_>,
         limit: usize,
         after: i64,
+        status: Option<IssueStatus>,
         cursor: impl FnOnce(i64) -> Result<String>,
     ) -> Result<IssuePage> {
         let mut page = IssuePage {
@@ -623,6 +657,10 @@ impl Store {
             }
             last = row.get(0)?;
             if row.get(6)? {
+                let effective_status = projected_status(row, 11)?;
+                if status.is_some_and(|required| required != effective_status) {
+                    continue;
+                }
                 page.items.push(IssueSummary {
                     issue_id: row.get(1)?,
                     number: row.get(7)?,
@@ -632,54 +670,13 @@ impl Store {
                     workflow_name: row.get(9)?,
                     workflow_state_name: row.get(10)?,
                     workflow_state_kind: row.get(11)?,
-                    effective_status: Some(projected_status(row, 11)?),
+                    effective_status: Some(effective_status),
                     workflow_revision: row.get(4)?,
                     workflow_state: row.get(5)?,
                 });
             }
         }
         Ok(page)
-    }
-
-    fn issue_list_window(
-        db: &Connection,
-        project: &str,
-        cursor: Option<&str>,
-    ) -> Result<(i64, i64)> {
-        let Some(cursor) = cursor else {
-            let through = issue_number_high_water(db, project)?;
-            return Ok((0, through));
-        };
-        let bounds = cursor
-            .strip_prefix(project)
-            .and_then(|cursor| cursor.strip_prefix('.'))
-            .ok_or(Error::Invalid("issue list cursor outside this project"))?;
-        let (after, through) = Self::cursor_bounds(bounds)?;
-        let valid: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM issues WHERE project_id=?3 AND number=?1)
-                 AND EXISTS(SELECT 1 FROM issues WHERE project_id=?3 AND number=?2)",
-            params![after, through, project],
-            |row| row.get(0),
-        )?;
-        if !valid {
-            return Err(Error::Invalid("issue list cursor outside this project"));
-        }
-        Ok((after, through))
-    }
-
-    fn cursor_bounds(bounds: &str) -> Result<(i64, i64)> {
-        bounds
-            .split_once('.')
-            .filter(|(after, through)| {
-                [after, through].iter().all(|part| {
-                    !part.is_empty() && part.len() <= 19 && part.bytes().all(|b| b.is_ascii_digit())
-                })
-            })
-            .and_then(|(after, through)| {
-                Some((after.parse::<i64>().ok()?, through.parse::<i64>().ok()?))
-            })
-            .filter(|&(after, through)| after > 0 && after < through)
-            .ok_or(Error::Invalid("invalid issue list cursor"))
     }
 }
 

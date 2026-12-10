@@ -359,12 +359,32 @@ impl Store {
         Ok(result)
     }
 
+    #[cfg(test)]
     pub(crate) fn move_issue<'a>(
         &mut self,
         key: &str,
         project: Option<&str>,
         id: impl Into<issues::OwnerIssueOperand<'a>>,
         body: DirectMove,
+    ) -> Result<()> {
+        self.move_issue_with_selectors(
+            key,
+            project,
+            id,
+            DirectMove {
+                state: body.state.to_string(),
+                workflow_id: body.workflow_id.map(|id| id.to_string()),
+                base_version: body.base_version,
+            },
+        )
+    }
+
+    pub(crate) fn move_issue_with_selectors<'a>(
+        &mut self,
+        key: &str,
+        project: Option<&str>,
+        id: impl Into<issues::OwnerIssueOperand<'a>>,
+        body: DirectMove<String, String>,
     ) -> Result<()> {
         let now = (self.clock)();
         let qualified = project.is_some();
@@ -438,8 +458,37 @@ impl Store {
             .entry
             .into_option()
             .ok_or(Error::Conflict("issue has no approved workflow entry"))?;
-        let destination = body.state.to_string();
-        let target_workflow = body.workflow_id.map(|id| id.to_string());
+        let state_name = definitions::selector_name(&body.state)?.is_some();
+        let workflow_name = body
+            .workflow_id
+            .as_deref()
+            .map(definitions::selector_name)
+            .transpose()?
+            .flatten()
+            .is_some();
+        if external_credential.is_some() && (state_name || workflow_name) {
+            use instance_configuration::{Authorization, Permission};
+            Authorization::check(&tx, &self.keys, key, Permission::ReadWorkflows)?;
+        }
+        let target_workflow = body
+            .workflow_id
+            .as_deref()
+            .map(|selector| definitions::resolve_workflow_selector(&tx, selector))
+            .transpose()?
+            .map(|id| id.to_string());
+        let destination = if let Some(target) = target_workflow.as_deref() {
+            definitions::resolve_state_selector(&tx, target, &body.state)?
+        } else if state_name {
+            let workflow_id: String = tx.query_row(
+                "SELECT workflow_id FROM issues WHERE id=?",
+                [&issue],
+                |row| row.get(0),
+            )?;
+            definitions::resolve_state_selector(&tx, &workflow_id, &body.state)?
+        } else {
+            // A UUID selector does not consult a workflow head.
+            parse_id(&body.state)?.to_string()
+        };
         let (target_revision, source_kind, destination_kind) = tx
             .query_row(
                 "SELECT h.revision,source.kind,target.kind FROM issues i JOIN active_workflow_heads h

@@ -75,6 +75,13 @@ struct ListCommentRevisions {
 #[serde(deny_unknown_fields)]
 struct List {
     project: String,
+    workflow_id: Option<Uuid>,
+    state_id: Option<Uuid>,
+    effective_status: Option<shunt_api::issues::IssueStatus>,
+    #[serde(default)]
+    include_duplicates: bool,
+    #[serde(default)]
+    include_terminal: bool,
     limit: Option<u8>,
     cursor: Option<String>,
 }
@@ -348,6 +355,11 @@ impl Api {
             "list_issues" => {
                 let List {
                     project,
+                    workflow_id,
+                    state_id,
+                    effective_status,
+                    include_duplicates,
+                    include_terminal,
                     limit,
                     cursor,
                 } = parse(arguments)?;
@@ -361,14 +373,18 @@ impl Api {
                         .is_none_or(|s| !s.is_empty() && s.len() <= 4096),
                     "invalid cursor"
                 );
-                let mut r = self.request(Method::GET, self.issues(&project)?);
-                if limit.is_some() || cursor.is_some() {
-                    r = r.query(&IssueList {
+                let r = self
+                    .request(Method::GET, self.issues(&project)?)
+                    .query(&IssueList {
+                        workflow: workflow_id.map(|id| id.to_string()),
+                        state: state_id.map(|id| id.to_string()),
+                        effective_status,
+                        include_duplicates,
+                        include_terminal,
                         limit: limit.map(usize::from),
                         cursor,
                         ..Default::default()
                     });
-                }
                 self.send::<IssuePage>(r, false).await
             }
             "show_issue" => {
@@ -548,7 +564,7 @@ pub(crate) fn catalog() -> Value {
         tool("show_project","Read a granted project's default workflow, pickup and archive settings; requires read-projects.",schema(json!({"project":project}),&["project"]),true),
         tool("list_issue_comments","List current comment bodies on an issue; requires read-issues.",schema(json!({"project":project,"issue":issue,"after":after_version}),&["project","issue"]),true),
         tool("list_comment_revisions","List retained versions of a comment, identified by its issue_version from list_issue_comments; requires read-issues.",schema(json!({"project":project,"issue":issue,"comment_version":{"type":"integer","minimum":1},"after":after_version}),&["project","issue","comment_version"]),true),
-        tool("list_issues","List issues in a granted project.",schema(json!({"project":project,"limit":{"type":"integer","minimum":1,"maximum":32},"cursor":{"type":"string"}}),&["project"]),true),
+        tool("list_issues","List project issues. Omit terminal and duplicate issues unless explicitly included. All filters intersect; continue even from an empty page if it has a cursor.",schema(json!({"project":project,"workflow_id":{"type":"string","format":"uuid"},"state_id":{"type":"string","format":"uuid"},"effective_status":{"type":"string","enum":["quarantined","terminal","backlog","claimed","blocked","parked","ready"]},"include_duplicates":{"type":"boolean"},"include_terminal":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":32},"cursor":{"type":"string"}}),&["project"]),true),
         tool("show_issue","Read an issue in a granted project.",schema(json!({"project":project,"issue":issue}),&["project","issue"]),true),
         tool("append_issue_comment","Append a comment to an issue in a project granted edit-issue or to an issue currently routed to this integration. Omit the version to append against the current issue. Retry an uncertain result with the same request ID, version and body.",schema(json!({"project":project,"issue":issue,"base_version":{"type":"integer","minimum":1},"request_id":request_id_schema(),"body":{"type":"string","minLength":1,"maxLength":4096}}),&["project","issue","body"]),false)
     ]});

@@ -262,7 +262,7 @@ async fn only_valid_tool_calls_use_the_fixed_upstream_once_each() {
     assert_eq!(
         run(
             "list_issues",
-            json!({"project":"ops","limit":2,"cursor":"c 1"})
+            json!({"project":"ops","limit":2,"cursor":"c 1","workflow_id":"00000000-0000-0000-0000-000000000012","state_id":"00000000-0000-0000-0000-000000000034","effective_status":"parked","include_duplicates":true,"include_terminal":true})
         )
         .await
         .1["result"]["structuredContent"],
@@ -388,7 +388,7 @@ async fn only_valid_tool_calls_use_the_fixed_upstream_once_each() {
         (&*h[1].path, &*h[1].query),
         (
             "/instances/work/v1/projects/ops/issues",
-            "limit=2&cursor=c+1"
+            "state=00000000-0000-0000-0000-000000000034&workflow=00000000-0000-0000-0000-000000000012&effective_status=parked&include_duplicates=true&include_terminal=true&limit=2&cursor=c+1"
         )
     );
     assert_eq!(

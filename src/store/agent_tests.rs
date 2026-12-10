@@ -183,7 +183,9 @@ fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Re
     assert_eq!(second.items[0].issue_id, peer.to_string());
     assert!(matches!(
         store.list_issues_for_agent(&key, scope, query(json!({"cursor": foreign_cursor}))),
-        Err(Error::Invalid("issue list cursor outside this project"))
+        Err(Error::Invalid(
+            "issue list cursor outside this project or filter"
+        ))
     ));
 
     let sparse = store.list_issues_for_agent(

@@ -13,15 +13,21 @@ shunt issue show work/default/1
 shunt issue show 1
 ```
 
+An ordinary issue list hides duplicate and terminal issues. Use `--include-duplicates` and `--include-terminal` independently; an issue that is both needs both flags. The claimed and pending-proposal views do not apply these exclusions.
+
+To list blocked work in one state, use `shunt issue list --workflow Delivery --state Review --effective-status blocked`. A workflow accepts its UUID or exact name. A state UUID works alone; an exact state name needs a workflow. An ambiguous workflow name requires a UUID. MCP `list_issues` accepts `workflow_id` and `state_id` UUIDs, the same effective statuses, and the two inclusion flags. Neither surface filters labels. List filters select inventory, not queue eligibility.
+
+JSON distinguishes the configured workflow state, its category (backlog, active or terminal), and the issue’s effective status (for example, blocked or claimed). For a compact human view use `--output table`; add `--verbose` to see the workflow and additional fields. Follow a non-null cursor with the same project and selectors even when the page is empty. If a name changes or now resolves to a different ID, restart the query; use UUIDs for stable references.
+
 These examples assume a fresh project, where the first issue is number 1. Otherwise, use the number from `issue list`.
 
 Use `INSTANCE/PROJECT/NUMBER` to identify an issue without relying on shell settings. Use IDs, not display names. In a selected project, you can use a number or UUID alone. Set `SHUNT_PROJECT` for your shell or pass `shunt --project INSTANCE/PROJECT` for one command. An agent run uses its admitted project; a qualified reference must match it.
 
-List searches match literal title text. In JSON, pass a non-null `next_cursor` to `--cursor` with the same filters to get the next page. A page can be empty and still have a cursor. Use `show` to read the full description, current version, and state.
+List searches match literal title text. In JSON, pass a non-null `next_cursor` to `--cursor` with the same filters to get the next page. A page can be empty and still have a cursor. Use `show` to read the full description, current version, and state. With `--output table`, the list shows the state name, category, and effective status separately. To include the workflow name and the workflow and state IDs, add `--verbose`.
 
 Pass `--description - < description.md` to read Markdown from stdin. The new issue uses the project’s default workflow unless a member or an integration with `create-issue` passes `--workflow-id UUID`. It starts in the selected workflow’s current initial state. Agent runs cannot select a workflow; they propose issues in their own workflow. A proposed issue stays outside the workflow until a member or authorized integration approves it. Use `issue approve ISSUE --base-version VERSION` or `issue reject ISSUE --base-version VERSION`. Approval starts the first state visit. Rejection keeps the issue in history and removes its effect as a blocker.
 
-As a member, use `shunt --project work/default issue list --pending-proposals` to find undecided proposals. Add `--output table` for a table with the qualified issue reference and version for review; JSON uses the normal issue page format. After approval or rejection, the issue disappears from this view but remains in the ordinary issue list. Keep the same project and filters when continuing a page. This filter is not available with run or integration keys.
+As a member, use `shunt --project work/default issue list --pending-proposals` to find undecided proposals. Add `--output table` for a table with the qualified issue reference and version for review; JSON uses the normal issue page format. After approval or rejection, the issue disappears from this view. Keep the same project and filters when continuing a page. This filter is not available with run or integration keys.
 
 Where a write takes a base version, use the version you observed. If Shunt reports that it changed, read the issue again before deciding whether the write is still appropriate. Where a command accepts a request ID, save it before sending a write you may need to retry. If the response is lost, reuse that ID with the same inputs.
 

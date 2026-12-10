@@ -375,15 +375,15 @@ enum Issue {
     Move {
         /// Issue UUID, instance/project/number, or number in the selected project.
         id: IssueReference,
-        /// Destination state UUID.
+        /// Destination state UUID or exact name in the destination workflow.
         #[arg(long)]
-        state: Uuid,
+        state: String,
         /// Observed issue version.
         #[arg(long)]
         base_version: i64,
-        /// Destination workflow UUID. Omit to use the current workflow.
-        #[arg(long)]
-        workflow_id: Option<Uuid>,
+        /// Destination workflow UUID or exact name. Defaults to the current workflow.
+        #[arg(long = "workflow", visible_alias = "workflow-id")]
+        workflow_id: Option<String>,
     },
     /// Park an issue to stop dispatch.
     Park {
@@ -435,9 +435,9 @@ enum Issue {
     },
     /// Create an issue in the selected project.
     Create {
-        /// Workflow UUID for members or integrations. Defaults to the project workflow.
-        #[arg(long)]
-        workflow_id: Option<Uuid>,
+        /// Workflow UUID or exact name for members or integrations. Defaults to the project workflow.
+        #[arg(long = "workflow", visible_alias = "workflow-id")]
+        workflow_id: Option<String>,
         /// Issue title.
         #[arg(long)]
         title: String,
@@ -1294,7 +1294,7 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
                                 api_key::Kind::of(&key),
                                 Some(api_key::Kind::Owner | api_key::Kind::Integration)
                             ),
-                        "issue create does not accept --workflow-id in this context"
+                        "issue create does not accept --workflow-id or --workflow in this context"
                     );
                     let description = issue_create::description(description)?;
                     if agent_issue_selected() {
@@ -1343,7 +1343,7 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
                             .map(|issue| project.wire_in_project(issue, &scope))
                             .collect::<Result<_>>()?,
                     };
-                    client::request(api.post(&path, &key, &body))?
+                    client::request_issue_selection(api.post(&path, &key, &body))?
                 }
                 Issue::Block(ref args) | Issue::Unblock(ref args) => {
                     let method = if matches!(command, Issue::Block(_)) {
@@ -1500,16 +1500,29 @@ fn show_issue(bytes: &[u8], table: bool) -> Result<()> {
     if !table {
         return print_json(bytes);
     }
+    write_issue_detail(std::io::stdout().lock(), bytes)
+}
+
+fn write_issue_detail(mut out: impl std::io::Write, bytes: &[u8]) -> Result<()> {
     let detail: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(bytes)?;
-    use std::io::Write;
-    let mut out = std::io::stdout().lock();
     for (key, label) in [
         ("issue_id", "Issue"),
         ("number", "Number"),
         ("title", "Title"),
         ("description", "Description"),
-        ("workflow_state_name", "State name"),
+        ("workflow_name", "Workflow"),
+        ("workflow_id", "Workflow ID"),
+        ("workflow_state_name", "State"),
         ("workflow_state", "State ID"),
+        (
+            if detail.contains_key("workflow_state_kind") {
+                "workflow_state_kind"
+            } else {
+                "workflow_state_category"
+            },
+            "Category",
+        ),
+        ("effective_status", "Status"),
         ("version", "Version"),
     ] {
         if let Some(value) = detail.get(key).filter(|v| !v.is_null()) {
@@ -1521,6 +1534,47 @@ fn show_issue(bytes: &[u8], table: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod issue_detail_table_tests {
+    use super::*;
+
+    #[test]
+    fn shows_display_names_and_ids_separately_without_printing_unsupplied_fields() -> Result<()> {
+        for category_key in ["workflow_state_kind", "workflow_state_category"] {
+            let mut detail = serde_json::json!({
+                "workflow_name": "Application work",
+                "workflow_id": "workflow-id",
+                "workflow_state_name": "Review",
+                "workflow_state": "state-id",
+                "effective_status": "parked",
+                "description": null,
+                "private_detail": "never print this",
+            });
+            detail[category_key] = serde_json::json!("active");
+            let mut output = vec![];
+            write_issue_detail(&mut output, &serde_json::to_vec(&detail)?)?;
+            let text = String::from_utf8(output)?;
+            for (label, value) in [
+                ("Workflow", "Application work"),
+                ("Workflow ID", "workflow-id"),
+                ("State", "Review"),
+                ("State ID", "state-id"),
+                ("Category", "active"),
+                ("Status", "parked"),
+            ] {
+                assert!(
+                    text.lines()
+                        .any(|line| line == format!("{label:<12} {value}")),
+                    "{text}"
+                );
+            }
+            assert!(!text.contains("Description"), "{text}");
+            assert!(!text.contains("never print this"), "{text}");
+        }
+        Ok(())
+    }
 }
 
 fn print_json(bytes: &[u8]) -> Result<()> {

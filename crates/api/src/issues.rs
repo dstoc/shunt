@@ -18,6 +18,14 @@ pub enum IssueStatus {
 
 pub const MAX_PAGE: usize = 32;
 pub const MAX_COMMENT_BYTES: usize = 4096;
+pub const WORKFLOW_CANDIDATE_LIMIT: usize = 8;
+
+/// Only candidate workflow IDs visible to the caller in the selected scope.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AmbiguousWorkflow {
+    pub workflow_candidates: Vec<Uuid>,
+}
 
 /// Query parameters accepted by the qualified issue collection. A client can send
 /// just the subset it supports; omitted options keep the server defaults.
@@ -32,6 +40,12 @@ pub struct IssueList {
     pub number: Option<i64>,
     pub search: Option<String>,
     pub state: Option<String>,
+    pub workflow: Option<String>,
+    pub effective_status: Option<IssueStatus>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_duplicates: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_terminal: bool,
     pub workflow_revision: Option<u32>,
     pub limit: Option<usize>,
     pub cursor: Option<String>,
@@ -136,10 +150,10 @@ pub const ISSUE_DESCRIPTION_LIMIT: usize = 8192;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CreateIssue<T: Ord = Uuid> {
+pub struct CreateIssue<T: Ord = Uuid, W = Uuid> {
     pub request_id: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub workflow_id: Option<Uuid>,
+    pub workflow_id: Option<W>,
     pub title: String,
     pub description: Option<String>,
     #[serde(default)]
@@ -252,9 +266,9 @@ pub struct IssueVersion {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DirectMove {
-    pub state: Uuid,
+pub struct DirectMove<S = Uuid, W = Uuid> {
+    pub state: S,
     pub base_version: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow_id: Option<Uuid>,
+    pub workflow_id: Option<W>,
 }

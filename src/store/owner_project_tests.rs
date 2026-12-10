@@ -113,7 +113,9 @@ fn private_owner_selection_keeps_numbers_details_cursors_and_receipts_in_project
         let query = json!({"cursor": cursor});
         assert!(matches!(
             list(&store, OWNER, other, query.clone()),
-            Err(Error::Invalid("issue list cursor outside this project"))
+            Err(Error::Invalid(
+                "issue list cursor outside this project or filter"
+            ))
         ));
         let next = list(&store, OWNER, project, query)?;
         assert_eq!(next.items.len(), 1);
