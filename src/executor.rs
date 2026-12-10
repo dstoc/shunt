@@ -209,6 +209,7 @@ fn run_command(
         .current_dir(workspace.path())
         .env_clear()
         .env("PATH", crate::path())
+        .envs(std::env::var_os("HOME").map(|home| ("HOME", home)))
         .env("SHUNT_USAGE_FILE", &usage_path)
         .envs(
             launch

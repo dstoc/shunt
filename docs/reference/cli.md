@@ -76,6 +76,11 @@ Set automatically by Shunt when launching an executor wrapper or harness command
 | `SHUNT_AGENT_EXECUTION` | Harness | Current execution attempt UUID. |
 | `SHUNT_USAGE_FILE` | Harness | Optional output path where the harness can write a JSON usage report. |
 
+`shunt execute` passes its own `HOME` to the harness when set. For a
+containerized executor, this is the container's home, not the runner host's
+home. An explicit `HOME` launch context item takes precedence. Shunt
+continues to filter unrelated inherited variables.
+
 > `SHUNT_*` variable names are reserved and cannot be set through `env` context items.
 
 ## Command groups

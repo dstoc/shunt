@@ -303,6 +303,15 @@ mod tests {
     }
 
     #[test]
+    fn configured_workspace_parent_must_exist_in_the_executor() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("executor-workspaces");
+        let error = Workspace::prepare_in(&[], Some(&parent)).err().unwrap();
+        assert_eq!(error.to_string(), "create executor workspace");
+        assert!(!parent.exists());
+    }
+
+    #[test]
     fn local_repository_rejects_relative_paths_subdirs_bad_refs_and_non_commits() {
         // Relative paths are rejected before invoking git.
         assert!(Repository::local(PathBuf::from("relative/repo"), "HEAD".into()).is_err());

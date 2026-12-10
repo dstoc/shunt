@@ -26,6 +26,8 @@ assert all("sk-sh" not in arg for arg in command)
 payload = sys.stdin.buffer.read()
 assert "run_key" not in json.loads(payload)
 assert b"sk-sh" not in payload
+# Model the executor-side filesystem becoming available after runner startup.
+pathlib.Path(os.environ["SHUNT_EXECUTOR_WORKSPACE_PARENT"]).mkdir(exist_ok=True)
 target = pathlib.Path(record)
 temp = target.with_suffix(".tmp")
 temp.write_text(json.dumps({k: os.environ[k] for k in (
@@ -38,6 +40,8 @@ with os.fdopen(write, "wb") as handoff:
     handoff.write(payload)
 os.dup2(read, 0)
 os.close(read)
+os.environ["HOME"] = "/fixture-container/home"
+os.environ["SHUNT_FIXTURE_EXECUTOR_SECRET"] = "unused synthetic executor secret"
 os.execv(command[0], command)
 "#;
 
@@ -52,6 +56,11 @@ assert os.environ["HTTP_PROXY"] == "http://127.0.0.1:9"
 assert os.environ["https_proxy"] == "http://127.0.0.1:9"
 assert os.environ["NO_PROXY"] == "127.0.0.1"
 assert "SHUNT_EXECUTOR_WORKSPACE_PARENT" not in os.environ
+assert "SHUNT_FIXTURE_EXECUTOR_SECRET" not in os.environ
+if marker == "wrapped profile argument":
+    assert os.environ["HOME"] == "/fixture-container/home"
+else:
+    assert "HOME" not in os.environ
 target = pathlib.Path(record)
 temp = target.with_suffix(".tmp")
 temp.write_text(json.dumps({
@@ -141,9 +150,12 @@ fn one_config_launches_distinct_profiles_and_cancels_only_the_wrapped_run() {
     let regular = root.path().join("regular.json");
     let gate = root.path().join("release");
     let config = root.path().join("runner.toml");
-    let workspace_parent = root.path().join("fixture workspaces");
-    fs::create_dir(&workspace_parent).unwrap();
-    let workspace_parent = workspace_parent.canonicalize().unwrap();
+    let workspace_parent = root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("fixture workspaces");
+    assert!(!workspace_parent.exists());
     let quoted = |path: &Path| serde_json::to_string(path.to_str().unwrap()).unwrap();
     fs::write(
         &config,
@@ -184,7 +196,6 @@ command = ["/usr/bin/python3", {}, {}, {}, "regular profile argument"]
     .unwrap();
 
     primary(&["issue", "create", "--title", "Wrapped work"]);
-    secondary(&["issue", "create", "--title", "Regular work"]);
     let stdout = root.path().join("runner.stdout");
     let daemon = Daemon(Process(
         command()
@@ -203,6 +214,8 @@ command = ["/usr/bin/python3", {}, {}, {}, "regular profile argument"]
             .spawn()
             .unwrap(),
     ));
+    wait_until_named("wrapped profile's launch record", || wrapped.is_file());
+    secondary(&["issue", "create", "--title", "Regular work"]);
     wait_until_named("both profiles' launch records", || {
         wrapped.is_file() && regular.is_file()
     });
