@@ -226,7 +226,7 @@ fn mcp_entry_point_uses_current_integration_reads_and_routed_comments() {
         assert!(item[field].is_string(), "{field}: {item}");
         assert_eq!(item[field], issue["structuredContent"][field], "{field}");
     }
-    assert_eq!(item["workflow_name"], "Starter");
+    assert_eq!(item["workflow_name"], "Queue fixture");
     assert_eq!(
         call(&url, "show_issue", json!({"project":"outside","issue":"1"}))["isError"],
         true
