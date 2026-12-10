@@ -29,7 +29,7 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
     );
     let id = blockers::named_new_issue(&instance, &task);
 
-    let display = issue_text(&instance, &["list"]);
+    let display = issue_text(&instance, &["list", "--output", "table"]);
     let prefix = "Read first \u{1b}[2J\u{8}\u{202e} ";
     let suffix = "é".repeat(80 - prefix.chars().count());
     let starter_active = WorkflowStateId::IMPLEMENT.as_str();
@@ -40,7 +40,7 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
             "STATE"
         )
     );
-    let page = instance.issue(&["list", "--json"]);
+    let page = instance.issue(&["list"]);
     let selected = instance
         .cli()
         .args(["--project", "work/default", "issue", "list", "--json"])
@@ -63,8 +63,10 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
     assert_eq!(page, response);
     assert_eq!(page["items"][0]["issue_id"], id);
     assert_eq!(page["items"][0]["title"], task);
+    let detail = issue_text(&instance, &["show", "1", "--output", "table"]);
+    assert!(detail.contains(&id) && detail.contains("Read\\n") && !detail.contains('\u{1b}'));
     let help = issue_text(&instance, &["list", "--help"]);
-    assert!(help.contains("--json") && help.contains("Print the page as JSON"));
+    assert!(help.contains("--output") && help.contains("JSON Output (default)"));
     assert!(help.contains("--cursor") && help.contains("using the same filters"));
     let wrong = instance
         .cli()

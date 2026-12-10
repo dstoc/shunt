@@ -356,6 +356,10 @@ impl RunnerCommands {
 }
 
 impl RunnerConfig {
+    pub(crate) fn is_daemon(&self) -> bool {
+        self.control.is_none()
+    }
+
     pub(crate) fn run<'a>(self, endpoint: impl FnOnce() -> Result<&'a str>) -> Result<()> {
         if let Some(control) = self.control {
             return control.run(endpoint()?);

@@ -702,7 +702,7 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
         agent_cli(&["list", "--cursor", cursor, "--json"])["items"][0]["issue_id"],
         peer
     );
-    let text = issue_command(&["list", "--number", "1"], &agent_env)
+    let text = issue_command(&["list", "--number", "1", "--output", "table"], &agent_env)
         .output()
         .unwrap();
     assert!(text.status.success(), "{text:?}");

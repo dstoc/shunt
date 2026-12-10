@@ -197,12 +197,12 @@ A silent, successful `cmp` confirms the new server returned the same record. The
 
 ## Find issues
 
-Use the direct user key in `SHUNT_API_KEY` and the listener URL in `SHUNT_SERVER` for the following owner examples. The list's text view shows a self-contained instance/project/number reference for every issue, along with the workflow state and a single-line task summary. Copy the full reference to use it with a different shell project default. A dash means the issue has never entered a workflow. Use `--json` for the issue UUID, number, full task, version, current workflow definition revision, and state.
+Use the direct user key in `SHUNT_API_KEY` and the listener URL in `SHUNT_SERVER` for the following owner examples. The list's optional `--output table` view shows a self-contained instance/project/number reference for every issue, along with the workflow state and a single-line task summary. Copy the full reference to use it with a different shell project default. A dash means the issue has never entered a workflow. The default JSON output includes the issue UUID, number, full task, version, current workflow definition revision, and state.
 
 Use the printed reference with `issue show` or `issue edit` for a selected project's issue. Use the project ID, not its display name, for example `shunt issue show work/ops/42`. A bare number requires `SHUNT_PROJECT` or, for `issue show`, `--project INSTANCE/PROJECT`. A qualified reference supplies the project. For a UUID, select `instance/project` with `--project` or `SHUNT_PROJECT`. A numbered `issue show` makes one request to `GET /v1/projects/{project_id}/issues/{number}`. The scoped detail and edit API also accepts an issue UUID.
 
 ```sh
-issue list --number 1
+issue list --number 1 --output table
 state=$(issue show "$id" | jq -er .workflow_state)
 issue list --search 'review checklist' --state "$state" --workflow-revision 2 --limit 10
 SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project work/default issue list --number 1 --json
@@ -684,7 +684,7 @@ An admitted agent can attach a non-folder artifact using its live claim, an issu
 
 Owner commands accept `INSTANCE/PROJECT/NUMBER`. A bare number uses `SHUNT_PROJECT`. Select the project for a UUID. Numbered metadata commands send one request. File and folder transfers use the issue reference in their existing requests: upload still sends the content, and download still fetches the chosen version and its bytes or manifest and members.
 
-`artifact list` returns up to 32 names in ascending order. Pass `next_after` to `--after` for the next page. `artifact show` returns the current version and up to 32 older versions in descending numeric order. Pass `next_before` to `--before` for the next page. Only `show` prints folder manifests. Use `--json` for machine-readable list and show output.
+`artifact list` returns up to 32 names in ascending order. Pass `next_after` to `--after` for the next page. `artifact show` returns the current version and up to 32 older versions in descending numeric order. Pass `next_before` to `--before` for the next page. Only `show` prints folder manifests. List and show return JSON by default; pass `--output table` for a human-readable view.
 
 `artifact get` downloads the current version by default. Use `--version` with a positive number to select an older version. Pass a fresh path to `--out`: Shunt creates a file for file, text, and URL artifacts, or a directory for folder snapshots. An existing path stays intact.
 

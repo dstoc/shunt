@@ -140,7 +140,10 @@ fn artifact_cli_reads_one_file_folder_file_history() -> Result<()> {
     let help = String::from_utf8(help.stdout)?;
     assert!(help.contains("manifest?: Array<Entry>"));
     assert!(help.contains("bytes: number"));
-    let plain = invoke(instance.owner.as_str(), &["show", "work/default/1", name])?;
+    let plain = invoke(
+        instance.owner.as_str(),
+        &["show", "work/default/1", name, "--output", "table"],
+    )?;
     assert!(plain.status.success());
     let text = String::from_utf8(plain.stdout)?;
     assert!(text.contains("  PATH\tBYTES\tSHA-256\n  empty\t0\t"));

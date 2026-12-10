@@ -57,7 +57,7 @@ fn enrich(command: Command) -> Command {
         .mut_subcommand("config", |config| {
             typed_help::<ConfigReport>(
                 config,
-                "JSON Output (--json)\nWorks offline.",
+                "JSON Output (default)\nWorks offline.",
                 None,
             )
         })
@@ -172,8 +172,8 @@ Pass next_after to --after to continue within the same instance.",
 fn artifact_help(command: Command) -> Command {
     command
         .mut_subcommands(|sub| match sub.get_name() {
-            "list" => typed_help::<NamePage>(sub, "JSON Output (--json)\nThe default output is a table. Pass next_after to --after.", None),
-            "show" => typed_help::<VersionPage>(sub, "JSON Output (--json)\nThe default output is a table.\nA null next_before means there are no older versions.", None),
+            "list" => typed_help::<NamePage>(sub, "JSON Output (default)\nUse --output table for a human-readable view. Pass next_after to --after.", None),
+            "show" => typed_help::<VersionPage>(sub, "JSON Output (default)\nUse --output table for a human-readable view.\nA null next_before means there are no older versions.", None),
             "current" => typed_help::<Version>(sub, "JSON Output", None),
             "attach" | "reaffirm" => typed_help::<Receipt>(sub, "JSON Output", None),
             _ => sub,
@@ -401,8 +401,8 @@ fn wrap_unions(declaration: String) -> String {
 
 fn list_json_help() -> String {
     format!(
-        "JSON Output (--json)\n\
-         The default output is a table.\n\
+        "JSON Output (default)\n\
+         Use --output table for a human-readable view.\n\
          Pass next_cursor to --cursor with the same filters. null means no next page.\n\n\
          {}",
         json_types::<IssuePage>(None),

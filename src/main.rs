@@ -46,9 +46,21 @@ use uuid::Uuid;
 mod routing_cli;
 mod usage_export;
 
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Output {
+    Json,
+    Table,
+}
+
 #[derive(Parser)]
 #[command(version, about = "Self-hosted work orchestration")]
 struct Cli {
+    /// Format ordinary results (default: json). Table is supported by selected reads.
+    #[arg(long, global = true, value_enum)]
+    output: Option<Output>,
+    /// Alias for --output json.
+    #[arg(long, global = true, conflicts_with = "output", hide = true)]
+    json: bool,
     /// Instance ID in a deployment.
     #[arg(long, env = "SHUNT_INSTANCE", hide_env = true, global = true)]
     instance: Option<deployment::Id>,
@@ -78,7 +90,7 @@ enum Command {
         command: agent_cli::Command,
     },
     /// Show client settings.
-    Config(cli_config::Options),
+    Config,
     /// Manage scoped launch context.
     Context {
         #[command(subcommand)]
@@ -662,6 +674,39 @@ fn main() -> Result<()> {
 }
 
 fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
+    let table = cli.output == Some(Output::Table);
+    if table {
+        anyhow::ensure!(
+            matches!(
+                &cli.command,
+                Command::Config
+                    | Command::Issue {
+                        command: Issue::List(_) | Issue::Show { run: None, .. }
+                    }
+                    | Command::Artifact {
+                        command: artifacts::Command::List { .. } | artifacts::Command::Show { .. }
+                    }
+            ),
+            "--output table is supported by config, issue list/show and artifact list/show only (not issue show --run)"
+        );
+    }
+    if cli.output.is_some() || cli.json {
+        anyhow::ensure!(
+            !matches!(
+                &cli.command,
+                Command::Serve(_)
+                    | Command::Execute(_)
+                    | Command::Mcp { .. }
+                    | Command::Artifact {
+                        command: artifacts::Command::Get { .. }
+                    }
+                    | Command::Issue {
+                        command: Issue::Watch(_)
+                    }
+            ) && !matches!(&cli.command, Command::Runner(r) if r.is_daemon()),
+            "this command has a fixed output protocol and does not accept a result format"
+        );
+    }
     let human_issue_selector = !agent_issue_selected()
         && matches!(
             &cli.command,
@@ -770,14 +815,14 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
     };
     match cli.command {
         Command::Mcp { .. } => unreachable!("handled above"),
-        Command::Config(options) => options.run(server()?, server_source),
+        Command::Config => cli_config::run(server()?, server_source, table),
         Command::Context { command } => {
             command.run(server()?, cli.project.as_deref(), instance_selected)
         }
         Command::Journal { command } => {
             command.run(server()?, cli.project.as_deref(), explicit_instance)
         }
-        Command::Artifact { command } => command.run(server()?, cli.project.as_deref()),
+        Command::Artifact { command } => command.run(server()?, cli.project.as_deref(), table),
         Command::Instance { command } => command.run(server),
         Command::Serve(options) => tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -1022,6 +1067,7 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
                     );
                     let (run, execution, key) = require_agent_work_credentials()?;
                     return options.run_for_agent(
+                        table,
                         api.get("/v1/issues", &key)
                             .query(&[("run_id", run), ("execution_id", execution)]),
                     );
@@ -1052,7 +1098,7 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
                     let request = api
                         .get(&path, &key)
                         .query(&[("run_id", run), ("execution_id", execution)]);
-                    return print_json(&client::request(scope.apply(request))?);
+                    return show_issue(&client::request(scope.apply(request))?, table);
                 }
                 Issue::Comment { id, comment } if agent_issue_selected() => {
                     let (run, execution, key) = agent_issue_credentials()?;
@@ -1074,7 +1120,9 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
                 owner_key: &key,
             };
             let bytes = match command {
-                Issue::List(options) => return options.run(&project, cli.project.as_deref()),
+                Issue::List(options) => {
+                    return options.run(&project, cli.project.as_deref(), table);
+                }
                 Issue::Comment { id, comment } => {
                     let comment = comment.resolve_cli_body()?;
                     let path = project.owner_show_path(&id, cli.project.as_deref())?;
@@ -1439,12 +1487,40 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
                         }
                         None => project.owner_show_path(&id, cli.project.as_deref())?,
                     };
-                    client::request(api.get(&path, &key))?
+                    return show_issue(&client::request(api.get(&path, &key))?, table);
                 }
             };
             print_json(&bytes)
         }
     }
+}
+
+// Render only fields actually supplied by this credential's issue view.
+fn show_issue(bytes: &[u8], table: bool) -> Result<()> {
+    if !table {
+        return print_json(bytes);
+    }
+    let detail: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(bytes)?;
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    for (key, label) in [
+        ("issue_id", "Issue"),
+        ("number", "Number"),
+        ("title", "Title"),
+        ("description", "Description"),
+        ("workflow_state_name", "State name"),
+        ("workflow_state", "State ID"),
+        ("version", "Version"),
+    ] {
+        if let Some(value) = detail.get(key).filter(|v| !v.is_null()) {
+            let text = value
+                .as_str()
+                .map(|s| s.escape_debug().to_string())
+                .unwrap_or_else(|| value.to_string());
+            writeln!(out, "{label:<12} {text}")?;
+        }
+    }
+    Ok(())
 }
 
 fn print_json(bytes: &[u8]) -> Result<()> {

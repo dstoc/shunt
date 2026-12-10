@@ -26,7 +26,8 @@ fn parse_report(output: Output) -> Value {
 
 #[test]
 fn config_reports_default_and_canonical_environment_origins() {
-    let default = report(cli().args(["config", "--json"]));
+    let default = report(cli().arg("config"));
+    assert_eq!(default, report(cli().args(["--output", "json", "config"])));
     assert_eq!(
         default["server"],
         json!({"origin":"http://127.0.0.1:3000","source":"default"})
@@ -51,6 +52,57 @@ fn config_reports_default_and_canonical_environment_origins() {
             json!({"origin":expected,"source":"SHUNT_SERVER"})
         );
     }
+}
+
+#[test]
+fn unsupported_format_fails_before_io() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    for (args, expected) in [
+        (
+            &["--output", "table", "instance", "list"][..],
+            "supported by",
+        ),
+        (
+            &[
+                "issue",
+                "show",
+                "1",
+                "--run",
+                "00000000-0000-4000-8000-000000000000",
+                "--output",
+                "table",
+            ],
+            "supported by",
+        ),
+        (
+            &["issue", "watch", "1", "--output", "json"],
+            "fixed output protocol",
+        ),
+        (
+            &[
+                "artifact", "get", "1", "proof", "--out", "unused", "--output", "json",
+            ],
+            "fixed output protocol",
+        ),
+        (&["config", "--output", "table", "--json"], "cannot be used"),
+    ] {
+        let out = cli()
+            .env("SHUNT_SERVER", &origin)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(expected),
+            "{out:?}"
+        );
+    }
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[tokio::test]
@@ -1443,7 +1495,7 @@ async fn config_reports_key_presence_without_contacting_the_api() {
             .env("SHUNT_SERVER_SEED", "synthetic-seed-marker")
             .env("SHUNT_SERVER", &endpoint)
             .env("SHUNT_PROJECT", "")
-            .args(["config", "--json"]);
+            .arg("config");
         let output = bounded_output(command).await;
         assert_no_marker(&output);
         assert_eq!(
@@ -1459,7 +1511,7 @@ async fn config_reports_key_presence_without_contacting_the_api() {
     command
         .env("SHUNT_API_KEY", "sk-shn-synthetic-runner-marker")
         .env("SHUNT_SERVER", &endpoint)
-        .arg("config");
+        .args(["config", "--output", "table"]);
     let output = bounded_output(command).await;
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
@@ -2046,7 +2098,7 @@ async fn artifact_show_validates_every_manifest_and_caps_current_metadata() {
         ("null", "invalid artifact history response"),
         ("bad-history", "invalid folder member path"),
     ] {
-        for format in [None, Some("--json")] {
+        for format in [vec![], vec!["--output", "table"]] {
             let mut command = owner();
             command.args(["artifact", "show", ISSUE, name]).args(format);
             let output = bounded_output(command).await;
@@ -4303,7 +4355,7 @@ async fn deployment_project_commands_route_locally_without_lookup() {
         assert!(received.try_recv().is_err());
     };
     let mut list = command(Some("work/ops"));
-    list.args(["issue", "list"]);
+    list.args(["issue", "list", "--output", "table"]);
     let listing = bounded_output(list).await;
     assert!(listing.status.success(), "{listing:?}");
     let listing = String::from_utf8(listing.stdout).unwrap();

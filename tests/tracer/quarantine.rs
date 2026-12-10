@@ -682,6 +682,8 @@ fn owner_reviews_sibling_proposals_by_qualified_issue_number() {
             "issue",
             "list",
             "--pending-proposals",
+            "--output",
+            "table",
         ],
     );
     assert!(table.status.success());
