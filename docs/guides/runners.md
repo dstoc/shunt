@@ -71,6 +71,21 @@ Restart the daemon to load a changed TOML file. For a single command with one
 slot and the `local-command/fixed` pair, see the
 [quickstart](quickstart.md#5-run-the-issue-and-inspect-the-result).
 
+## Read daemon activity
+
+The runner emits JSON lines on stdout for daemon startup, connections,
+assignments, executor activity and run endings. Each line has a
+`timestamp_ms` (Unix milliseconds) and an `event` name. Run events include a
+`run_id` you can use with `shunt agent history`. Logs don't include keys,
+configuration paths, command arguments, prompts or harness output.
+
+`execution_announced` means the executor supplied its control ID, not that
+the server admitted the run. A `run_ended` outcome of
+`executor_acknowledged` says the executor reported completion; the harness
+may still have exited nonzero. Use agent history for the harness outcome and
+output. A wrapper must still reserve its own stdout for the executor
+control protocol; wrapper diagnostics belong on stderr.
+
 ## Choose model and effort pairs
 
 The [instance routing policy](routing.md) lists

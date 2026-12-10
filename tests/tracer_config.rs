@@ -5642,14 +5642,14 @@ fn mcp_accepts_https_upstream_without_relaxing_origin_validation() {
     }
 
     let mut child = mcp("https://shunt.example.ts.net")
-        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let stderr = child.stderr.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut line = String::new();
-        let _ = std::io::BufReader::new(stderr).read_line(&mut line);
+        let _ = std::io::BufReader::new(stdout).read_line(&mut line);
         let _ = tx.send(line);
     });
     let line = rx.recv_timeout(Duration::from_secs(5));

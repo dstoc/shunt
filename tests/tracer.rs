@@ -444,7 +444,10 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
     let usage_input = root.path().join("usage-input.json");
     fs::write(&usage_input, fixture_usage.to_string()).unwrap();
     let invocations = root.path().join("invocations");
-    let runner = instance.run_command(&proxy.url, r#"
+    let stdout = root.path().join("runner.stdout");
+    let runner = Process(instance.runner(&proxy.url)
+        .stdout(fs::File::create(&stdout).unwrap())
+        .args(["--", "/bin/sh", "-ec", r#"
         test "$(cat source/fixture)" = "committed fixture"
         test -z "${SHUNT_EXTERNAL_KEY-}${SHUNT_USER_KEY-}${SHUNT_RUNNER_KEY-}${SHUNT_SERVER_SEED-}"
         if test -r "/proc/$PPID/environ"; then
@@ -462,7 +465,9 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         cp "$2" "$SHUNT_USAGE_FILE"
         echo tracer-log-marker
         exit 7
-    "#, &[&invocations, &usage_input]);
+    "#, "fixture"])
+        .args([&invocations, &usage_input])
+        .spawn().unwrap());
     proxy
         .connected
         .recv_timeout(WAIT)
@@ -514,6 +519,46 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         )
     };
     wait_until(|| instance.history(&run_id)["stop_pending"] == false);
+    wait_until(|| {
+        fs::read_to_string(&stdout)
+            .unwrap()
+            .contains("\"event\":\"run_ended\"")
+    });
+    let activity = fs::read_to_string(&stdout).unwrap();
+    let records = activity
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(records[0]["event"], "runner_started");
+    assert_eq!(records[0]["slots"], 1);
+    assert!(records[0]["timestamp_ms"].is_u64());
+    for event in ["runner_connected", "runner_disconnected"] {
+        assert!(records.iter().any(|r| r["event"] == event), "{activity}");
+    }
+    let lifecycle = records
+        .iter()
+        .filter(|r| r["run_id"] == run_id)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        lifecycle
+            .iter()
+            .map(|r| r["event"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["run_assigned", "execution_announced", "run_ended"]
+    );
+    assert_eq!(lifecycle[0]["profile"], "local");
+    // The executor acknowledges even when the harness exits nonzero.
+    assert_eq!(lifecycle[2]["outcome"], "executor_acknowledged");
+    assert!(lifecycle[2]["duration_ms"].is_u64());
+    for private in [
+        key.as_str(),
+        RUNNER,
+        "tracer-log-marker",
+        "verify the fixture",
+    ] {
+        assert!(!activity.contains(private), "{activity}");
+    }
+
     let view = instance.issue(&["show", issue]);
     let run = instance.history(&run_id);
     assert_eq!(run["run_id"], run_id);

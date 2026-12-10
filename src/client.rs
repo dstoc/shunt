@@ -405,6 +405,87 @@ fn direct_declaration(scopes: Vec<PickupScope>) -> Result<Declaration> {
     .map_err(|e| anyhow::anyhow!("invalid runner declaration: {e:?}"))
 }
 
+// Write outside the executor control pipe. Keep each line short and write it
+// as one record so concurrent supervisors can share a redirected stdout.
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum RunnerActivity<'a> {
+    RunnerStarted {
+        slots: usize,
+    },
+    RunnerConnected,
+    RunnerConnectionRetry,
+    RunnerDisconnected,
+    RunnerSuperseded,
+    RunnerConnectionRejected {
+        status: u16,
+    },
+    RunnerStopped {
+        outcome: &'static str,
+    },
+    CapacityHeld {
+        run_id: Uuid,
+    },
+    RunAssigned {
+        run_id: Uuid,
+        profile: &'a str,
+    },
+    ExecutorSpawnFailed {
+        run_id: Uuid,
+        attempt: usize,
+    },
+    RunSupervisorFailed {
+        run_id: Uuid,
+    },
+    RunHandoffFailed {
+        run_id: Uuid,
+    },
+    ExecutionAnnounced {
+        run_id: Uuid,
+    },
+    RunStopRequested {
+        run_id: Uuid,
+        reason: &'static str,
+    },
+    RunEnded {
+        run_id: Uuid,
+        outcome: &'static str,
+        duration_ms: u64,
+    },
+}
+
+fn runner_activity(activity: RunnerActivity<'_>) {
+    #[derive(Serialize)]
+    struct Record<'a> {
+        timestamp_ms: u64,
+        #[serde(flatten)]
+        activity: RunnerActivity<'a>,
+    }
+    fn millis(duration: Duration) -> u64 {
+        u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+    }
+    let timestamp_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, millis);
+    if let Ok(mut line) = serde_json::to_vec(&Record {
+        timestamp_ms,
+        activity,
+    }) {
+        line.push(b'\n');
+        let mut stdout = io::stdout().lock();
+        // An unavailable log sink must not change the supervision outcome.
+        let _ = stdout.write_all(&line).and_then(|_| stdout.flush());
+    }
+}
+
+fn run_ended(run_id: Uuid, outcome: &'static str, started: Instant) {
+    runner_activity(RunnerActivity::RunEnded {
+        run_id,
+        outcome,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    });
+}
+
 fn runner(
     endpoint: &str,
     key: String,
@@ -419,8 +500,24 @@ fn runner(
     crate::supervisor::enable()?;
     let api = Api::new(endpoint)?;
     crate::supervisor::stop_descendants().context("runner capacity held pending local stop")?;
+    runner_activity(RunnerActivity::RunnerStarted { slots });
+    let result = run_runner(api, key, declaration, config, slots);
+    runner_activity(RunnerActivity::RunnerStopped {
+        outcome: if result.is_ok() { "stopped" } else { "failed" },
+    });
+    result
+}
+
+fn run_runner(
+    api: Api,
+    key: String,
+    declaration: Declaration,
+    config: RunnerCommands,
+    slots: usize,
+) -> Result<()> {
     let holds = until_acknowledged(api.get("/v1/runner/holds", &key))?;
     for id in serde_json::from_slice::<Vec<Uuid>>(&holds)? {
+        runner_activity(RunnerActivity::CapacityHeld { run_id: id });
         eprintln!("runner capacity held for {id}: local stop evidence unavailable");
     }
 
@@ -447,6 +544,10 @@ fn runner(
                 continue;
             };
             let profile = config.selected(&assignment)?;
+            runner_activity(RunnerActivity::RunAssigned {
+                run_id: assignment.run_id,
+                profile: &assignment.profile,
+            });
             run_assignment(&api, &key, profile, &assignment, None)?;
         }
     }
@@ -479,6 +580,7 @@ fn run_assignment(
     assignment: &Assignment,
     parent: Option<u32>,
 ) -> Result<()> {
+    let started = Instant::now();
     let Some((child, capture)) = (0..3).find_map(|attempt| {
         if attempt != 0 {
             std::thread::sleep(Duration::from_millis(200));
@@ -494,26 +596,44 @@ fn run_assignment(
         match spawn_executor(api, config, assignment, Some(target)) {
             Ok(spawned) => Some(spawned),
             Err(error) => {
+                runner_activity(RunnerActivity::ExecutorSpawnFailed {
+                    run_id: assignment.run_id,
+                    attempt: attempt + 1,
+                });
                 eprintln!("executor spawn failed for {}: {error:#}", assignment.run_id);
                 None
             }
         }
     }) else {
+        let outcome = if parent.is_some_and(|pid| !crate::supervisor::has_parent(pid)) {
+            "runner_lost"
+        } else {
+            "executor_spawn_failed"
+        };
+        run_ended(assignment.run_id, outcome, started);
         return Ok(());
     };
     // A handoff can fail before stop is proved. Do not remove files that
     // could still be in use by an unconfirmed executor.
     let capture = capture.keep();
-    if let Err(error) = handoff(child, api, key, assignment, &capture, parent) {
-        eprintln!("executor handoff failed: {error}");
-        if capture.exists() {
-            eprintln!("usage capture retained at {}", capture.display());
+    let outcome = match handoff(child, api, key, assignment, &capture, parent) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            runner_activity(RunnerActivity::RunHandoffFailed {
+                run_id: assignment.run_id,
+            });
+            eprintln!("executor handoff failed: {error}");
+            if capture.exists() {
+                eprintln!("usage capture retained at {}", capture.display());
+            }
+            // This reaper owns only this assignment. Clean up even if the
+            // handoff failed before we could associate an execution nonce.
+            crate::supervisor::stop_descendants().context("cleanup after ambiguous handoff")?;
+            run_ended(assignment.run_id, "handoff_failed", started);
+            return Err(error);
         }
-        // This reaper owns only this assignment. Clean up even if the
-        // handoff failed before we could associate an execution nonce.
-        crate::supervisor::stop_descendants().context("cleanup after ambiguous handoff")?;
-        return Err(error);
-    }
+    };
+    run_ended(assignment.run_id, outcome, started);
     Ok(())
 }
 
@@ -604,16 +724,18 @@ fn supervise_concurrently(
     offers: Receiver<Availability>,
     slots: usize,
 ) -> Result<()> {
-    let mut children: Vec<Child> = Vec::new();
+    let mut children: Vec<(Child, Uuid)> = Vec::new();
     let mut closed = false;
     let mut lost = None;
     loop {
         let mut i = 0;
         while i < children.len() {
-            match children[i].try_wait()? {
+            match children[i].0.try_wait()? {
                 Some(status) => {
-                    children.swap_remove(i).wait()?;
+                    let (mut child, run_id) = children.swap_remove(i);
+                    child.wait()?;
                     if !status.success() {
+                        runner_activity(RunnerActivity::RunSupervisorFailed { run_id });
                         lost = Some(anyhow::anyhow!(
                             "a per-run supervisor exited without a confirmed stop"
                         ));
@@ -623,7 +745,7 @@ fn supervise_concurrently(
             }
         }
         if lost.is_some() {
-            let protected: Vec<_> = children.iter().map(Child::id).collect();
+            let protected: Vec<_> = children.iter().map(|(child, _)| child.id()).collect();
             crate::supervisor::stop_adopted(&protected)?;
         }
         if closed || lost.is_some() {
@@ -646,9 +768,17 @@ fn supervise_concurrently(
                     continue;
                 };
                 let profile = config.selected(&assignment)?;
+                let run_id = assignment.run_id;
+                runner_activity(RunnerActivity::RunAssigned {
+                    run_id,
+                    profile: &assignment.profile,
+                });
                 match spawn_supervisor(api, key, profile, assignment) {
-                    Ok(child) => children.push(child),
-                    Err(error) => lost = Some(error),
+                    Ok(child) => children.push((child, run_id)),
+                    Err(error) => {
+                        runner_activity(RunnerActivity::RunSupervisorFailed { run_id });
+                        lost = Some(error);
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => (),
@@ -663,16 +793,31 @@ fn listen(
     declaration: &Declaration,
     mut offer: impl FnMut(Availability) -> Result<()>,
 ) -> Result<()> {
+    let mut retrying = false;
     loop {
         let response = api.post("/v1/work-availability", &key, declaration).send();
         match response {
-            Ok(r) if r.status() == StatusCode::OK => match receive(r, &mut offer) {
-                Ok(StreamEnd::Superseded) => return Ok(()),
-                Ok(StreamEnd::Disconnected) => (),
-                Err(_) => eprintln!("assignment stream interrupted"),
-            },
+            Ok(r) if r.status() == StatusCode::OK => {
+                runner_activity(RunnerActivity::RunnerConnected);
+                retrying = false;
+                match receive(r, &mut offer) {
+                    Ok(StreamEnd::Superseded) => {
+                        runner_activity(RunnerActivity::RunnerSuperseded);
+                        return Ok(());
+                    }
+                    Ok(StreamEnd::Disconnected) => (),
+                    Err(_) => eprintln!("assignment stream interrupted"),
+                }
+                runner_activity(RunnerActivity::RunnerDisconnected);
+            }
             Ok(r) if r.status().is_client_error() => {
-                bail!("runner connection rejected (HTTP {})", r.status().as_u16())
+                let status = r.status().as_u16();
+                runner_activity(RunnerActivity::RunnerConnectionRejected { status });
+                bail!("runner connection rejected (HTTP {status})")
+            }
+            _ if !retrying => {
+                runner_activity(RunnerActivity::RunnerConnectionRetry);
+                retrying = true;
             }
             _ => (),
         }
@@ -933,7 +1078,7 @@ fn handoff(
     assignment: &Assignment,
     capture: &Path,
     parent: Option<u32>,
-) -> Result<()> {
+) -> Result<&'static str> {
     let mut control = ExecutorControl::open(&mut child)?;
     let execution = match initial_execution(
         &mut child,
@@ -942,7 +1087,12 @@ fn handoff(
         parent,
         Duration::from_secs(10),
     ) {
-        Ok(id) => Some(id),
+        Ok(id) => {
+            runner_activity(RunnerActivity::ExecutionAnnounced {
+                run_id: assignment.run_id,
+            });
+            Some(id)
+        }
         Err(error) => {
             eprintln!("executor did not announce an execution ID: {error}");
             None
@@ -959,6 +1109,7 @@ fn handoff(
             },
         )
     };
+    let mut stop_reason = None;
     let status = if let Some(id) = execution {
         let mut next_renewal = Instant::now();
         loop {
@@ -966,6 +1117,11 @@ fn handoff(
                 break status;
             }
             if parent.is_some_and(|pid| !crate::supervisor::has_parent(pid)) {
+                stop_reason = Some("runner_lost");
+                runner_activity(RunnerActivity::RunStopRequested {
+                    run_id: assignment.run_id,
+                    reason: "runner_lost",
+                });
                 child.kill()?;
                 break child.wait()?;
             }
@@ -977,6 +1133,11 @@ fn handoff(
                     && response.status().is_success()
                     && response.json::<Directive>().ok() == Some(Directive::Stop)
                 {
+                    stop_reason = Some("server_requested");
+                    runner_activity(RunnerActivity::RunStopRequested {
+                        run_id: assignment.run_id,
+                        reason: "server_requested",
+                    });
                     // Child still pins the numeric PID until it is reaped.
                     child.kill()?;
                     break child.wait()?;
@@ -1029,7 +1190,15 @@ fn handoff(
     if !status.success() {
         eprintln!("executor did not acknowledge completion");
     }
-    Ok(())
+    Ok(if execution.is_none() {
+        "execution_not_announced"
+    } else if let Some(reason) = stop_reason {
+        reason
+    } else if status.success() {
+        "executor_acknowledged"
+    } else {
+        "executor_failed"
+    })
 }
 
 #[cfg(all(test, unix))]
