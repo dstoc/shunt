@@ -96,16 +96,21 @@ Starting a run does not assign it the issue that prompted the launch.
 
 ## Wrap the executor
 
-By default the runner starts `shunt execute`, which prepares the workspace and
-starts the profile's `command`. To wrap that step, add this to a profile:
+By default the runner uses its own Shunt binary followed by `execute --` to
+prepare the workspace and start the profile's `command`. To wrap that step,
+set the complete executor command prefix in the profile:
 
 ```toml
-executor = ["/opt/shunt/bin/wrap-executor"]
+executor = ["/opt/shunt/bin/wrap-executor", "/opt/shunt/bin/shunt", "execute", "--"]
 ```
 
-The runner invokes the wrapper with the absolute Shunt executable, `execute`,
-`--`, and the profile's command arguments appended. The wrapper runs before the
-workspace exists. It receives:
+The runner appends only the profile's `command` arguments, without shell
+expansion. In a container launcher, name the Shunt binary as you would inside
+the container. If you previously relied on the runner to append its own binary
+and `execute --`, add those arguments to the configured prefix or have the
+wrapper supply them.
+
+The wrapper runs before the workspace exists. It receives:
 
 | Variable | Value |
 | --- | --- |
