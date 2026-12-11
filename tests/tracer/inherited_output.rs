@@ -251,10 +251,10 @@ with urllib.request.urlopen(request, timeout=5) as response:
 #[test]
 fn sparse_log_upload_does_not_wait_for_harness_exit_or_split_unicode() {
     let root = tempfile::tempdir().unwrap();
-    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let (server, instance) = NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
     instance.issue(&["create", "--title", "check capture while still running"]);
-    let (_availability, assignment) = instance.launch_default_agent();
+    let (availability, assignment) = instance.launch_default_agent();
     let run = assignment["run_id"].as_str().unwrap();
     let gate = root.path().join("release");
     let mut executor = super::blockers::run_executor(
@@ -291,8 +291,9 @@ fn sparse_log_upload_does_not_wait_for_harness_exit_or_split_unicode() {
     assert_eq!(log_text("stdout"), "first\n😀\n");
     assert_eq!(log_text("stderr"), "final\n");
     assert_eq!(history["settlement"]["process"]["code"], 0);
+    drop(availability);
+    drop(server);
     let db = Connection::open(instance.database()).unwrap();
-    db.busy_timeout(WAIT).unwrap();
     assert_eq!(
         db.query_row(
             "SELECT json_extract(finish, '$.log_status') FROM runs WHERE id=?",
@@ -307,10 +308,10 @@ fn sparse_log_upload_does_not_wait_for_harness_exit_or_split_unicode() {
 #[test]
 fn executor_uses_legacy_format_without_stream_support_header() {
     let root = tempfile::tempdir().unwrap();
-    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let (server, instance) = NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
     instance.issue(&["create", "--title", "check mixed-version settlement"]);
-    let (_availability, assignment) = instance.launch_default_agent();
+    let (availability, assignment) = instance.launch_default_agent();
     let run = assignment["run_id"].as_str().unwrap();
     // This HTTP fixture strips upstream response headers, simulating a
     // server that does not advertise the new log format.
@@ -344,8 +345,9 @@ fn executor_uses_legacy_format_without_stream_support_header() {
     assert_eq!(logs[0]["text"], "one\nthree\n");
     assert_eq!(logs[1]["text"], "two\n");
     assert_eq!(history["settlement"]["process"]["code"], 0);
+    drop(availability);
+    drop(server);
     let db = Connection::open(instance.database()).unwrap();
-    db.busy_timeout(WAIT).unwrap();
     assert_eq!(
         db.query_row(
             "SELECT json_type(finish, '$.log_status') FROM runs WHERE id=?",
