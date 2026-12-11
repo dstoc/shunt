@@ -1,4 +1,4 @@
-//! Immutable, versioned templates. Keep past revisions for admitted runs.
+//! Built-in briefing templates. Revision 2 replaces its text in place; retain revision 1.
 use std::fmt::Write;
 
 use super::{ContextScope, PromptSource, ResolvedPrompt};
@@ -21,11 +21,17 @@ impl RunBriefing {
         state: &str,
     ) -> Result<Self, &'static str> {
         let mut body = match revision {
-            1 | 2 => format!(
+            1 => format!(
                 include_str!("run-briefing-v1.txt"),
                 project = quoted(project),
-                workflow = field(revision, workflow, workflow_id, "Workflow ID"),
-                state = field(revision, state, state_id, "State ID")
+                workflow = quoted(workflow),
+                state = quoted(state),
+            ),
+            2 => format!(
+                include_str!("run-briefing-v2.txt"),
+                project = quoted(project),
+                workflow = named_field(workflow, workflow_id, "Workflow ID"),
+                state = named_field(state, state_id, "State ID"),
             ),
             _ => return Err("unsupported run briefing revision"),
         };
@@ -62,14 +68,9 @@ pub enum BuiltinPrompt {
     RunBriefing,
 }
 
-// Reuse the v1 instruction text byte-for-byte. Only v2 includes stable IDs;
-// archived admissions with v1 metadata retain their original byte counts.
-fn field(revision: u32, name: &str, id: &str, label: &str) -> String {
-    if revision == 1 {
-        quoted(name)
-    } else {
-        format!("{}\n{label}: {}", quoted(name), quoted(id))
-    }
+// Revision 2 includes stable IDs alongside display names.
+fn named_field(name: &str, id: &str, label: &str) -> String {
+    format!("{}\n{label}: {}", quoted(name), quoted(id))
 }
 
 // JSON quotes delimit names; also escape C1 controls and Unicode line separators,
@@ -127,6 +128,54 @@ mod tests {
                 !lower.contains(forbidden),
                 "unexpected {forbidden} in briefing"
             );
+        }
+    }
+
+    #[test]
+    fn replacement_v2_fits_the_previous_instruction_budget() {
+        let (project, workflow_id, workflow, state_id, state) = (
+            "ops",
+            "wf-id",
+            "Workflow \"A\"\nline",
+            "state-id",
+            "Implement",
+        );
+        let old = format!(
+            include_str!("run-briefing-v1.txt"),
+            project = quoted(project),
+            workflow = named_field(workflow, workflow_id, "Workflow ID"),
+            state = named_field(state, state_id, "State ID"),
+        );
+        let briefing = RunBriefing::render(
+            CURRENT_REVISION,
+            project,
+            workflow_id,
+            workflow,
+            state_id,
+            state,
+        )
+        .unwrap();
+        let body = briefing.body();
+        assert_eq!(briefing.revision(), 2);
+        assert!(body.len() <= old.trim_end_matches('\n').len());
+        assert!(body.contains("Workflow ID: \"wf-id\"\n"));
+        assert!(body.contains("State ID: \"state-id\"\n"));
+        assert!(!body.ends_with('\n'));
+
+        let commands = [
+            "shunt issue queue",
+            "shunt issue show ISSUE",
+            "shunt issue comments ISSUE",
+            "shunt issue claim --candidate",
+            "shunt issue actions ISSUE",
+            "shunt issue transition ISSUE",
+            "shunt issue comment ISSUE --body",
+            "shunt journal show",
+            "shunt journal append --body -",
+        ];
+        let mut remainder = body;
+        for command in commands {
+            remainder = remainder.split_once(command).unwrap().1;
         }
     }
 
