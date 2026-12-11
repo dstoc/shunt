@@ -719,12 +719,7 @@ fn owner_context_cli_controls_future_launches_and_preserves_history_under_restor
         &instance,
         state.as_str(),
         "append",
-        &[
-            "--request-id",
-            &first_journal_req,
-            "--body",
-            first_journal,
-        ],
+        &["--request-id", &first_journal_req, "--body", first_journal],
     );
     assert_eq!(first_append["version"], 1);
     assert!(
