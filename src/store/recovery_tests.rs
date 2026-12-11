@@ -282,6 +282,7 @@ fn finish() -> Finish {
             checkouts: vec![],
         },
         usage: Some(json!({"input_tokens":11})),
+        log_status: None,
     }
 }
 fn events(s: &Store, kind: &str) -> usize {

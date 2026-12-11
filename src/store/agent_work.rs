@@ -1294,6 +1294,7 @@ mod tests {
                     checkouts: vec![],
                 },
                 usage: None,
+                log_status: None,
             },
         )?;
         assert_eq!(
@@ -3214,6 +3215,7 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
                 checkouts: vec![],
             },
             usage: None,
+            log_status: None,
         };
         // Launch and settle through the actual reservation, executor and stop APIs.
         let mut retry_at = 0;

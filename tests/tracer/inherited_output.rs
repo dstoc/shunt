@@ -88,11 +88,15 @@ fn inherited_writers_do_not_hold_the_executor_after_command_exit() {
     assert_eq!(next_run["claims"][0]["issue_id"], next["issue_id"]);
     assert_eq!(first_run["stop_pending"], false);
     assert_eq!(first_run["settlement"]["process"]["code"], 7);
-    let logs = &first_run["logs"];
-    assert_eq!(logs[0]["stream"], "stdout");
-    assert_eq!(logs[0]["text"], "captured-stdout\n");
-    assert_eq!(logs[1]["stream"], "stderr");
-    let stderr = logs[1]["text"].as_str().unwrap();
+    let logs = first_run["logs"].as_array().unwrap();
+    let text = |stream: &str| {
+        logs.iter()
+            .filter(|chunk| chunk["stream"] == stream)
+            .map(|chunk| chunk["text"].as_str().unwrap())
+            .collect::<String>()
+    };
+    assert_eq!(text("stdout"), "captured-stdout\n");
+    let stderr = text("stderr");
     assert_eq!(stderr.len(), shunt::protocol::LOG_LIMIT);
     assert!(
         stderr
@@ -101,8 +105,15 @@ fn inherited_writers_do_not_hold_the_executor_after_command_exit() {
             .bytes()
             .all(|b| b == b'x')
     );
-    assert_eq!(logs[0]["truncated"], false);
-    assert_eq!(logs[1]["truncated"], true);
+    assert!(
+        !logs
+            .iter()
+            .any(|chunk| chunk["stream"] == "stdout" && chunk["truncated"] == true)
+    );
+    assert!(
+        logs.iter()
+            .any(|chunk| chunk["stream"] == "stderr" && chunk["truncated"] == true)
+    );
     assert_eq!(next_run["settlement"]["process"]["code"], 0);
     assert_eq!(next_run["logs"][0]["text"], "reaped\n");
     assert!(sibling.0.try_wait().unwrap().is_none());

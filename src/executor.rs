@@ -4,7 +4,8 @@ use std::io::{self, ErrorKind, PipeWriter, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -142,34 +143,33 @@ pub fn execute(endpoint: &str, config: CommandConfig) -> Result<()> {
         let parent = std::env::var_os(WORKSPACE_PARENT);
         let workspace = Workspace::prepare_in(&declarations, parent.as_deref().map(Path::new))?;
         checkouts.clone_from(&workspace.checkouts);
-        run_command(&config, &workspace, &launch, &harness_env)
+        let upload = LogUpload {
+            api: &api,
+            path: format!("{route}/logs"),
+            key: &key,
+            execution_id: start.execution_id,
+        };
+        run_command(&config, &workspace, &launch, &harness_env, &upload)
     })();
-    let (process, logs, usage) = execution.unwrap_or_else(|error| {
+    let (process, log_status, usage) = execution.unwrap_or_else(|error| {
         (
             ProcessResult::LaunchFailed {
                 error: error.to_string(),
                 checkouts,
             },
-            Vec::new(),
+            RunLogStatus::Truncated,
             None,
         )
     });
     let report = ExecutionReport {
         execution_id: start.execution_id,
-        report: Finish { process, usage },
+        report: Finish {
+            process,
+            usage,
+            log_status: Some(log_status),
+        },
     };
-    let finish = api.post(&format!("{route}/finish"), &key, &report);
-    for chunk in logs {
-        until_acknowledged(api.post(
-            &format!("{route}/logs"),
-            &key,
-            &ExecutionReport {
-                execution_id: start.execution_id,
-                report: chunk,
-            },
-        ))?;
-    }
-    until_acknowledged(finish)?;
+    until_acknowledged(api.post(&format!("{route}/finish"), &key, &report))?;
     Ok(())
 }
 
@@ -185,7 +185,8 @@ fn run_command(
     workspace: &Workspace,
     launch: &AgentInputs,
     env: &[(&str, String)],
-) -> Result<(ProcessResult, Vec<LogChunk>, Option<Value>)> {
+    upload: &LogUpload<'_>,
+) -> Result<(ProcessResult, RunLogStatus, Option<Value>)> {
     // The daemon can remove its private parent directory after verified
     // stop, including when this executor cannot run its own cleanup.
     let capture_dir = match std::env::var_os(USAGE_PARENT) {
@@ -227,32 +228,36 @@ fn run_command(
         .spawn()
         .context("start fixture command")?;
     let exited = AtomicBool::new(false);
-    let (status, chunks) = std::thread::scope(|threads| -> Result<_> {
-        let output = threads.spawn(|| capture(stdout, OutputStream::Stdout, &exited));
-        let errors = threads.spawn(|| capture(stderr, OutputStream::Stderr, &exited));
+    let (status, log_status) = std::thread::scope(|threads| -> Result<_> {
+        let (sender, receiver) = sync_channel(128);
+        let other_sender = sender.clone();
+        let finished = &exited;
+        let output = threads.spawn(move || capture(stdout, OutputStream::Stdout, finished, sender));
+        let errors =
+            threads.spawn(move || capture(stderr, OutputStream::Stderr, finished, other_sender));
+        let uploader = threads.spawn(move || upload.send(receiver, finished));
         let sent = send_input(stdin, &input, &mut child);
         let status = child.wait();
         exited.store(true, Ordering::Release);
-        let status = status?;
+        let complete = output.join().unwrap_or(false)
+            & errors.join().unwrap_or(false)
+            & uploader.join().unwrap_or(false);
         sent?;
-        let mut logs = Vec::new();
-        for handle in [output, errors] {
-            let mut chunk = handle
-                .join()
-                .map_err(|_| anyhow::anyhow!("command reader stopped"))??;
-            if !chunk.text.is_empty() {
-                chunk.sequence = logs.len() as u32 + 1;
-                logs.push(chunk);
-            }
-        }
-        Ok((status, logs))
+        Ok((
+            status?,
+            if complete {
+                RunLogStatus::Complete
+            } else {
+                RunLogStatus::Truncated
+            },
+        ))
     })?;
     let checkouts = workspace.checkouts.clone();
     let result = match status.code() {
         Some(code) => ProcessResult::Exited { code, checkouts },
         None => ProcessResult::Interrupted { checkouts },
     };
-    Ok((result, chunks, read_usage(&usage_path)))
+    Ok((result, log_status, read_usage(&usage_path)))
 }
 
 fn read_usage(path: &Path) -> Option<Value> {
@@ -289,41 +294,178 @@ fn send_input(mut stdin: PipeWriter, mut input: &[u8], child: &mut Child) -> io:
     Ok(())
 }
 
-fn capture(mut reader: impl Read, stream: OutputStream, exited: &AtomicBool) -> Result<LogChunk> {
-    let mut bytes = Vec::new();
-    let mut buffer = [0; 8192];
-    let mut truncated = false;
-    loop {
-        // Before exit, drain even after the log fills so the harness can keep writing.
-        // After exit, keep the available prefix and at most one extra read to detect overflow.
-        let final_drain = exited.load(Ordering::Acquire);
-        match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => {
-                let keep = n.min(LOG_LIMIT - bytes.len());
-                bytes.extend_from_slice(&buffer[..keep]);
-                truncated |= keep < n;
-                if final_drain && truncated {
-                    break;
+const FLUSH_SIZE: usize = 4096;
+const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+const PIPE_POLL: Duration = Duration::from_millis(5);
+
+struct LogUpload<'a> {
+    api: &'a Api,
+    path: String,
+    key: &'a str,
+    execution_id: Uuid,
+}
+
+impl LogUpload<'_> {
+    fn send(&self, incoming: Receiver<LogChunk>, exited: &AtomicBool) -> bool {
+        let mut deadline = None;
+        for (i, mut chunk) in incoming.into_iter().enumerate() {
+            if i >= LOG_CHUNK_COUNT_LIMIT as usize {
+                return false;
+            }
+            chunk.sequence = i as u32 + 1;
+            let report = ExecutionReport {
+                execution_id: self.execution_id,
+                report: chunk,
+            };
+            let request = self
+                .api
+                .post(&self.path, self.key, &report)
+                .timeout(Duration::from_secs(1));
+            loop {
+                if exited.load(Ordering::Acquire)
+                    && Instant::now()
+                        >= *deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(5))
+                {
+                    return false;
+                }
+                let Some(attempt) = request.try_clone() else {
+                    return false;
+                };
+                match attempt.send() {
+                    Ok(response) if response.status().is_success() => break,
+                    Ok(response)
+                        if !response.status().is_server_error()
+                            && response.status() != reqwest::StatusCode::REQUEST_TIMEOUT
+                            && response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS =>
+                    {
+                        return false;
+                    }
+                    Err(error) if error.is_builder() => return false,
+                    _ => std::thread::sleep(Duration::from_millis(100)),
                 }
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+        }
+        true
+    }
+}
+
+/// Keep at most an incomplete UTF-8 suffix between nonfinal chunks. Invalid
+/// complete sequences follow the old lossy output policy.
+fn utf8_prefix(bytes: &[u8], flush_all: bool) -> usize {
+    if flush_all {
+        return bytes.len();
+    }
+    let mut start = 0;
+    while let Err(error) = std::str::from_utf8(&bytes[start..]) {
+        start += error.valid_up_to();
+        match error.error_len() {
+            Some(invalid) => start += invalid,
+            None => return start,
+        }
+    }
+    bytes.len()
+}
+
+struct LogBuffer {
+    bytes: Vec<u8>,
+    first_byte: Option<Instant>,
+    remaining: usize,
+    complete: bool,
+}
+
+impl LogBuffer {
+    fn flush(&mut self, stream: OutputStream, sender: &SyncSender<LogChunk>, final_chunk: bool) {
+        let end = utf8_prefix(&self.bytes, final_chunk);
+        if end == 0 {
+            // Wait for more bytes rather than repeatedly flushing an incomplete code point.
+            self.first_byte = None;
+            return;
+        }
+        let mut text = String::from_utf8_lossy(&self.bytes[..end]).into_owned();
+        if text.len() > self.remaining {
+            text.truncate(text.floor_char_boundary(self.remaining));
+            self.complete = false;
+        }
+        self.remaining -= text.len();
+        let chunk = LogChunk {
+            sequence: 0,
+            stream,
+            text,
+            truncated: !self.complete,
+        };
+        if !chunk.text.is_empty() && sender.try_send(chunk).is_err() {
+            self.complete = false;
+        }
+        self.bytes.drain(..end);
+        self.first_byte = (!self.bytes.is_empty()).then(Instant::now);
+    }
+}
+
+fn capture(
+    mut reader: impl Read,
+    stream: OutputStream,
+    exited: &AtomicBool,
+    sender: SyncSender<LogChunk>,
+) -> bool {
+    let mut pending = LogBuffer {
+        bytes: Vec::with_capacity(FLUSH_SIZE + 3),
+        first_byte: None,
+        remaining: LOG_LIMIT,
+        complete: true,
+    };
+    let mut bytes = [0; FLUSH_SIZE];
+    let mut final_reads = 0;
+    loop {
+        // A detached descendant may inherit the write end. After the direct
+        // child exits, drain the buffered data but never wait for that writer.
+        let final_drain = exited.load(Ordering::Acquire);
+        if final_drain && final_reads >= 2 * LOG_LIMIT / FLUSH_SIZE {
+            pending.complete = false;
+            break;
+        }
+        let limit = (FLUSH_SIZE.saturating_sub(pending.bytes.len())).clamp(1, bytes.len());
+        match reader.read(&mut bytes[..limit]) {
+            Ok(0) => break,
+            Ok(n) => {
+                final_reads += usize::from(final_drain);
+                if pending.complete && pending.remaining > 0 {
+                    pending.first_byte.get_or_insert_with(Instant::now);
+                    pending.bytes.extend_from_slice(&bytes[..n]);
+                } else {
+                    pending.complete = false;
+                    if final_drain {
+                        break;
+                    }
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
                 if final_drain {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(PIPE_POLL);
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => {
+                pending.complete = false;
+                break;
+            }
+        }
+        if pending.bytes.len() >= FLUSH_SIZE
+            || pending
+                .first_byte
+                .is_some_and(|start| start.elapsed() >= FLUSH_INTERVAL)
+        {
+            pending.flush(stream, &sender, false);
         }
     }
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    truncated |= text.len() > LOG_LIMIT;
-    text.truncate(text.floor_char_boundary(LOG_LIMIT.min(text.len())));
-    Ok(LogChunk {
-        sequence: 0,
-        stream,
-        text,
-        truncated,
-    })
+    pending.flush(stream, &sender, true);
+    if !pending.complete {
+        let _ = sender.try_send(LogChunk {
+            sequence: 0,
+            stream,
+            text: String::new(),
+            truncated: true,
+        });
+    }
+    pending.complete
 }
