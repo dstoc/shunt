@@ -18,6 +18,7 @@ mod owner_activation;
 mod owner_projects;
 mod qualified_activity;
 mod qualified_transition;
+mod run_logs;
 mod shared_runs;
 mod usage_export;
 
@@ -265,6 +266,7 @@ fn routes(app: App) -> Router {
         )
         .merge(usage_export::routes())
         .merge(shared_runs::routes())
+        .merge(run_logs::routes())
         .route(
             "/v1/issues/{id}/comments",
             get(comments::list)
