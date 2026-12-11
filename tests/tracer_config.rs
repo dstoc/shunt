@@ -2744,8 +2744,8 @@ async fn run_journal_show_reads_only_its_live_journal_in_one_request() {
             EXECUTION,
             "--request-id",
             RUN,
-            "--file",
-            "-",
+            "--body",
+            "a note",
         ],
         &[
             "journal",
@@ -2789,8 +2789,6 @@ async fn run_journal_append_posts_one_scoped_write() {
     const KEY: &str = "sk-shr-synthetic-journal";
     const RUN: &str = "a0a796bf-19d7-4275-bda4-603ba52abec6";
     const EXECUTION: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
-    let directory = tempfile::tempdir().unwrap();
-    std::fs::write(directory.path().join("entry.txt"), "a finding\n").unwrap();
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -2817,7 +2815,7 @@ async fn run_journal_append_posts_one_scoped_write() {
         );
         axum::serve(listener, app).await.unwrap();
     });
-    let run = || {
+    let run = |args: &[&str]| {
         let mut cmd = cli();
         cmd.env("SHUNT_API_KEY", KEY)
             .env("SHUNT_AGENT_RUN", RUN)
@@ -2825,41 +2823,78 @@ async fn run_journal_append_posts_one_scoped_write() {
             .env("SHUNT_SERVER", &origin)
             .env("SHUNT_PROJECT", "other/project")
             .env("SHUNT_INSTANCE", "other")
-            .current_dir(directory.path())
-            .args(["journal", "append", "--file", "entry.txt"]);
+            .args(["journal", "append"])
+            .args(args);
         cmd
     };
-    let output = bounded_output(run()).await;
-    assert!(!output.status.success() && output.stdout.is_empty());
-    let (method, path, bearer, body) = seen.try_recv().unwrap();
-    assert_eq!(method, Method::POST);
-    assert_eq!(path, format!("/v1/agents/{RUN}/journal"));
-    assert_eq!(bearer, format!("Bearer {KEY}"));
-    let id = body["request_id"].as_str().unwrap();
-    assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
-    assert_eq!(
-        body,
-        json!({"execution_id": EXECUTION, "request_id": id, "entry": "a finding\n"})
-    );
-    assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("request_id: {id}")));
-    assert!(seen.try_recv().is_err(), "unexpected additional request");
+    let stdin_file = |input: &[u8]| {
+        use std::io::{Seek, Write};
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(input).unwrap();
+        file.rewind().unwrap();
+        file
+    };
+    let entry = "  a finding: café\n\n";
+    let literal = run(&["--body", entry]);
+    let mut stdin = run(&["--body", "-", "--request-id", RUN]);
+    stdin.stdin(stdin_file(entry.as_bytes()));
+    for (cmd, explicit_id) in [(literal, None), (stdin, Some(RUN))] {
+        let output = bounded_output(cmd).await;
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let (method, path, bearer, body) = seen.try_recv().unwrap();
+        assert_eq!(method, Method::POST);
+        assert_eq!(path, format!("/v1/agents/{RUN}/journal"));
+        assert_eq!(bearer, format!("Bearer {KEY}"));
+        let id = body["request_id"].as_str().unwrap();
+        if let Some(supplied) = explicit_id {
+            assert_eq!(id, supplied);
+        } else {
+            assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
+        }
+        assert_eq!(
+            body,
+            json!({"execution_id": EXECUTION, "request_id": id, "entry": entry})
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("request_id: {id}")));
+        assert!(seen.try_recv().is_err(), "unexpected additional request");
+    }
 
     for selector in [
         ["--project", "other/project"],
         ["--instance", "other"],
         ["--state", EXECUTION],
     ] {
-        let output = bounded_output({
-            let mut cmd = run();
-            cmd.args(selector);
-            cmd
-        })
-        .await;
+        let mut cmd = run(&["--body", "-"]);
+        cmd.args(selector).stdin(stdin_file(&[0xff]));
+        let output = bounded_output(cmd).await;
         assert!(
             !output.status.success() && output.stdout.is_empty(),
             "{selector:?}"
         );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("does not accept"));
         assert!(seen.try_recv().is_err(), "{selector:?} reached the server");
+    }
+
+    let too_large = "é".repeat(4097);
+    let mut oversized_stdin = run(&["--body", "-"]);
+    oversized_stdin.stdin(stdin_file(too_large.as_bytes()));
+    let mut malformed = run(&["--body", "-"]);
+    malformed.stdin(stdin_file(&[0xff]));
+    for (cmd, expected) in [
+        (run(&["--body", &too_large]), "exceeds 8192 bytes"),
+        (oversized_stdin, "exceeds 8192 bytes"),
+        (malformed, "must be valid UTF-8"),
+        (
+            run(&["--file", "entry.txt"]),
+            "unexpected argument '--file'",
+        ),
+        (run(&[]), "required arguments"),
+    ] {
+        let output = bounded_output(cmd).await;
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(seen.try_recv().is_err());
     }
     server.abort();
 }
@@ -2925,7 +2960,7 @@ async fn scoped_journal_commands_use_exactly_one_project_state_request() {
             None,
         ),
         (
-            &["append", "--request-id", ID, "--file", file],
+            &["append", "--request-id", ID, "--body", "journal text"],
             Method::POST,
             &explicit,
             Some(json!({"request_id":ID,"entry":"journal text"})),
@@ -3077,8 +3112,8 @@ async fn integration_context_and_journal_use_one_instance_project_request() {
                 ID,
                 "--request-id",
                 ID,
-                "--file",
-                text,
+                "--body",
+                "fixture",
             ],
             Method::POST,
             journal.clone(),
@@ -5612,7 +5647,7 @@ fn every_cli_request_id_is_optional_and_reported_on_error() {
     const ID: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let mut ids = std::collections::HashSet::new();
     let commands: &[&[&str]] = &[
-        &["journal", "append", "--state", ID, "--file", "entry.txt"],
+        &["journal", "append", "--state", ID, "--body", "a note"],
         &[
             "journal",
             "rewrite",
@@ -5698,8 +5733,6 @@ async fn cli_journal_retries_with_id_from_unacknowledged_write() {
             });
         axum::serve(listener, app).await.unwrap();
     });
-    let entry = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(entry.path(), "one entry").unwrap();
     let state = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let write = || {
         let mut cmd = cli();
@@ -5712,9 +5745,9 @@ async fn cli_journal_retries_with_id_from_unacknowledged_write() {
                 "append",
                 "--state",
                 state,
-                "--file",
-            ])
-            .arg(entry.path());
+                "--body",
+                "one entry",
+            ]);
         cmd
     };
     let failed = bounded_output(write()).await;

@@ -69,18 +69,12 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
     let entry = "operator journal entry";
     let first_body = json!({"request_id":append_id,"entry":entry});
     let file = root.path().join("journal-entry.txt");
-    fs::write(&file, entry).unwrap();
     assert_eq!(named_journal(&instance, state, "show", &[])["version"], 0);
     let first = named_journal(
         &instance,
         state,
         "append",
-        &[
-            "--request-id",
-            &append_id.to_string(),
-            "--file",
-            file.to_str().unwrap(),
-        ],
+        &["--request-id", &append_id.to_string(), "--body", entry],
     );
     assert_eq!(first["version"], 1);
     assert_eq!(first["state_id"], state);
@@ -202,9 +196,10 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
                     "append",
                     "--request-id",
                     &agent_id.to_string(),
-                    "--file",
+                    "--body",
+                    "-",
                 ])
-                .arg(&agent_file),
+                .stdin(fs::File::open(&agent_file).unwrap()),
         )
     };
     let second = append_from_cli();
