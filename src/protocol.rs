@@ -13,6 +13,9 @@ pub const FIXED_CHOICE: crate::routing::ModelEffort<'static> = crate::routing::M
     effort: "fixed",
 };
 pub const LOG_LIMIT: usize = 64 * 1024;
+pub const LOG_CHUNK_COUNT_LIMIT: u32 = 4096;
+pub const RUN_LOG_STREAM_HEADER: &str = "x-shunt-run-log-stream";
+pub const RUN_LOG_STREAM_VERSION: &str = "1";
 pub const USAGE_LIMIT: usize = 16 * 1024;
 
 pub use shunt_api::config::{Policy, ReplacePolicy};
@@ -240,7 +243,7 @@ pub struct Start {
     pub execution_id: Uuid,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputStream {
     Stdout,
@@ -287,11 +290,20 @@ pub enum ProcessResult {
     },
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RunLogStatus {
+    Complete,
+    Truncated,
+}
+
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Finish {
     pub process: ProcessResult,
     pub usage: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_status: Option<RunLogStatus>,
 }
 
 #[derive(Serialize, Deserialize, ts_rs::TS)]

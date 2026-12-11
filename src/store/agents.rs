@@ -1382,7 +1382,7 @@ impl Store {
         chunk: LogChunk,
     ) -> Result<()> {
         self.agent_transaction(run, key, execution, |tx, id| {
-            if chunk.sequence == 0 || chunk.sequence > 128 || chunk.text.len() > LOG_LIMIT {
+            if chunk.sequence == 0 || chunk.sequence > LOG_CHUNK_COUNT_LIMIT || chunk.text.len() > LOG_LIMIT {
                 return Err(Error::Invalid("invalid log bounds"));
             }
             let encoded = serde_json::to_string(&chunk)?;
@@ -1407,6 +1407,14 @@ impl Store {
             )?;
             if chunk.sequence != next {
                 return Err(Error::Conflict("missing prior log chunk"));
+            }
+            let used: usize = tx.query_row(
+                "SELECT coalesce(sum(length(CAST(json_extract(chunk, '$.text') AS BLOB))),0) FROM run_logs WHERE run_id=?",
+                [id],
+                |row| row.get(0),
+            )?;
+            if used.saturating_add(chunk.text.len()) > 2 * LOG_LIMIT {
+                return Err(Error::Invalid("run log storage budget exceeded"));
             }
             tx.execute(
                 "INSERT INTO run_logs VALUES(?,?,?)",

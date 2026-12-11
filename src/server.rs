@@ -18,6 +18,7 @@ mod owner_activation;
 mod owner_projects;
 mod qualified_activity;
 mod qualified_transition;
+mod run_logs;
 mod shared_runs;
 mod usage_export;
 
@@ -265,6 +266,7 @@ fn routes(app: App) -> Router {
         )
         .merge(usage_export::routes())
         .merge(shared_runs::routes())
+        .merge(run_logs::routes())
         .route(
             "/v1/issues/{id}/comments",
             get(comments::list)
@@ -1673,11 +1675,14 @@ async fn launch(
     Path(id): Path<Uuid>,
     h: HeaderMap,
     Query(execution): Query<AgentExecution>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     let key = bearer(&h)?;
-    Ok(Json(
-        app.db(move |db| Ok(json!(db.agent_inputs(id, &key, execution.execution_id)?)))
-            .await?,
+    let body = app
+        .db(move |db| Ok(json!(db.agent_inputs(id, &key, execution.execution_id)?)))
+        .await?;
+    Ok((
+        [(RUN_LOG_STREAM_HEADER, RUN_LOG_STREAM_VERSION)],
+        Json(body),
     ))
 }
 async fn log(

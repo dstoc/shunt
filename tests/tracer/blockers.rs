@@ -238,6 +238,7 @@ fn owner_issue_detail_keeps_issue_bound_attempts_and_raw_usage() {
     let finish = Finish {
         process: process(),
         usage: Some(raw.clone()),
+        log_status: None,
     };
     let receipt = Receipt {
         run_id: latest,

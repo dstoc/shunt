@@ -102,6 +102,8 @@ mod routed_pr_evidence;
 mod routing_pairs;
 #[path = "tracer/run_issue_watch.rs"]
 mod run_issue_watch;
+#[path = "tracer/run_logs.rs"]
+mod run_logs;
 #[path = "tracer/runner_activity.rs"]
 mod runner_activity;
 #[path = "tracer/runner_multiple.rs"]
@@ -1398,8 +1400,12 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
         assert_eq!(view["settlement"]["process"]["code"], 0);
         let logs = view["logs"].as_array().unwrap();
         assert_eq!(logs.len(), 2);
-        assert_eq!(logs[0]["text"], "outage-marker\n");
-        assert_eq!(logs[1]["text"], "error-marker\n");
+        for (stream, text) in [("stdout", "outage-marker\n"), ("stderr", "error-marker\n")] {
+            assert!(
+                logs.iter()
+                    .any(|chunk| chunk["stream"] == stream && chunk["text"] == text)
+            );
+        }
     }
     let dirs = fs::read_to_string(invocations).unwrap();
     let dirs: Vec<_> = dirs.lines().collect();

@@ -25,6 +25,7 @@ mod owner_journal;
 mod project_pause;
 mod recovery;
 mod restore;
+mod run_logs;
 mod runner_config;
 mod runner_pickup;
 mod runner_registration;
@@ -89,6 +90,11 @@ enum Command {
     Agent {
         #[command(subcommand)]
         command: agent_cli::Command,
+    },
+    /// Read execution logs.
+    Run {
+        #[command(subcommand)]
+        command: run_logs::Command,
     },
     /// Show client settings.
     Config,
@@ -601,6 +607,7 @@ fn command_instance(
         Command::Agent {
             command: agent_cli::Command::List(_) | agent_cli::Command::History { .. },
         } => "agent list/history",
+        Command::Run { .. } => "run logs",
         Command::Member {
             command: member_enrollment::Command::List,
         } => "member list",
@@ -838,6 +845,9 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
             print_json(&bytes)
         }
         Command::Agent { command } => command.run(server()?, cli.project.as_deref()),
+        Command::Run { command } => {
+            command.run(server()?, cli.json || cli.output == Some(Output::Json))
+        }
         Command::Usage { command } => command.run(server()?, cli.project.as_deref()),
         Command::Integration { command } => command.run(server()?),
         Command::Member {

@@ -1237,6 +1237,7 @@ mod tests {
                     checkouts: vec![],
                 },
                 usage: None,
+                log_status: None,
             },
         )?;
         assert_eq!(json!(store.agent_history(USER, run)?)["stop_pending"], true);

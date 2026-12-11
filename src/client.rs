@@ -67,11 +67,15 @@ pub struct Api {
 
 impl Api {
     pub fn new(endpoint: &str) -> Result<Self> {
+        Self::with_io_timeout(endpoint, None)
+    }
+
+    pub(crate) fn with_io_timeout(endpoint: &str, timeout: Option<Duration>) -> Result<Self> {
         let endpoint = canonical_origin(endpoint)?;
         Ok(Self {
             client: Client::builder()
                 .redirect(Policy::none())
-                .timeout(None)
+                .timeout(timeout)
                 .connect_timeout(Duration::from_secs(3))
                 .build()?,
             endpoint,
@@ -295,6 +299,15 @@ pub fn until_acknowledged(request: RequestBuilder) -> Result<Vec<u8>> {
     send(request, None, None, rejected)
 }
 
+pub(crate) fn until_acknowledged_run_launch(request: RequestBuilder) -> Result<(Vec<u8>, bool)> {
+    send_with_metadata(request, None, None, rejected, |response| {
+        response
+            .headers()
+            .get(RUN_LOG_STREAM_HEADER)
+            .is_some_and(|value| value.as_bytes() == RUN_LOG_STREAM_VERSION.as_bytes())
+    })
+}
+
 fn rejected(response: Response) -> anyhow::Error {
     anyhow::anyhow!(
         "Shunt request rejected (HTTP {})",
@@ -308,6 +321,16 @@ fn send(
     max_bytes: Option<u64>,
     rejection: impl FnOnce(Response) -> anyhow::Error,
 ) -> Result<Vec<u8>> {
+    send_with_metadata(request, limit, max_bytes, rejection, |_| ()).map(|(body, ())| body)
+}
+
+fn send_with_metadata<T>(
+    request: RequestBuilder,
+    limit: Option<usize>,
+    max_bytes: Option<u64>,
+    rejection: impl FnOnce(Response) -> anyhow::Error,
+    metadata: impl Fn(&Response) -> T,
+) -> Result<(Vec<u8>, T)> {
     let mut delay = Duration::from_millis(100);
     let request = request.timeout(Duration::from_secs(10));
     for attempt in 1.. {
@@ -317,6 +340,7 @@ fn send(
             .send();
         match response {
             Ok(response) if response.status().is_success() => {
+                let information = metadata(&response);
                 if let Some(max_bytes) = max_bytes {
                     let mut body = Vec::new();
                     if response
@@ -328,10 +352,10 @@ fn send(
                             body.len() as u64 <= max_bytes,
                             "Shunt response exceeds {max_bytes} bytes"
                         );
-                        return Ok(body);
+                        return Ok((body, information));
                     }
                 } else if let Ok(body) = response.bytes() {
-                    return Ok(body.to_vec());
+                    return Ok((body.to_vec(), information));
                 }
             }
             Ok(response) => {

@@ -414,6 +414,7 @@ fn sibling_persisted_evidence_guards_backup_and_startup() -> anyhow::Result<()> 
                     .collect(),
             },
             usage: None,
+            log_status: None,
         },
     )?;
     verify_persisted_runs(&store.db)?;
@@ -1797,6 +1798,7 @@ fn finish_report() -> Finish {
             checkouts: vec![],
         },
         usage: Some(json!({"input_tokens": 15})),
+        log_status: None,
     }
 }
 
