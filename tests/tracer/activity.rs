@@ -362,10 +362,13 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
         .output()
         .unwrap();
     assert!(one_shot.status.success(), "{one_shot:?}");
+    let mut result: Value = serde_json::from_slice(&one_shot.stdout).unwrap();
     assert_eq!(
-        serde_json::from_slice::<Value>(&one_shot.stdout).unwrap(),
-        json!({"issues": snapshot["issues"]})
+        result["issues"][0].as_object_mut().unwrap().remove("title"),
+        Some(json!("ops issue one"))
     );
+    // The live watch still exposes only routing metadata.
+    assert_eq!(result, json!({"issues": snapshot["issues"]}));
     let before = snapshot["through"].as_str().unwrap().to_owned();
     drop(queue);
 

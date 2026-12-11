@@ -141,9 +141,12 @@ fn verified_stop_releases_capacity_after_interruption() {
         r#"
         if test ! -e "$1"; then
             queue=$("$SHUNT_AGENT_CLI" issue queue | jq -ce 'select(length == 2)')
-            for pending in $(printf '%s' "$queue" | jq -c '.[]'); do
+            candidates=$(printf '%s' "$queue" | jq -ce '.[]')
+            while IFS= read -r pending; do
                 "$SHUNT_AGENT_CLI" issue claim --candidate "$pending" >/dev/null
-            done
+            done <<EOF
+$candidates
+EOF
             printf '%s' '{"input_tokens":81}' > "$SHUNT_USAGE_FILE"
             printf '%s
 ' "$SHUNT_USAGE_FILE" > "$2"
@@ -536,11 +539,15 @@ destination := {"kind":"agent","pairs":[{"model":"fixture-a","effort":"high"},{"
         # The siblings may observe the same initial queue. A lost claim race
         # only discards that candidate, not the process or its slot.
         while :; do
-            for candidate in $("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[]'); do
-                if "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null 2>&1; then
+            candidates=$("$SHUNT_AGENT_CLI" issue queue | jq -c '.[]')
+            while IFS= read -r candidate; do
+                if test -n "$candidate" &&
+                    "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null 2>&1; then
                     break 2
                 fi
-            done
+            done <<EOF
+$candidates
+EOF
             sleep 0.02
         done
         issue=$(printf '%s' "$candidate" | jq -er .issue)

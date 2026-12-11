@@ -520,9 +520,12 @@ fn harness_exit_settles_three_live_claims_once() {
         cat >/dev/null
         queue=$("$SHUNT_AGENT_CLI" issue queue)
         test "$(printf '%s' "$queue" | jq 'length')" = 3
-        for candidate in $(printf '%s' "$queue" | jq -c '.[]'); do
+        candidates=$(printf '%s' "$queue" | jq -ce '.[]')
+        while IFS= read -r candidate; do
             "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
-        done
+        done <<EOF
+$candidates
+EOF
         touch "$1"
         for attempt in $(seq 1 200); do
             if test -f "$2"; then exit 7; fi
@@ -634,9 +637,12 @@ fn repeated_executor_stalls_park_only_outstanding_claims_and_resume_one_issue() 
             cat >/dev/null
             queue=$("$SHUNT_AGENT_CLI" issue queue)
             test "$(printf '%s' "$queue" | jq 'length')" = "$3"
-            for candidate in $(printf '%s' "$queue" | jq -c '.[]'); do
+            candidates=$(printf '%s' "$queue" | jq -ce '.[]')
+            while IFS= read -r candidate; do
                 "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
-            done
+            done <<EOF
+$candidates
+EOF
             printf '%s' "$queue" > "$1.tmp"
             mv "$1.tmp" "$1"
             for attempt in $(seq 1 200); do
