@@ -25,6 +25,7 @@ struct Scope {
     actor: String,
     project: String,
     issue: Option<Uuid>,
+    queue_titles: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -124,18 +125,27 @@ async fn subscribe(
         let key = key.clone();
         app.db(move |db| db.integration_actor_name(&key)).await?
     };
-    let scope = Arc::new(Scope {
-        key,
-        actor,
-        project,
-        issue: None,
-    });
     if query.is_some_and(|query| !query.is_empty()) {
         return Err(ApiError::Domain(Error::Invalid(
             "qualified activity does not accept query parameters",
         )));
     }
+    let queue_titles = headers
+        .get(shunt_api::routed::QUEUE_TITLES_HEADER)
+        .is_some_and(|value| value == "true");
     let resume = resume_header(&headers)?;
+    if queue_titles && resume.is_some() {
+        return Err(ApiError::Domain(Error::Invalid(
+            "titled queue snapshots do not support resume",
+        )));
+    }
+    let scope = Arc::new(Scope {
+        key,
+        actor,
+        project,
+        issue: None,
+        queue_titles,
+    });
     let Ok(permit) = slots.try_acquire_owned() else {
         return Ok((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -171,6 +181,7 @@ pub(super) async fn subscribe_issue(
                 actor,
                 project,
                 issue: Some(issue),
+                queue_titles: false,
             })
         })
         .await?;
@@ -197,13 +208,15 @@ async fn subscribe_scoped(
                     actor,
                     project,
                     issue,
+                    queue_titles,
                 } = initial_scope.as_ref();
                 let (position, frame) = if let Some(id) = issue {
                     let (position, issue) =
                         db.qualified_actor_issue_snapshot(key, actor, project, *id)?;
                     (position, Frame::IssueSnapshot { issue })
                 } else {
-                    let snapshot = db.qualified_actor_snapshot(key, actor, project)?;
+                    let snapshot =
+                        db.qualified_actor_snapshot(key, actor, project, *queue_titles)?;
                     (
                         snapshot.position,
                         Frame::Snapshot {
@@ -228,6 +241,9 @@ async fn subscribe_scoped(
                 return;
             }
             yield event;
+            if scope.queue_titles {
+                return;
+            }
         }
         loop {
             let poll_scope = Arc::clone(&scope);

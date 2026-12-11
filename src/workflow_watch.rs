@@ -265,6 +265,7 @@ pub(crate) fn integration_queue(api: &Api, key: &str, selected: Option<&str>) ->
     let path = integration_queue_path(selected)?;
     let mut response = stream_response(
         api.get(&path, key)
+            .header(shunt_api::routed::QUEUE_TITLES_HEADER, "true")
             .timeout(std::time::Duration::from_secs(10)),
     )?;
     let mut reader = shunt_api::sse::Reader::new();

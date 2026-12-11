@@ -104,10 +104,11 @@ def denied_inspection(issue, **env):
 signal("agent-run", json.dumps([os.environ["SHUNT_AGENT_RUN"], launch["activity_cutoff"]]))
 wait("select")
 queue = agent("queue")
-assert len(queue) == 2 and all(set(c) == {"issue", "number", "version"} for c in queue)
+assert len(queue) == 2 and all(set(c) == {"issue", "number", "version", "title"} for c in queue)
+assert [c["title"] for c in queue] == ["first candidate", "second candidate"]
 queue_help = subprocess.check_output([os.environ["SHUNT_AGENT_CLI"], "issue", "queue", "--help"], text=True, timeout=5)
 assert "type IssueQueue = Array<Candidate>;" in queue_help
-assert all(f"\n  {field}:" in queue_help for field in queue[0])
+assert all(f"\n  {field}:" in queue_help or f"\n  {field}?:" in queue_help for field in queue[0])
 c = queue[1]
 signal("candidate-read", c["issue"])
 wait("rerouted")
@@ -127,7 +128,7 @@ claim = agent(*args)
 assert claim == agent(*args)
 denied_claim("claim", "--candidate", json.dumps(queue[0]), "--request-id", request)
 help_text = subprocess.check_output([os.environ["SHUNT_AGENT_CLI"], "issue", "claim", "--help"], text=True, timeout=5)
-assert all(f"{field}:" in help_text for field in c)
+assert all(f"{field}:" in help_text or f"{field}?:" in help_text for field in c)
 assert isinstance(claim, str) and "type ClaimId = string;" in help_text
 before = agent("actions", c["issue"])
 assert "route_decision" not in before

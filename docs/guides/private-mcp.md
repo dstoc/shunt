@@ -37,7 +37,7 @@ not stdout.
 | `show_issue` | `read-issues` in the named project. Identify the issue by number (as a string) or UUID. |
 | `list_projects`, `show_project` | Require `read-projects`. Continue listing with `next_after`. |
 | `list_issue_comments`, `list_comment_revisions` | Require `read-issues`. Use a comment's `issue_version` as `comment_version` when reading revisions, and pass `next_after` to resume either listing. |
-| `list_routed_issues` | Requires a project grant. Returns one complete snapshot of this integration's current queue, without a live watch or resume token. Oversized and incomplete snapshots fail. |
+| `list_routed_issues` | Requires a project grant. Returns one complete snapshot of this integration's current queue, with issue titles and without a live watch or resume token. Oversized and incomplete snapshots fail. |
 | `list_routed_issue_actions` | Requires a project grant and current routing. Shows permitted action IDs, versions, gates, and any exact pull request evidence exposed by the current action view. |
 | `take_routed_issue_action` | Uses the same grant and routing checks. Pass the observed issue version, workflow revision, action ID, and evidence version IDs required by that action. |
 | `list_runs`, `show_run` | Require `read-runs` in the named project. List up to 32 runs per page or show one run and up to 32 claim outcomes. |

@@ -3179,10 +3179,16 @@ async fn integration_queue_returns_one_complete_snapshot_without_following() {
             async move {
                 assert_eq!(headers["authorization"], "Bearer sk-she-fixture");
                 assert_eq!(headers["accept"], "text/event-stream");
+                assert_eq!(headers[shunt_api::routed::QUEUE_TITLES_HEADER], "true");
                 assert!(!headers.contains_key("last-event-id"));
                 let text = match uri.path() {
                     "/instances/work/v1/projects/empty/activity" => {
                         "id: unused\ndata: {\"type\":\"snapshot\",\"issues\":[]}\n\n"
+                    }
+                    "/instances/work/v1/projects/routed/activity" => {
+                        r#"data: {"type":"snapshot","issues":[{"issue_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","title":"Route this issue","workflow_revision":1,"workflow_state":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","state_entry_version":1,"version":1}]}
+
+"#
                     }
                     "/instances/work/v1/projects/partial/activity" => {
                         "data: {\"type\":\"snapshot\",\"issues\":[]}\n"
@@ -3216,7 +3222,7 @@ async fn integration_queue_returns_one_complete_snapshot_without_following() {
         }
         cmd
     };
-    for name in ["empty", "partial", "wrong"] {
+    for name in ["empty", "routed", "partial", "wrong"] {
         let output = bounded_output(run(
             "sk-she-fixture",
             Some(&format!("work/{name}")),
@@ -3225,6 +3231,13 @@ async fn integration_queue_returns_one_complete_snapshot_without_following() {
         .await;
         if name == "empty" {
             assert_eq!(parse_report(output), json!({"issues":[]}));
+        } else if name == "routed" {
+            let out = parse_report(output);
+            assert_eq!(out["issues"][0]["title"], "Route this issue");
+            assert_eq!(
+                out["issues"][0]["issue_id"],
+                "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+            );
         } else {
             assert!(
                 !output.status.success() && output.stdout.is_empty(),

@@ -97,6 +97,9 @@ mod tests {
                 socket.read_exact(&mut byte).unwrap();
                 request.push(byte[0]);
             }
+            let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+            assert!(request.starts_with("get /instances/work/v1/projects/ops/activity "));
+            assert!(request.contains("\r\nx-shunt-queue-titles: true\r\n"));
             let frame = "data: {\"type\":\"snapshot\",\"issues\":[]}\n\n";
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{frame}\r\n", frame.len()).unwrap();
             let mut byte = [0; 1];
