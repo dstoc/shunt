@@ -193,6 +193,10 @@ pub(super) fn assert_current(db: &Connection, principal: Principal) -> Result<()
 }
 
 impl Store {
+    pub(crate) fn check_integration_key(&self, key: &str) -> Result<()> {
+        authorize(&self.db, &self.keys, Proof::Bearer(key)).map(|_| ())
+    }
+
     #[cfg(test)]
     pub(crate) fn check_integration_subscription(&self, principal: Principal) -> Result<()> {
         authorize(&self.db, &self.keys, Proof::Established(principal)).map(|_| ())

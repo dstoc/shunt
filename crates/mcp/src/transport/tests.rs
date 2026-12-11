@@ -559,3 +559,81 @@ async fn optional_request_ids_are_recoverable_from_write_errors() {
     );
     task.abort();
 }
+
+#[tokio::test]
+async fn server_info_uses_one_authenticated_request_and_handles_older_upstreams() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&hits);
+    let upstream = Router::new().fallback(move |req: Request<Body>| {
+        let observed = Arc::clone(&observed);
+        async move {
+            assert_eq!(req.method(), "GET");
+            assert_eq!(req.uri(), "/instances/work/v1/integration/server-info");
+            assert_eq!(req.headers()["authorization"], "Bearer sk-she-for-test");
+            match observed.fetch_add(1, Ordering::SeqCst) {
+                0 => (
+                    StatusCode::OK,
+                    Json(json!({"version":"9.8.7","extra":"private"})),
+                ),
+                1 => (StatusCode::NOT_FOUND, Json(json!({}))),
+                2 => (StatusCode::FORBIDDEN, Json(json!({"secret":"private"}))),
+                _ => (StatusCode::OK, Json(json!({"version":"9.8.7 invalid"}))),
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let api = Api::new(
+        &format!("http://{address}"),
+        "work",
+        "sk-she-for-test".into(),
+    )
+    .unwrap();
+    let events = Events::open(
+        &temp.path().join("events.sqlite"),
+        "https://callback.example",
+        api.clone(),
+    )
+    .unwrap();
+    let authority = "127.0.0.1:8432";
+    let app = router(authority.parse().unwrap(), api, Arc::new(events));
+    let run = |arguments: Value| {
+        frame(
+            &app,
+            "tools/call",
+            json!({"name":"server_info","arguments":arguments}),
+            true,
+            authority,
+            None,
+        )
+    };
+    for args in [json!({"instance":"elsewhere"}), json!([])] {
+        let (_, malformed) = run(args).await;
+        assert_eq!(malformed["result"]["isError"], true);
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    for (index, version) in [json!("9.8.7"), Value::Null].into_iter().enumerate() {
+        let (_, actual) = run(json!({})).await;
+        assert_eq!(actual["result"]["isError"], false, "{actual}");
+        assert_eq!(
+            actual["result"]["structuredContent"],
+            json!({"adapter_version":env!("CARGO_PKG_VERSION"), "server_version":version})
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), index + 1);
+    }
+    for (count, error) in [
+        (3, "Shunt rejected the request (HTTP 403)"),
+        (4, "invalid Shunt version response"),
+    ] {
+        let (_, actual) = run(json!({})).await;
+        assert_eq!(actual["result"]["isError"], true);
+        assert_eq!(actual["result"]["content"][0]["text"], error);
+        assert_eq!(hits.load(Ordering::SeqCst), count);
+    }
+    task.abort();
+}

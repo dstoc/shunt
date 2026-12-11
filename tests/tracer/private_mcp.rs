@@ -17,6 +17,7 @@ use super::activity::queue_definition;
 use super::deployment::{NamedInstance, success};
 use super::integration_key::register_actor_with;
 use super::*;
+use reqwest::StatusCode;
 use std::os::unix::{ffi::OsStringExt, fs::PermissionsExt};
 
 fn grant(instance: &NamedInstance, capabilities: &[&str]) {
@@ -165,6 +166,36 @@ fn mcp_entry_point_uses_current_integration_reads_and_routed_comments() {
             .iter()
             .any(|t| t["name"] == "list_routed_issues")
     );
+    let version_tool = catalog["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "server_info")
+        .unwrap();
+    assert_eq!(version_tool["annotations"]["readOnlyHint"], true);
+    let diagnostic = call(&url, "server_info", json!({}));
+    assert_eq!(diagnostic["isError"], false, "{diagnostic}");
+    assert_eq!(
+        diagnostic["structuredContent"],
+        json!({
+            "adapter_version":init["result"]["serverInfo"]["version"],
+            "server_version":env!("CARGO_PKG_VERSION")
+        })
+    );
+    let info_path = format!("{}/v1/integration/server-info", instance.url);
+    for (credential, expected) in [
+        (None, StatusCode::FORBIDDEN),
+        (Some("sk-she-invalid"), StatusCode::FORBIDDEN),
+        (Some(instance.owner.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        let request = http().get(&info_path);
+        let request = if let Some(credential) = credential {
+            request.bearer_auth(credential)
+        } else {
+            request
+        };
+        assert_eq!(request.send().unwrap().status(), expected);
+    }
     let catalog = rpc(&url, 2, "events/list", json!({}));
     let events = catalog["result"]["events"].as_array().unwrap();
     assert!(events.iter().any(|event| event["name"] == "shunt.test"));

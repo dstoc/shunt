@@ -32,6 +32,7 @@ not stdout.
 
 | Tool | Required authority |
 | --- | --- |
+| `server_info` | Valid integration key; no grant required. Reports `adapter_version` and `server_version`. An upstream with no version endpoint returns `null` for `server_version`. |
 | `list_issues` | `read-issues` in the named project. Optional limit and cursor paginate results. |
 | `show_issue` | `read-issues` in the named project. Identify the issue by number (as a string) or UUID. |
 | `list_projects`, `show_project` | Require `read-projects`. Continue listing with `next_after`. |
