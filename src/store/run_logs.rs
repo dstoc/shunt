@@ -40,7 +40,20 @@ impl Store {
         after: u32,
         until: Option<u32>,
     ) -> Result<(LogHead, Vec<LogChunk>)> {
-        let head = self.run_log_head(key, run)?;
+        let mut head = self.run_log_head(key, run)?;
+        // Legacy finishes lack log_status. Check the whole bounded run only
+        // on the terminal page, including chunks before the reader's cursor.
+        if head.status == LogStatus::Unknown
+            && after == head.last
+            && self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM run_logs
+                 WHERE run_id=? AND json_extract(chunk,'$.truncated')=1)",
+                [run.to_string()],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            head.status = LogStatus::Truncated;
+        }
         let upper = until.unwrap_or(head.last);
         let mut stmt = self.db.prepare(
             "SELECT chunk FROM run_logs WHERE run_id=? AND sequence>? AND sequence<=?

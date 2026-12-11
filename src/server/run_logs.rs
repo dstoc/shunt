@@ -64,7 +64,13 @@ async fn logs(
                 if after != until.unwrap_or(head.last) {
                     Err(io::Error::other("discontinuous run log"))?;
                 }
-                let status = if filter.follow { head.status } else { initial.status };
+                // A snapshot opened while active stays active even if the run
+                // settled while streaming. Otherwise use the final page's evidence.
+                let status = if !filter.follow && initial.status == LogStatus::Active {
+                    LogStatus::Active
+                } else {
+                    head.status
+                };
                 yield as_line(Frame::End { sequence: after, status })?;
                 return;
             } else {

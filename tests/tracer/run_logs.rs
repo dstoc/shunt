@@ -3,6 +3,15 @@ use super::*;
 
 #[test]
 fn owner_follows_unclaimed_run_logs_and_resumes_by_sequence() {
+    legacy_log_resume(false, "unknown");
+}
+
+#[test]
+fn resumed_legacy_log_preserves_truncation_before_the_checkpoint() {
+    legacy_log_resume(true, "truncated");
+}
+
+fn legacy_log_resume(truncated: bool, expected_status: &str) {
     let root = TempDir::new().unwrap();
     let (_server, instance) = NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
@@ -74,7 +83,7 @@ fn owner_follows_unclaimed_run_logs_and_resumes_by_sequence() {
     upload(
         "logs",
         json!({"execution_id":execution,"report":{
-            "sequence":1,"stream":"stdout","text":"first line\n","truncated":false
+            "sequence":1,"stream":"stdout","text":"first line\n","truncated":truncated
         }}),
     );
     let live: Value = serde_json::from_str(&rx.recv_timeout(WAIT).unwrap()).unwrap();
@@ -82,6 +91,10 @@ fn owner_follows_unclaimed_run_logs_and_resumes_by_sequence() {
     assert_eq!(live["chunk"]["sequence"], 1);
     assert!(follower.0.try_wait().unwrap().is_none());
     drop(follower);
+    assert_eq!(
+        success(&mut cli(&["--after", "1", "--json"])),
+        json!({"type":"end","sequence":1,"status":"active"})
+    );
     upload(
         "logs",
         json!({"execution_id":execution,"report":{
@@ -109,14 +122,14 @@ fn owner_follows_unclaimed_run_logs_and_resumes_by_sequence() {
     assert_eq!(frames[0]["chunk"]["stream"], "stderr");
     assert_eq!(
         frames[1],
-        json!({"type":"end","sequence":2,"status":"unknown"})
+        json!({"type":"end","sequence":2,"status":expected_status})
     );
 
     let raw = cli(&[]).output().unwrap();
     assert!(raw.status.success(), "{:?}", raw);
     assert_eq!(raw.stdout, b"first line\n");
     assert!(raw.stderr.starts_with(b"second line\n"));
-    assert!(String::from_utf8_lossy(&raw.stderr).contains("unknown"));
+    assert!(String::from_utf8_lossy(&raw.stderr).contains(expected_status));
     assert!(!cli(&["--after", "3"]).output().unwrap().status.success());
 }
 
