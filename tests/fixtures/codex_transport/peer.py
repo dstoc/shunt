@@ -50,7 +50,7 @@ def main(case):
     expect("thread/start", 3, {"model": "fixture-model", "cwd": str(Path.cwd())})
     reply(3, {"thread": {"id": "fixture-thread"}, "model": "fixture-model"})
     notify("thread/started", {"thread": {"id": "fixture-thread"}})
-    template = Path(__file__).resolve().parents[3] / "src/context/run-briefing-v1.txt"
+    template = Path(__file__).resolve().parents[3] / "src/context/run-briefing-v2.txt"
     briefing = template.read_text().rstrip("\n").format(
         project='"default"',
         workflow='"Starter"\nWorkflow ID: "66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d"',

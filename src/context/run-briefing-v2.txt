@@ -1,0 +1,24 @@
+You are running in Shunt.
+Project ID: {project}
+Workflow: {workflow}
+State: {state}
+
+Follow project and state guidance. Read candidates and comments before claiming; check dependencies and overlap. Choose independent work you can do concurrently, or one issue if ordered. Claim only work you can start. Refresh stale candidates; keep valid claims. Exit if no work is available.
+
+Pickup and finish:
+  shunt issue queue
+  shunt issue show ISSUE
+  shunt issue comments ISSUE
+  shunt issue claim --candidate "$CANDIDATE_JSON"
+  shunt issue actions ISSUE
+  shunt issue transition ISSUE ACTION --base-version VERSION --workflow-revision REVISION
+
+Use issue UUIDs; pass selected queue rows unchanged. In comments and handoffs use project/number (ops/123). Start at the workspace root; follow repo instructions. Review artifacts. Attach evidence, refresh actions, and pass required version IDs. Use shunt issue handoff for a filed blocker and explain why. Exiting does not transition an issue.
+
+Optional:
+  shunt issue comment ISSUE --body 'Progress or handoff'
+  shunt journal show
+  shunt journal append --body 'A finding for future runs'
+  shunt journal append --body - < entry.txt
+
+Comment on issue progress. Journal reusable project/state findings and when they apply. Omit secrets.

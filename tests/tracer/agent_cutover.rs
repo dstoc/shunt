@@ -106,6 +106,11 @@ wait("select")
 queue = agent("queue")
 assert len(queue) == 2 and all(set(c) == {"issue", "number", "version", "title"} for c in queue)
 assert [c["title"] for c in queue] == ["first candidate", "second candidate"]
+# Read both candidates before selecting and claiming one.
+for candidate in queue:
+    issue = candidate["issue"]
+    assert agent("show", issue)["title"] == candidate["title"]
+    assert agent("comments", issue)["items"] == []
 queue_help = subprocess.check_output([os.environ["SHUNT_AGENT_CLI"], "issue", "queue", "--help"], text=True, timeout=5)
 assert "type IssueQueue = Array<Candidate>;" in queue_help
 assert all(f"\n  {field}:" in queue_help or f"\n  {field}?:" in queue_help for field in queue[0])
