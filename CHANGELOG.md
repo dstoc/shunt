@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.9](https://github.com/dstoc/shunt/compare/v0.4.8...v0.4.9) (2026-12-11)
+
+
+### Features
+
+* **artifacts:** let admitted runs read evidence in their project ([997ca7b](https://github.com/dstoc/shunt/commit/997ca7bc0486c387e143692ca6f5217ff7884df3))
+* **cli:** show project-local blockers to admitted runs before claim ([#383](https://github.com/dstoc/shunt/issues/383)) ([4206a48](https://github.com/dstoc/shunt/commit/4206a485330c02bc4cd9536fad6eb5a8ef31dc18))
+* **runner:** stream harness logs to the CLI ([405f201](https://github.com/dstoc/shunt/commit/405f20112781a442ff364cc2ad6e41b9328f46de))
+
 ## [0.4.8](https://github.com/dstoc/shunt/compare/v0.4.7...v0.4.8) (2026-12-11)
 
 
