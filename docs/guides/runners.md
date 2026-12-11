@@ -165,7 +165,11 @@ proxy and bypass variables. Set `NO_PROXY` for Shunt origins that should use a d
 connection; if the proxy inspects TLS, install its CA in the executor and harness
 environment's trusted roots.
 
-Shunt collects stdout and stderr as run logs. Printing a status or exiting
+Shunt uploads harness stdout and stderr as the run executes, flushing short
+bursts on a timer instead of waiting for a full batch. If the connection
+stalls or the run exceeds its log budget, log output can be truncated without
+blocking the harness. See [Run logs](runner-activity.md#read-and-follow-run-logs)
+to read or follow output. Printing a status or exiting
 successfully doesn't transition an issue: use the run credential to claim
 work and take an action through Shunt. A command can optionally write a usage
 report to the path in `SHUNT_USAGE_FILE`. A model CLI belongs behind your

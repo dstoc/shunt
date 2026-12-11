@@ -88,11 +88,15 @@ fn inherited_writers_do_not_hold_the_executor_after_command_exit() {
     assert_eq!(next_run["claims"][0]["issue_id"], next["issue_id"]);
     assert_eq!(first_run["stop_pending"], false);
     assert_eq!(first_run["settlement"]["process"]["code"], 7);
-    let logs = &first_run["logs"];
-    assert_eq!(logs[0]["stream"], "stdout");
-    assert_eq!(logs[0]["text"], "captured-stdout\n");
-    assert_eq!(logs[1]["stream"], "stderr");
-    let stderr = logs[1]["text"].as_str().unwrap();
+    let logs = first_run["logs"].as_array().unwrap();
+    let text = |stream: &str| {
+        logs.iter()
+            .filter(|chunk| chunk["stream"] == stream)
+            .map(|chunk| chunk["text"].as_str().unwrap())
+            .collect::<String>()
+    };
+    assert_eq!(text("stdout"), "captured-stdout\n");
+    let stderr = text("stderr");
     assert_eq!(stderr.len(), shunt::protocol::LOG_LIMIT);
     assert!(
         stderr
@@ -101,8 +105,15 @@ fn inherited_writers_do_not_hold_the_executor_after_command_exit() {
             .bytes()
             .all(|b| b == b'x')
     );
-    assert_eq!(logs[0]["truncated"], false);
-    assert_eq!(logs[1]["truncated"], true);
+    assert!(
+        !logs
+            .iter()
+            .any(|chunk| chunk["stream"] == "stdout" && chunk["truncated"] == true)
+    );
+    assert!(
+        logs.iter()
+            .any(|chunk| chunk["stream"] == "stderr" && chunk["truncated"] == true)
+    );
     assert_eq!(next_run["settlement"]["process"]["code"], 0);
     assert_eq!(next_run["logs"][0]["text"], "reaped\n");
     assert!(sibling.0.try_wait().unwrap().is_none());
@@ -234,5 +245,117 @@ with urllib.request.urlopen(request, timeout=5) as response:
     assert_eq!(
         run["logs"][0]["text"],
         format!("{}  -\n", hex::encode(digest))
+    );
+}
+
+#[test]
+fn sparse_log_upload_does_not_wait_for_harness_exit_or_split_unicode() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    instance.issue(&["create", "--title", "check capture while still running"]);
+    let (availability, assignment) = instance.launch_default_agent();
+    let run = assignment["run_id"].as_str().unwrap();
+    let gate = root.path().join("release");
+    let mut executor = super::blockers::run_executor(
+        &instance.origin,
+        &assignment,
+        r#"printf 'first\n\360\237'
+           while ! test -f "$1"; do sleep 0.01; done
+           printf '\230\200\n'
+           printf 'final\n' >&2"#,
+        &[&gate],
+    );
+    wait_until_named("a short log batch before harness exit", || {
+        let history = instance.history(run);
+        assert!(history["settlement"].is_null());
+        history["logs"][0]["text"] == "first\n"
+    });
+    assert!(executor.0.try_wait().unwrap().is_none());
+    fs::write(&gate, "").unwrap();
+    wait_until_named("executor acknowledgement", || {
+        executor
+            .0
+            .try_wait()
+            .unwrap()
+            .is_some_and(|status| status.success())
+    });
+    let history = instance.history(run);
+    let logs = history["logs"].as_array().unwrap();
+    let log_text = |stream: &str| {
+        logs.iter()
+            .filter(|chunk| chunk["stream"] == stream)
+            .map(|chunk| chunk["text"].as_str().unwrap())
+            .collect::<String>()
+    };
+    assert_eq!(log_text("stdout"), "first\n😀\n");
+    assert_eq!(log_text("stderr"), "final\n");
+    assert_eq!(history["settlement"]["process"]["code"], 0);
+    drop(availability);
+    drop(server);
+    let db = Connection::open(instance.database()).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT json_extract(finish, '$.log_status') FROM runs WHERE id=?",
+            [run],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap(),
+        "complete"
+    );
+}
+
+#[test]
+fn executor_uses_legacy_format_without_stream_support_header() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    instance.issue(&["create", "--title", "check mixed-version settlement"]);
+    let (availability, assignment) = instance.launch_default_agent();
+    let run = assignment["run_id"].as_str().unwrap();
+    // This HTTP fixture strips upstream response headers, simulating a
+    // server that does not advertise the new log format.
+    let proxy = super::proxy::Proxy::passthrough(instance.origin.clone());
+    let ready = root.path().join("ready");
+    let gate = root.path().join("release");
+    let mut executor = super::blockers::run_executor(
+        &proxy.url,
+        &assignment,
+        r#"printf 'one\n'
+           printf 'two\n' >&2
+           : > "$1"
+           while ! test -f "$2"; do sleep 0.01; done
+           printf 'three\n'"#,
+        &[&ready, &gate],
+    );
+    wait_until_named("legacy harness output ready", || ready.exists());
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(instance.history(run)["logs"], json!([]));
+    fs::write(&gate, "").unwrap();
+    wait_until_named("legacy executor acknowledgement", || {
+        executor
+            .0
+            .try_wait()
+            .unwrap()
+            .is_some_and(|status| status.success())
+    });
+    let history = instance.history(run);
+    let logs = history["logs"].as_array().unwrap();
+    assert_eq!(logs.len(), 2);
+    assert_eq!(logs[0]["text"], "one\nthree\n");
+    assert_eq!(logs[1]["text"], "two\n");
+    assert_eq!(history["settlement"]["process"]["code"], 0);
+    drop(availability);
+    drop(server);
+    let db = Connection::open(instance.database()).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT json_type(finish, '$.log_status') FROM runs WHERE id=?",
+            [run],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .unwrap(),
+        None,
+        "a legacy server rejects the new field, including when null"
     );
 }

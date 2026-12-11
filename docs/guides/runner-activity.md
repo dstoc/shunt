@@ -69,6 +69,23 @@ shunt --project work/ops usage export --since 1735689600 --until 1738368000
 
 Pass the returned `next_cursor` to `--cursor` with the same project and time window to read subsequent pages.
 
+## Read and follow run logs
+
+Use your member key to read harness output from a run on one of your own
+runners. The run does not need to have claimed an issue.
+
+```sh
+shunt run logs "$run_id"             # Read the saved snapshot and exit
+shunt run logs "$run_id" --follow    # Replay saved output, then follow live
+shunt --json run logs "$run_id" --follow --after 12
+```
+
+Text output preserves stdout and stderr. JSON mode emits newline-delimited
+chunk and end records. Use the last chunk's sequence with `--after` to resume
+after it. A follow ends when the run settles and the saved output has been
+read. Shunt reports when output was truncated, missing, or could not be
+verified as complete.
+
 ## List settled agent runs
 
 Use `shunt --instance work agent list --settled` to see runs on **your own runners**

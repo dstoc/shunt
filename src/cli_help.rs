@@ -562,6 +562,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                 "execute" => false,
                 "mcp" => kind == Integration,
                 "agent" | "usage" => matches!(kind, Owner | Integration),
+                "run" => matches!(kind, Owner),
                 "issue" => matches!(kind, Owner | Run | Integration),
                 "workflow" | "routing" => matches!(kind, Owner | Integration),
                 "project" => matches!(kind, Owner | Integration),

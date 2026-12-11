@@ -430,7 +430,7 @@ fn declared_local_repository_runs_at_frozen_commit_and_survives_held_restore() {
     start(origin, run, key, execution);
     assert_eq!(launch(origin, run, key, execution), frozen);
 
-    let report = |process: Value| json!({"execution_id":execution,"report":{"process":process,"usage":null}});
+    let report = |process: Value| json!({"execution_id":execution,"report":{"process":process,"usage":null,"log_status":"complete"}});
     let send_finish = |body: &Value| {
         http()
             .post(format!("{origin}/v1/runs/{run}/finish"))

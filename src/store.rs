@@ -43,6 +43,7 @@ pub(crate) use project_registry::AUTO_PROJECT_ID;
 pub(crate) mod profile_backoff;
 mod proposals;
 pub(crate) mod restore;
+pub(crate) mod run_logs;
 pub(crate) mod runner_activity;
 pub(crate) mod runner_backoff;
 pub(crate) mod runner_pickup;
