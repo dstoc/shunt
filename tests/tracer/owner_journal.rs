@@ -68,7 +68,6 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
     let append_id = Uuid::new_v4();
     let entry = "operator journal entry";
     let first_body = json!({"request_id":append_id,"entry":entry});
-    let file = root.path().join("journal-entry.txt");
     assert_eq!(named_journal(&instance, state, "show", &[])["version"], 0);
     let first = named_journal(
         &instance,
@@ -236,7 +235,6 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
 
     let rewrite_id = Uuid::new_v4();
     let rewritten = "operator compacted history";
-    fs::write(&file, rewritten).unwrap();
     let third_body = json!({"request_id":rewrite_id,"base_version":2,"body":rewritten});
     let third = named_journal(
         &instance,
@@ -247,8 +245,8 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
             &rewrite_id.to_string(),
             "--base-version",
             "2",
-            "--file",
-            file.to_str().unwrap(),
+            "--body",
+            rewritten,
         ],
     );
     assert_eq!(third["version"], 3);

@@ -1,18 +1,18 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use clap::Subcommand;
 use reqwest::Method;
 use shunt::protocol::ReplacePolicy;
-use std::{fs::File, io::Read, path::PathBuf};
+use std::path::PathBuf;
 
-use crate::{api_key, client, print_json};
+use crate::{api_key, cli_input, client, print_json};
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
     /// Show the current routing policy.
     Show,
-    /// Replace the routing policy from a Rego file.
+    /// Replace the routing policy from Rego source.
     Set {
-        /// Rego policy file.
+        /// Rego policy file, or "-" to read from stdin.
         file: PathBuf,
         /// Current revision from routing show.
         #[arg(long)]
@@ -32,11 +32,7 @@ impl Command {
                 base_revision,
             } => {
                 let limit = shunt_policy::SOURCE_MAX;
-                let mut bytes = Vec::new();
-                File::open(&file)?
-                    .take(limit as u64 + 1)
-                    .read_to_end(&mut bytes)?;
-                ensure!(bytes.len() <= limit, "routing source exceeds 16 KiB");
+                let bytes = cli_input::file_or_stdin(&file, limit, "routing source")?;
                 let source = String::from_utf8(bytes).context("routing source is not UTF-8")?;
                 api.request(Method::PUT, PATH, &key).json(&ReplacePolicy {
                     base_revision,

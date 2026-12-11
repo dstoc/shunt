@@ -16,7 +16,7 @@ base=$(shunt --instance work routing show | jq -er .revision)
 shunt --instance work routing set routing.rego --base-revision "$base"
 ```
 
-An empty file removes the policy. The HTTP API accepts the same operations as `GET` and `PUT` on `/instances/work/v1/policy`. Send `{"base_revision":N,"source":"..."}` to replace it.
+Use `routing set - --base-revision "$base"` to read Rego from stdin. An empty file or empty stdin removes the policy. The HTTP API accepts the same operations as `GET` and `PUT` on `/instances/work/v1/policy`. Send `{"base_revision":N,"source":"..."}` to replace it.
 
 Shunt parses nonempty Rego source before advancing the policy revision and re-evaluates ready issues against the new policy. Existing live claims are not revoked when a policy changes, though new actions and fresh pickup follow the updated route.
 
