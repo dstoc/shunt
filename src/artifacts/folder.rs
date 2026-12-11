@@ -3,7 +3,7 @@
 
 mod cli;
 mod source;
-pub(crate) use cli::{attach, download};
+pub(super) use cli::{attach, download};
 
 use std::collections::BTreeSet;
 

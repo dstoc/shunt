@@ -99,6 +99,8 @@ shunt artifact show 1 checklist
 shunt artifact get 1 checklist --version 1 --out ./saved-checklist.md
 ```
 
+An admitted run can use `artifact list`, `artifact show`, `artifact current`, and `artifact get` on any issue in its project before claiming it. This includes older versions and folder contents. As with `issue show`, the run selects the project for a bare number. An explicit project or instance must match the run.
+
 Choose one source: `--file PATH`, `--folder DIR`, `--text` (UTF-8 on stdin), `--link URL`, or `--pull-request URL`. Link artifacts use absolute HTTP(S) URLs and pull request artifacts use HTTPS. Shunt stores URLs without fetching them. Agents with a live claim can attach evidence other than folders. Folders are member-managed snapshots of up to 16 regular files; they do not follow symlinks. Use an unused output path for `artifact get`. Omit `--version` to get the current version.
 
 Version numbers start at 1 for each case-sensitive name on each issue. Use the number to download a specific version and the immutable `version_id` for a workflow gate. A gate checks the latest version of the named artifact published during the current state visit. That version must satisfy the configured kind and any required media-type prefix. A newer mismatch does not fall back to an older version.

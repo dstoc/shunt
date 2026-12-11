@@ -45,15 +45,11 @@ impl Store {
             )
         })
     }
+}
 
-    pub fn folder_current<'a>(
-        &self,
-        key: &str,
-        project: Option<&str>,
-        issue: impl Into<issues::OwnerIssueOperand<'a>>,
-        name: String,
-    ) -> Result<Receipt> {
-        let (tx, issue) = self.artifact_read_scope(key, project, issue)?;
+impl artifacts::ArtifactRead<'_> {
+    pub fn folder_current(self, name: String) -> Result<Receipt> {
+        let Self { tx, issue } = self;
         tx.query_row(
             "SELECT id,base_version+1,version FROM artifact_folders WHERE issue=? AND name=?
                  ORDER BY base_version DESC LIMIT 1",
@@ -70,27 +66,14 @@ impl Store {
         .ok_or(Error::MissingArtifact)
     }
 
-    pub fn folder_manifest<'a>(
-        &self,
-        key: &str,
-        project: Option<&str>,
-        issue: impl Into<issues::OwnerIssueOperand<'a>>,
-        id: Uuid,
-    ) -> Result<Vec<Entry>> {
-        let (tx, issue) = self.artifact_read_scope(key, project, issue)?;
+    pub fn folder_manifest(self, id: Uuid) -> Result<Vec<Entry>> {
+        let Self { tx, issue } = self;
         let version = id.to_string();
-        manifest(&tx, &issue, &version)
+        manifest(tx, &issue, &version)
     }
 
-    pub fn folder_member<'a>(
-        &self,
-        key: &str,
-        project: Option<&str>,
-        issue: impl Into<issues::OwnerIssueOperand<'a>>,
-        id: Uuid,
-        path: String,
-    ) -> Result<Vec<u8>> {
-        let (tx, issue) = self.artifact_read_scope(key, project, issue)?;
+    pub fn folder_member(self, id: Uuid, path: String) -> Result<Vec<u8>> {
+        let Self { tx, issue } = self;
         tx.query_row(
             "SELECT b.content FROM artifact_folders f
              JOIN artifact_folder_members m ON m.folder=f.id

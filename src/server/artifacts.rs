@@ -135,17 +135,15 @@ pub(super) async fn find_version(
     Path(issues::OwnerIssuePath { project, id }): Path<issues::OwnerIssuePath>,
     Query(query): Query<FindVersion>,
     headers: HeaderMap,
+    actor: Result<Query<IssueActor>, QueryRejection>,
 ) -> Result<Json<Version>, ApiError> {
     let key = bearer(&headers)?;
+    let actor = issue_actor(actor)?;
     Ok(Json(
         app.db(move |db| {
-            db.find_artifact_version(
-                &key,
-                project.as_deref(),
-                id.as_str(),
-                &query.name,
-                query.version,
-            )
+            db.read_artifacts(&key, actor, project.as_deref(), &id, |r| {
+                r.find_artifact_version(&query.name, query.version)
+            })
         })
         .await?,
     ))
@@ -161,8 +159,16 @@ pub(super) async fn names(
     let query = query
         .map(|Query(query)| query)
         .map_err(|_| Error::Invalid("invalid artifact list query"));
+    let actor = match &query {
+        Ok(q) => issue_scope(q.run_id, q.execution_id)?,
+        Err(_) => None,
+    };
     let page = app
-        .db(move |db| db.artifact_names(&key, project.as_deref(), id.as_str(), query))
+        .db(move |db| {
+            db.read_artifacts(&key, actor, project.as_deref(), &id, |r| {
+                r.artifact_names(query)
+            })
+        })
         .await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response())
 }
@@ -177,8 +183,16 @@ pub(super) async fn versions(
     let query = query
         .map(|Query(query)| query)
         .map_err(|_| Error::Invalid("invalid artifact history query"));
+    let actor = match &query {
+        Ok(q) => issue_scope(q.run_id, q.execution_id)?,
+        Err(_) => None,
+    };
     let page = app
-        .db(move |db| db.artifact_versions(&key, project.as_deref(), id.as_str(), query))
+        .db(move |db| {
+            db.read_artifacts(&key, actor, project.as_deref(), &id, |r| {
+                r.artifact_versions(query)
+            })
+        })
         .await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response())
 }
@@ -218,11 +232,17 @@ pub(super) async fn download(
         id,
         version,
     }): Path<ArtifactPath>,
+    actor: Result<Query<IssueActor>, QueryRejection>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
+    let actor = issue_actor(actor)?;
     let bytes = app
-        .db(move |db| db.artifact_content(&key, project.as_deref(), id.as_str(), version))
+        .db(move |db| {
+            db.read_artifacts(&key, actor, project.as_deref(), &id, |r| {
+                r.artifact_content(version)
+            })
+        })
         .await?;
     Ok(attachment(bytes))
 }

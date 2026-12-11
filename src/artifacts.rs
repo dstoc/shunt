@@ -121,6 +121,12 @@ pub(crate) struct FindVersion {
 #[derive(clap::Args, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListNames {
+    #[arg(skip)]
+    #[serde(skip_serializing)]
+    pub run_id: Option<Uuid>,
+    #[arg(skip)]
+    #[serde(skip_serializing)]
+    pub execution_id: Option<Uuid>,
     /// Continue after the name returned as next_after.
     #[arg(long)]
     pub after: Option<String>,
@@ -129,6 +135,12 @@ pub(crate) struct ListNames {
 #[derive(clap::Args, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ShowVersions {
+    #[arg(skip)]
+    #[serde(skip_serializing)]
+    pub run_id: Option<Uuid>,
+    #[arg(skip)]
+    #[serde(skip_serializing)]
+    pub execution_id: Option<Uuid>,
     /// Case-sensitive artifact name.
     pub name: String,
     /// Read older history before the artifact version returned as next_before.
@@ -263,6 +275,62 @@ pub enum Command {
     },
 }
 
+// Keep the issue, instance assertion and execution together across every GET
+// in a transfer. Each request authenticates the same live run independently.
+struct Reader<'a> {
+    project: &'a ConfiguredProject<'a>,
+    path: String,
+    scope: RunIssueScope,
+    actor: Option<(Uuid, Uuid)>,
+}
+
+impl<'a> Reader<'a> {
+    fn new(
+        project: &'a ConfiguredProject<'a>,
+        issue: &IssueReference,
+        selector: Option<&str>,
+    ) -> Result<Self> {
+        let mut scope = RunIssueScope::default();
+        let (path, actor) = if crate::agent_issue_selected() {
+            ensure!(
+                crate::api_key::Kind::of(project.owner_key) == Some(crate::api_key::Kind::Run),
+                "expected a run key in SHUNT_API_KEY"
+            );
+            let actor = crate::agent_ids()?;
+            let (id, selected) = scope.operand_with_selector(issue, selector)?;
+            let path = match (selected, issue) {
+                (None, IssueReference::Id(_)) => format!("/v1/issues/{id}"),
+                _ => format!(
+                    "/v1/projects/{}/issues/{id}",
+                    selected.unwrap_or(crate::store::AUTO_PROJECT_ID)
+                ),
+            };
+            (path, Some(actor))
+        } else {
+            (project.owner_show_path(issue, selector)?, None)
+        };
+        Ok(Self {
+            project,
+            path,
+            scope,
+            actor,
+        })
+    }
+
+    fn get(&self, suffix: &str) -> reqwest::blocking::RequestBuilder {
+        let request = self
+            .project
+            .api
+            .get(&format!("{}/{}", self.path, suffix), self.project.owner_key);
+        match self.actor {
+            Some((run, execution)) => self
+                .scope
+                .apply(request.query(&[("run_id", run), ("execution_id", execution)])),
+            None => request,
+        }
+    }
+}
+
 impl Command {
     pub fn run(self, endpoint: &str, selector: Option<&str>, table: bool) -> Result<()> {
         let api = client::Api::new(endpoint)?;
@@ -273,12 +341,10 @@ impl Command {
         };
         match self {
             Self::List { issue, query } => {
-                let path = project.owner_show_path(&issue, selector)?;
-                let bytes = client::request(
-                    api.get(&format!("{path}/artifacts/names"), &key)
-                        .query(&query),
-                )
-                .with_context(|| format!("list artifacts at {path}"))?;
+                let reader = Reader::new(&project, &issue, selector)?;
+                let path = &reader.path;
+                let bytes = client::request(reader.get("artifacts/names").query(&query))
+                    .with_context(|| format!("list artifacts at {path}"))?;
                 if !table {
                     return crate::print_json(&bytes);
                 }
@@ -297,11 +363,11 @@ impl Command {
                 Ok(())
             }
             Self::Show { issue, query } => {
-                let path = project.owner_show_path(&issue, selector)?;
+                let reader = Reader::new(&project, &issue, selector)?;
+                let path = &reader.path;
                 // At most 33 folder manifests with 16 bounded entries each.
                 let bytes = client::request_bounded(
-                    api.get(&format!("{path}/artifacts/versions"), &key)
-                        .query(&query),
+                    reader.get("artifacts/versions").query(&query),
                     512 * 1024,
                 )
                 .with_context(|| format!("show artifact {:?} at {path}", query.name))?;
@@ -431,12 +497,12 @@ impl Command {
                 ))?)
             }
             Self::Current { issue, name } => {
-                let path = project.owner_show_path(&issue, selector)?;
+                let reader = Reader::new(&project, &issue, selector)?;
                 let query = FindVersion {
                     name,
                     version: None,
                 };
-                crate::print_json(&read_version(&project, &path, &query)?)
+                crate::print_json(&read_version(&reader, &query)?)
             }
             Self::Get {
                 issue,
@@ -444,9 +510,10 @@ impl Command {
                 version,
                 out,
             } => {
-                let path = project.owner_show_path(&issue, selector)?;
+                let reader = Reader::new(&project, &issue, selector)?;
+                let path = &reader.path;
                 let query = FindVersion { name, version };
-                let bytes = read_version(&project, &path, &query)
+                let bytes = read_version(&reader, &query)
                     .with_context(|| format!("find artifact {:?} at {path}", query.name))?;
                 let receipt: Version = serde_json::from_slice(&bytes)?;
                 let resolved =
@@ -457,9 +524,9 @@ impl Command {
                     "server did not return the requested artifact version"
                 );
                 if receipt.kind.is_blob() {
-                    download(&project, &path, resolved, out)
+                    download(&reader, resolved, out)
                 } else {
-                    folder::download(&project, &format!("{path}/folders/{resolved}"), &out)
+                    folder::download(&reader, &format!("folders/{resolved}"), &out)
                 }
             }
         }
@@ -487,33 +554,12 @@ fn print_revision(revision: &ArtifactRevision, status: &str) {
     }
 }
 
-fn read_version(
-    project: &ConfiguredProject<'_>,
-    issue_path: &str,
-    query: &FindVersion,
-) -> Result<Vec<u8>> {
-    client::request_bounded(
-        project
-            .api
-            .get(&format!("{issue_path}/artifacts"), project.owner_key)
-            .query(query),
-        8 * 1024,
-    )
+fn read_version(reader: &Reader<'_>, query: &FindVersion) -> Result<Vec<u8>> {
+    client::request_bounded(reader.get("artifacts").query(query), 8 * 1024)
 }
 
-fn download(
-    project: &ConfiguredProject<'_>,
-    issue_path: &str,
-    version: Uuid,
-    file: PathBuf,
-) -> Result<()> {
-    let bytes = client::request_bounded(
-        project.api.get(
-            &format!("{issue_path}/artifacts/{version}"),
-            project.owner_key,
-        ),
-        LIMIT as u64,
-    )?;
+fn download(reader: &Reader<'_>, version: Uuid, file: PathBuf) -> Result<()> {
+    let bytes = client::request_bounded(reader.get(&format!("artifacts/{version}")), LIMIT as u64)?;
     let parent = file
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

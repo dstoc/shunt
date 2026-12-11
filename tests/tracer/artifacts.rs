@@ -285,3 +285,209 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
     assert_eq!(run(&instance, &["issue", "show", issue])?["version"], 4);
     Ok(())
 }
+
+#[test]
+fn admitted_run_reads_artifacts_before_claim_only_in_its_project() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let issue = instance.issue(&["create", "--title", "Evidence"]);
+    let id = issue["issue_id"].as_str().unwrap();
+    let peer = instance.issue(&["create", "--title", "Peer"]);
+    let peer = peer["issue_id"].as_str().unwrap();
+    let configured: Value = http()
+        .get(format!("{}/v1/projects/default/pickup", instance.url))
+        .bearer_auth(&instance.owner)
+        .send()?
+        .error_for_status()?
+        .json()?;
+    super::quarantine::post(
+        &format!("{}/v1/projects", instance.url),
+        &instance.owner,
+        serde_json::json!({"id":"ops","name":"Ops","workflow_id":configured["default_workflow_id"],
+                           "workflow_revision":shunt::workflow::WORKFLOW_REVISION}),
+    )
+    .error_for_status()?;
+    let sibling = success(
+        instance
+            .cli()
+            .env("SHUNT_PROJECT", "work/ops")
+            .args(["issue", "create", "--title", "Sibling"]),
+    );
+    let sibling = sibling["issue_id"].as_str().unwrap();
+
+    let source = root.path().join("source");
+    fs::create_dir(&source)?;
+    let file = source.join("report");
+    let bytes = vec![0xab; 65536];
+    fs::write(&file, &bytes)?;
+    let attach = |reference: &str, flag: &str, path: &Path, base: &str| {
+        run(
+            &instance,
+            &[
+                "artifact",
+                "attach",
+                reference,
+                "proof",
+                flag,
+                path.to_str().unwrap(),
+                "--base-version",
+                base,
+            ],
+        )
+    };
+    let old = attach("1", "--file", &file, "1")?;
+    let current = attach("1", "--folder", &source, "2")?;
+    let other = attach("work/ops/1", "--file", &file, "1")?;
+    instance.configure_fixed_runner();
+    let origin = &instance.origin;
+    let agent = super::blockers::Agent::admit(origin, instance.launch_default_agent());
+    let cli = || {
+        let mut cmd = command();
+        cmd.env("SHUNT_SERVER", origin)
+            .env("SHUNT_PROJECT", "work/ops")
+            .env("SHUNT_API_KEY", agent.key())
+            .env("SHUNT_AGENT_RUN", agent.id())
+            .env("SHUNT_AGENT_EXECUTION", agent.execution.to_string());
+        cmd
+    };
+    let list = success(cli().args(["artifact", "list", id]));
+    assert_eq!(
+        success(cli().args(["--project", "work/default", "artifact", "list", id])),
+        list
+    );
+    assert!(
+        !cli()
+            .args(["--project", "work/ops", "artifact", "list", id])
+            .output()?
+            .status
+            .success()
+    );
+    assert_eq!(list["items"][0]["version_id"], current["version_id"]);
+    let history = success(cli().args([
+        "artifact",
+        "show",
+        "work/default/1",
+        "proof",
+        "--before",
+        "2",
+    ]));
+    assert_eq!(history["current"]["manifest"][0]["path"], "report");
+    assert_eq!(history["history"][0]["version_id"], old["version_id"]);
+    assert_eq!(
+        success(cli().args(["artifact", "current", "1", "proof"]))["version_id"],
+        current["version_id"]
+    );
+    let out = root.path().join("folder");
+    assert!(
+        cli()
+            .args(["artifact", "get", "default/1", "proof", "--out"])
+            .arg(&out)
+            .status()?
+            .success()
+    );
+    assert_eq!(fs::read(out.join("report"))?, bytes);
+    let saved = root.path().join("old");
+    assert!(
+        cli()
+            .args(["artifact", "get", id, "proof", "--version", "1", "--out"])
+            .arg(&saved)
+            .status()?
+            .success()
+    );
+    assert_eq!(fs::read(saved)?, bytes);
+
+    let read = |issue: &str, path: &str, execution: Uuid| {
+        http()
+            .get(format!("{origin}/v1/issues/{issue}/{path}"))
+            .bearer_auth(agent.key())
+            .query(&[
+                ("run_id", agent.id()),
+                ("execution_id", &execution.to_string()),
+            ])
+            .send()
+    };
+    let blob = format!("artifacts/{}", old["version_id"].as_str().unwrap());
+    let folder = format!("folders/{}", current["version_id"].as_str().unwrap());
+    for suffix in [&blob, &folder, &format!("{folder}/member?path=report")] {
+        assert_eq!(read(peer, suffix, agent.execution)?.status(), 404);
+    }
+    assert_eq!(
+        read(
+            id,
+            &format!("artifacts/{}", other["version_id"].as_str().unwrap()),
+            agent.execution
+        )?
+        .status(),
+        404
+    );
+    for reference in [
+        sibling,
+        "ops/1",
+        "other/default/1",
+        &Uuid::new_v4().to_string(),
+    ] {
+        let denied = cli().args(["artifact", "list", reference]).output()?;
+        assert!(!denied.status.success() && denied.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("HTTP 404"));
+    }
+    assert!(
+        !cli()
+            .args(["artifact", "list", id])
+            .env_remove("SHUNT_AGENT_EXECUTION")
+            .output()?
+            .status
+            .success()
+    );
+    assert_eq!(read(id, &blob, Uuid::new_v4())?.status(), 403);
+    assert_eq!(
+        http()
+            .get(format!("{origin}/v1/issues/{id}/{blob}"))
+            .bearer_auth(agent.key())
+            .query(&[("run_id", agent.id())])
+            .send()?
+            .status(),
+        422
+    );
+    assert_eq!(
+        http()
+            .get(format!("{origin}/v1/issues/{id}/{blob}"))
+            .bearer_auth(agent.key())
+            .send()?
+            .status(),
+        403
+    );
+    assert!(
+        !cli()
+            .args([
+                "artifact",
+                "attach",
+                id,
+                "proof",
+                "--base-version",
+                "3",
+                "--file"
+            ])
+            .arg(&file)
+            .output()?
+            .status
+            .success()
+    );
+    super::quarantine::post(
+        &format!("{}/v1/agents/{}/cancel", instance.url, agent.id()),
+        &instance.owner,
+        Value::Null,
+    )
+    .error_for_status()?;
+    assert_eq!(read(id, &blob, agent.execution)?.status(), 403);
+    let denied = root.path().join("denied");
+    assert!(
+        !cli()
+            .args(["artifact", "get", id, "proof", "--out"])
+            .arg(&denied)
+            .output()?
+            .status
+            .success()
+    );
+    assert!(!denied.exists());
+    Ok(())
+}

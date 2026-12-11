@@ -45,11 +45,15 @@ pub(super) async fn current(
     Path(path): Path<issues::OwnerIssuePath>,
     Query(name): Query<Name>,
     headers: HeaderMap,
+    actor: Result<Query<IssueActor>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<Receipt>, ApiError> {
     let key = bearer(&headers)?;
+    let actor = issue_actor(actor)?;
     Ok(Json(
         app.db(move |db| {
-            db.folder_current(&key, path.project.as_deref(), path.id.as_str(), name.name)
+            db.read_artifacts(&key, actor, path.project.as_deref(), &path.id, |r| {
+                r.folder_current(name.name)
+            })
         })
         .await?,
     ))
@@ -59,16 +63,15 @@ pub(super) async fn manifest(
     State(app): State<App>,
     Path(path): Path<artifacts::ArtifactPath>,
     headers: HeaderMap,
+    actor: Result<Query<IssueActor>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<Vec<Entry>>, ApiError> {
     let key = bearer(&headers)?;
+    let actor = issue_actor(actor)?;
     Ok(Json(
         app.db(move |db| {
-            db.folder_manifest(
-                &key,
-                path.project.as_deref(),
-                path.id.as_str(),
-                path.version,
-            )
+            db.read_artifacts(&key, actor, path.project.as_deref(), &path.id, |r| {
+                r.folder_manifest(path.version)
+            })
         })
         .await?,
     ))
@@ -84,17 +87,15 @@ pub(super) async fn member(
     Path(path): Path<artifacts::ArtifactPath>,
     Query(member): Query<Member>,
     headers: HeaderMap,
+    actor: Result<Query<IssueActor>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
+    let actor = issue_actor(actor)?;
     let bytes = app
         .db(move |db| {
-            db.folder_member(
-                &key,
-                path.project.as_deref(),
-                path.id.as_str(),
-                path.version,
-                member.path,
-            )
+            db.read_artifacts(&key, actor, path.project.as_deref(), &path.id, |r| {
+                r.folder_member(path.version, member.path)
+            })
         })
         .await?;
     Ok(artifacts::attachment(bytes))
