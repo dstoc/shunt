@@ -11,6 +11,7 @@ use tokio::sync::OwnedSemaphorePermit;
 const STREAM_LIMIT: usize = 4;
 use shunt_api::routed::MAX_QUEUE_SNAPSHOT_BYTES as SNAPSHOT_BYTES;
 const PAGE_BYTES: usize = 16 * 1024;
+const SSE_OVERHEAD: usize = "id: \ndata: \n\n".len();
 const IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 pub(super) fn routes() -> Router<App> {
@@ -48,12 +49,36 @@ fn frame(data: Frame, token: &str, limit: usize) -> Result<Event, ApiError> {
     let json = serde_json::to_string(&data).map_err(|_| ApiError::Internal)?;
     // Compact JSON has no literal line breaks. Account for both SSE fields
     // and their line endings, plus the blank line that completes the event.
-    if json.len() + token.len() + "id: \ndata: \n\n".len() > limit {
+    if json.len() + token.len() + SSE_OVERHEAD > limit {
         return Err(ApiError::Domain(Error::Conflict(
             "qualified activity frame exceeds its byte limit",
         )));
     }
     Ok(Event::default().id(token).data(json))
+}
+
+// Keep the entire queue if titles do not fit. Bound the JSON encoder before
+// it can allocate an oversized frame, including expansion from escaping.
+fn titled_snapshot_frame(mut data: Frame, token: &str) -> Result<Event, ApiError> {
+    let budget = SNAPSHOT_BYTES - token.len() - SSE_OVERHEAD;
+    let mut bytes = vec![0; budget];
+    let mut output = io::Cursor::new(bytes.as_mut_slice());
+    match serde_json::to_writer(&mut output, &data) {
+        Ok(()) => {
+            let len = output.position() as usize;
+            bytes.truncate(len);
+            let json = String::from_utf8(bytes).map_err(|_| ApiError::Internal)?;
+            Ok(Event::default().id(token).data(json))
+        }
+        Err(error) if error.io_error_kind() == Some(io::ErrorKind::WriteZero) => {
+            let Frame::Snapshot { issues } = &mut data else {
+                return Err(ApiError::Internal);
+            };
+            issues.iter_mut().for_each(|issue| issue.title = None);
+            frame(data, token, SNAPSHOT_BYTES)
+        }
+        Err(_) => Err(ApiError::Internal),
+    }
 }
 
 fn resume_header(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
@@ -228,7 +253,11 @@ async fn subscribe_scoped(
                 Ok((position, frame, token))
             })
             .await?;
-        let event = frame(snapshot, &token, SNAPSHOT_BYTES)?;
+        let event = if scope.queue_titles {
+            titled_snapshot_frame(snapshot, &token)?
+        } else {
+            frame(snapshot, &token, SNAPSHOT_BYTES)?
+        };
         (position, Some((event, token)))
     };
 

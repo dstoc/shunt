@@ -168,7 +168,7 @@ This endpoint takes no query parameters:
 
 ### CLI queue and issue watch
 
-For a one-time list, run `shunt --project work/ops issue queue` (or set `SHUNT_PROJECT=work/ops`). The command prints the current routed queue as `{"issues":[...]}`, with each issue’s title, and exits, including `{"issues":[]}` when there is no routed work. It uses the same project grant as the routed watch, not the broader `read-issues` capability. The MCP equivalent is `list_routed_issues`.
+For a one-time list, run `shunt --project work/ops issue queue` (or set `SHUNT_PROJECT=work/ops`). The command prints the current routed queue as `{"issues":[...]}`, with each issue’s title, and exits, including `{"issues":[]}` when there is no routed work. If the titles would exceed the snapshot size limit, the command returns the same queue without titles. It uses the same project grant as the routed watch, not the broader `read-issues` capability. The MCP equivalent is `list_routed_issues`.
 
 To follow changes, select any granted project. Watch a single issue by UUID or number in that project, or by a fully qualified issue number.
 
