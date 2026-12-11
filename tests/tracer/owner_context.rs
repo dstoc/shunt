@@ -561,7 +561,6 @@ fn owner_context_cli_controls_future_launches_and_preserves_history_under_restor
     let state = shunt::workflow::WorkflowStateId::IMPLEMENT;
     let scope = json!({"scope":"project_state","project_id":"default","state_id":state});
     let file = root.path().join("context.json");
-    let journal_file = root.path().join("journal.txt");
     let item = Uuid::new_v4().to_string();
     let route = format!("{url}{ITEMS}/{item}");
     let collection = format!("{url}{ITEMS}");
@@ -715,7 +714,6 @@ fn owner_context_cli_controls_future_launches_and_preserves_history_under_restor
     );
     assert_eq!(launch(origin, run, key, execution), frozen);
     let first_journal = "journal entry after first launch";
-    fs::write(&journal_file, first_journal).unwrap();
     let first_journal_req = Uuid::new_v4().to_string();
     let first_append = named_journal(
         &instance,
@@ -724,8 +722,8 @@ fn owner_context_cli_controls_future_launches_and_preserves_history_under_restor
         &[
             "--request-id",
             &first_journal_req,
-            "--file",
-            journal_file.to_str().unwrap(),
+            "--body",
+            first_journal,
         ],
     );
     assert_eq!(first_append["version"], 1);
@@ -766,7 +764,6 @@ fn owner_context_cli_controls_future_launches_and_preserves_history_under_restor
         first_journal
     );
     let second_journal = "journal entry after second launch";
-    fs::write(&journal_file, second_journal).unwrap();
     let second_journal_req = Uuid::new_v4().to_string();
     let second_append = named_journal(
         &instance,
@@ -775,8 +772,8 @@ fn owner_context_cli_controls_future_launches_and_preserves_history_under_restor
         &[
             "--request-id",
             &second_journal_req,
-            "--file",
-            journal_file.to_str().unwrap(),
+            "--body",
+            second_journal,
         ],
     );
     assert_eq!(second_append["version"], 2);
