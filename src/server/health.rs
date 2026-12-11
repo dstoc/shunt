@@ -32,3 +32,16 @@ pub(super) async fn ready(State(app): State<App>) -> Response {
         StatusCode::SERVICE_UNAVAILABLE
     })
 }
+
+pub(super) async fn server_info(
+    State(app): State<App>,
+    h: HeaderMap,
+) -> Result<Response, ApiError> {
+    let key = bearer(&h)?;
+    app.db(move |db| db.check_integration_key(&key)).await?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({"version": env!("CARGO_PKG_VERSION")})),
+    )
+        .into_response())
+}

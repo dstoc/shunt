@@ -180,6 +180,7 @@ fn routes(app: App) -> Router {
     Router::new()
         .route("/healthz", get(health::live))
         .route("/readyz", get(health::ready))
+        .route("/v1/integration/server-info", get(health::server_info))
         .merge(context::routes())
         .route("/v1/prompts", get(guidance::prompts))
         .route(

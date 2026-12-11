@@ -169,7 +169,8 @@ async fn handle(State(s): State<Service>, headers: HeaderMap, request: Request) 
             };
             if !matches!(
                 name,
-                "list_projects"
+                "server_info"
+                    | "list_projects"
                     | "show_project"
                     | "list_issues"
                     | "show_issue"

@@ -236,8 +236,55 @@ impl Api {
             _ => bail!("Shunt authorization is unavailable"),
         }
     }
+    async fn server_info(&self, arguments: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct ServerInfo {
+            version: String,
+        }
+
+        ensure!(
+            arguments.as_object().is_some_and(|args| args.is_empty()),
+            "invalid tool arguments"
+        );
+        let base = self
+            .root
+            .strip_suffix("/projects")
+            .expect("API projects root");
+        let response = self
+            .request(Method::GET, format!("{base}/integration/server-info"))
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("Shunt is unavailable"))?;
+        let server_version = if response.status() == reqwest::StatusCode::NOT_FOUND {
+            None
+        } else {
+            ensure!(
+                response.status().is_success(),
+                "Shunt rejected the request (HTTP {})",
+                response.status().as_u16()
+            );
+            let bytes = read_bounded(response, 1024).await?;
+            let info: ServerInfo = serde_json::from_slice(&bytes)
+                .map_err(|_| anyhow::anyhow!("invalid Shunt version response"))?;
+            ensure!(
+                (1..=128).contains(&info.version.len())
+                    && info.version.as_bytes()[0].is_ascii_digit()
+                    && info
+                        .version
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b)),
+                "invalid Shunt version response"
+            );
+            Some(info.version)
+        };
+        Ok(json!({
+            "adapter_version": env!("CARGO_PKG_VERSION"),
+            "server_version": server_version
+        }))
+    }
     pub(crate) async fn call(&self, name: &str, arguments: Value) -> Result<Value> {
         match name {
+            "server_info" => self.server_info(arguments).await,
             "list_routed_issues" => {
                 let ShowProject { project } = parse(arguments)?;
                 let url = format!("{}/activity", self.project(&project)?);
@@ -557,6 +604,7 @@ pub(crate) fn catalog() -> Value {
     );
     routed_transition["annotations"]["idempotentHint"] = json!(false);
     let mut catalog = json!({"tools":[
+        tool("server_info","Report the live Shunt MCP adapter and upstream server versions. An older upstream without version reporting returns a null server_version.",schema(json!({}),&[]),true),
         tool("list_routed_issues","Read a complete snapshot of issues currently routed to this integration in a granted project. This does not watch for changes.",schema(json!({"project":project}),&["project"]),true),
         tool("list_routed_issue_actions","Read permitted actions and current artifact gate and pull request evidence for an issue routed to this integration.",schema(json!({"project":project,"issue":issue}),&["project","issue"]),true),
         routed_transition,
