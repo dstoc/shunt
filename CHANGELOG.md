@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.4.8](https://github.com/dstoc/shunt/compare/v0.4.7...v0.4.8) (2026-12-11)
+
+
+### Features
+
+* **cli:** accept text or stdin for journal append ([#378](https://github.com/dstoc/shunt/issues/378)) ([4ab10f6](https://github.com/dstoc/shunt/commit/4ab10f69bfbd5b4ada146d69453c6c9cba970bcc))
+* **cli:** let runs append to their journal ([#377](https://github.com/dstoc/shunt/issues/377)) ([ba81ffb](https://github.com/dstoc/shunt/commit/ba81ffb345142c11280a53c02446e67d58e5aff1))
+* **cli:** standardize text and stdin inputs ([5175e0f](https://github.com/dstoc/shunt/commit/5175e0f6aa2483349bdf300011ba4ab04ee28968))
+* include titles in issue queues ([#376](https://github.com/dstoc/shunt/issues/376)) ([63037d2](https://github.com/dstoc/shunt/commit/63037d28405e937e8b6f437ad91ec9e45b4e37bb))
+* **mcp:** report adapter and upstream versions ([9ec7810](https://github.com/dstoc/shunt/commit/9ec781009aa47516549d4a97a7b6efd18efe9f48))
+
+
+### Bug Fixes
+
+* **runner:** replace the current run briefing ([#380](https://github.com/dstoc/shunt/issues/380)) ([3b725cb](https://github.com/dstoc/shunt/commit/3b725cb2adcbbac79d21c52958cba852aafba9c3))
+
 ## [0.4.7](https://github.com/dstoc/shunt/compare/v0.4.6...v0.4.7) (2026-12-10)
 
 
