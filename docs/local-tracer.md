@@ -678,6 +678,8 @@ Each exact name on an issue has one history, numbered from 1. Attaching or reaff
 
 Pass one source to `artifact attach`: `--file PATH` (up to 64 KiB), `--folder DIR` (owner only), `--text` (UTF-8 from stdin), `--link URL`, or `--pull-request URL`. Links require absolute HTTP(S) URLs without user information. Pull request references require HTTPS. Shunt stores URLs as supplied and does not open them. Use `--content-type` for file or text evidence. Text defaults to `text/plain`.
 
+An admitted run can read current and historical artifacts, including folder contents, on any issue in its project without a claim. Use `artifact list`, `show`, `current`, or `get` with the same issue references as `issue show`. The CLI sends the run key and both `run_id` and `execution_id` on each GET. It resolves the version once, then downloads that exact file or the folder manifest and each member. Each request must still be authorized.
+
 An admitted agent can attach a non-folder artifact using its live claim, an issue reference in its project, and the current issue version. An exact retry requires that same claim to remain live. Use a fresh request ID for evidence under a later claim.
 
 ### Inspect and download a version

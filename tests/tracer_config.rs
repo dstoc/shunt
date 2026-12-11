@@ -497,6 +497,10 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                     let body: Value = serde_json::from_slice(&body).unwrap();
                     assert_eq!(body, json!({"execution_id":FOREIGN,"base_version":2}));
                 }
+                if uri.path().starts_with("/v1/projects/ops-7/issues/42/") && (uri.path().contains("/artifacts") || uri.path().contains("/folders")) {
+                    assert_eq!(headers["shunt-expect-instance"], "lab");
+                    assert_eq!(headers["authorization"], "Bearer sk-shr-fixture-only");
+                }
                 match uri.path() {
                     "/instances/lab/v1/projects/ops-7/issues/42"
                         if headers
@@ -565,15 +569,22 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                         StatusCode::OK,
                         Json(json!({"items":[{"number":42,"issue_id":ISSUE}],"next_cursor":null})),
                     ),
+                    "/v1/projects/ops-7/issues/42/artifacts" if uri.query().unwrap_or_default().ends_with("&name=blob") => (
+                        StatusCode::OK,
+                        Json(json!({"version_id":FOREIGN,"version":1,"issue_version":2,"kind":"file","content_type":null})),
+                    ),
+                    path if path == format!("/v1/projects/ops-7/issues/42/artifacts/{FOREIGN}") => (
+                        StatusCode::OK, Json(json!("x".repeat(65536))),
+                    ),
                     "/instances/lab/v1/projects/ops-7/issues/42/folders" => (
                         StatusCode::OK,
                         Json(json!({"version_id":FOREIGN,"version":1,"issue_version":2})),
                     ),
-                    path if path == format!("/instances/lab/v1/projects/ops-7/issues/{ISSUE}/artifacts") || path == "/instances/lab/v1/projects/ops-7/issues/42/artifacts" => (
+                    path if path == format!("/instances/lab/v1/projects/ops-7/issues/{ISSUE}/artifacts") || path == "/instances/lab/v1/projects/ops-7/issues/42/artifacts" || path == "/v1/projects/ops-7/issues/42/artifacts" => (
                         StatusCode::OK,
                         Json(json!({"version_id":FOREIGN,"version":1,"issue_version":2,"kind":"folder","content_type":null})),
                     ),
-                    "/instances/lab/v1/projects/ops-7/issues/42/artifacts/versions" => (
+                    "/instances/lab/v1/projects/ops-7/issues/42/artifacts/versions" | "/v1/projects/ops-7/issues/42/artifacts/versions" => (
                         StatusCode::OK,
                         Json(json!({"name":"proof", "current":{
                             "version_id":FOREIGN,"version":1,"issue_version":2,"kind":"folder","content_type":null,
@@ -585,11 +596,11 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                         assert_eq!(actual, json!({"name":"proof","source_version":FOREIGN,"request_id":ISSUE,"base_version":2}));
                         (StatusCode::OK, Json(json!({"version_id":ISSUE,"version":2,"issue_version":3})))
                     }
-                    path if path == format!("/instances/lab/v1/projects/ops-7/issues/42/folders/{FOREIGN}") => (
+                    path if path == format!("/instances/lab/v1/projects/ops-7/issues/42/folders/{FOREIGN}") || path == format!("/v1/projects/ops-7/issues/42/folders/{FOREIGN}") => (
                         StatusCode::OK,
                         Json(json!([{"path":"one.txt","bytes":1,"sha256":"0".repeat(64)}])),
                     ),
-                    path if path == format!("/instances/lab/v1/projects/ops-7/issues/42/folders/{FOREIGN}/member") => (
+                    path if path == format!("/instances/lab/v1/projects/ops-7/issues/42/folders/{FOREIGN}/member") || path == format!("/v1/projects/ops-7/issues/42/folders/{FOREIGN}/member") => (
                         StatusCode::NOT_FOUND, Json(json!({})),
                     ),
                     path if path == format!("/instances/lab/v1/projects/ops-7/issues/{ISSUE}")
@@ -1238,6 +1249,69 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         ),
     )]);
     let actor = format!("run_id={ISSUE}&execution_id={FOREIGN}");
+    let base = "/v1/projects/ops-7/issues/42";
+    for (args, expected) in [
+        (
+            &["list", reference, "--after", "abc"][..],
+            format!("{base}/artifacts/names?{actor}&after=abc"),
+        ),
+        (
+            &["show", reference, "proof"],
+            format!("{base}/artifacts/versions?{actor}&name=proof"),
+        ),
+        (
+            &["current", reference, "proof"],
+            format!("{base}/artifacts?{actor}&name=proof"),
+        ),
+        (
+            &["list", ISSUE],
+            format!("/v1/issues/{ISSUE}/artifacts/names?{actor}"),
+        ),
+        (
+            &["list", "42"],
+            format!("/v1/projects/auto/issues/42/artifacts/names?{actor}"),
+        ),
+    ] {
+        let mut read = run();
+        read.arg("artifact").args(args);
+        assert!(bounded_output(read).await.status.success(), "{args:?}");
+        expect(&[(Method::GET, &expected)]);
+    }
+    let mut get = run();
+    get.args([
+        "artifact",
+        "get",
+        reference,
+        "proof",
+        "--version",
+        "1",
+        "--out",
+    ])
+    .arg(&out);
+    assert!(!bounded_output(get).await.status.success());
+    assert!(!out.exists());
+    expect(&[
+        (
+            Method::GET,
+            &format!("{base}/artifacts?{actor}&name=proof&version=1"),
+        ),
+        (Method::GET, &format!("{base}/folders/{FOREIGN}?{actor}")),
+        (
+            Method::GET,
+            &format!("{base}/folders/{FOREIGN}/member?{actor}&path=one.txt"),
+        ),
+    ]);
+    let mut oversized = run();
+    oversized
+        .args(["artifact", "get", reference, "blob", "--out"])
+        .arg(&out);
+    let result = bounded_output(oversized).await;
+    assert!(!result.status.success() && !out.exists());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("exceeds 65536 bytes"));
+    expect(&[
+        (Method::GET, &format!("{base}/artifacts?{actor}&name=blob")),
+        (Method::GET, &format!("{base}/artifacts/{FOREIGN}?{actor}")),
+    ]);
     let mut block = run();
     block.args(["issue", "block", "lab/ops-7/42", "43"]);
     assert!(bounded_output(block).await.status.success());

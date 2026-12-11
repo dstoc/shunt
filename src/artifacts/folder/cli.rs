@@ -43,8 +43,8 @@ pub(crate) fn attach(
     crate::print_json(&client::request_bounded(request, MAX_METADATA_BYTES)?)
 }
 
-fn read_manifest(project: &ConfiguredProject<'_>, route: &str) -> Result<Vec<Entry>> {
-    let request = project.api.get(route, project.owner_key);
+fn read_manifest(reader: &crate::artifacts::Reader<'_>, route: &str) -> Result<Vec<Entry>> {
+    let request = reader.get(route);
     let bytes = client::request_bounded(request, MAX_METADATA_BYTES)?;
     let entries: Vec<Entry> =
         serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid folder manifest response"))?;
@@ -52,7 +52,11 @@ fn read_manifest(project: &ConfiguredProject<'_>, route: &str) -> Result<Vec<Ent
     Ok(entries)
 }
 
-pub(crate) fn download(project: &ConfiguredProject<'_>, route: &str, out: &Path) -> Result<()> {
+pub(in crate::artifacts) fn download(
+    reader: &crate::artifacts::Reader<'_>,
+    route: &str,
+    out: &Path,
+) -> Result<()> {
     let name = out
         .file_name()
         .context("expected a destination directory name")?;
@@ -78,17 +82,14 @@ pub(crate) fn download(project: &ConfiguredProject<'_>, route: &str, out: &Path)
         Err(error) => return Err(error.into()),
     }
 
-    let entries = read_manifest(project, route)?;
+    let entries = read_manifest(reader, route)?;
     let staged = tempfile::Builder::new()
         .prefix(".shunt-folder-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(&pinned)?;
     let member_route = format!("{route}/member");
     for entry in entries {
-        let request = project
-            .api
-            .get(&member_route, project.owner_key)
-            .query(&[("path", &entry.path)]);
+        let request = reader.get(&member_route).query(&[("path", &entry.path)]);
         let content = client::request_bounded(request, entry.bytes as u64)
             .with_context(|| format!("download folder member {:?}", entry.path))?;
         verify_member(&entry, &content)

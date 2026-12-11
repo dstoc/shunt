@@ -187,12 +187,28 @@ impl Store {
 
     /// Require the capability and resolve the exact issue inside the snapshot
     /// from which the manifest, metadata or bytes will be read.
-    pub(super) fn artifact_read_scope<'a>(
-        &self,
+    pub(crate) fn read_artifacts<T>(
+        &mut self,
         key: &str,
+        actor: Option<(Uuid, Uuid)>,
         project: Option<&str>,
-        issue: impl Into<issues::OwnerIssueOperand<'a>>,
-    ) -> Result<(Transaction<'_>, String)> {
+        reference: &str,
+        read: impl FnOnce(ArtifactRead<'_>) -> Result<T>,
+    ) -> Result<T> {
+        if let Some(actor) = actor {
+            return self.with_run_project(key, actor, |tx, admitted| {
+                let issue = issues::resolve_agent_show_reference(
+                    tx,
+                    admitted,
+                    project.unwrap_or(AUTO_PROJECT_ID),
+                    reference,
+                )?;
+                read(ArtifactRead {
+                    tx,
+                    issue: issue.to_string(),
+                })
+            });
+        }
         let tx = self.db.unchecked_transaction()?;
         let resolved = if crate::api_key::Kind::of(key) == Some(crate::api_key::Kind::Integration) {
             let selected = project.ok_or(Error::Unauthorized)?;
@@ -207,19 +223,20 @@ impl Store {
         } else {
             self.work_project(key, project)?.0
         };
-        let issue = issue.into().resolve(&tx, project)?;
+        let issue = issues::OwnerIssueOperand::from(reference).resolve(&tx, project)?;
         issues::require_project_issue(&tx, resolved, &issue)?;
-        Ok((tx, issue))
+        read(ArtifactRead { tx: &tx, issue })
     }
+}
 
-    pub fn artifact_content<'a>(
-        &self,
-        key: &str,
-        project: Option<&str>,
-        issue: impl Into<issues::OwnerIssueOperand<'a>>,
-        version: Uuid,
-    ) -> Result<Vec<u8>> {
-        let (tx, issue) = self.artifact_read_scope(key, project, issue)?;
+pub(crate) struct ArtifactRead<'a> {
+    pub(super) tx: &'a Connection,
+    pub(super) issue: String,
+}
+
+impl ArtifactRead<'_> {
+    pub fn artifact_content(self, version: Uuid) -> Result<Vec<u8>> {
+        let Self { tx, issue } = self;
         tx.query_row(
             "SELECT b.content FROM artifact_versions v JOIN artifact_blobs b USING(sha256)
             WHERE v.issue=? AND v.id=?",
@@ -409,21 +426,28 @@ mod tests {
         let [foreign_file, foreign_folder, foreign_confirmed] = foreign_receipts
             .each_ref()
             .map(|receipt| Uuid::parse_str(&receipt.version_id).unwrap());
-        assert_eq!(store.artifact_content(USER, None, local, file)?, b"local");
+        assert_eq!(
+            store.read_artifacts(USER, None, None, &local.to_string(), |r| r
+                .artifact_content(file))?,
+            b"local"
+        );
         assert_eq!(
             store
-                .find_artifact_version(USER, None, local, NAME, Some(1))?
+                .read_artifacts(USER, None, None, &local.to_string(), |r| r
+                    .find_artifact_version(NAME, Some(1)))?
                 .version_id,
             file.to_string(),
         );
         assert_eq!(
             store
-                .find_artifact_version(USER, Some("sibling"), foreign, NAME, Some(1))?
+                .read_artifacts(USER, None, Some("sibling"), &foreign.to_string(), |r| r
+                    .find_artifact_version(NAME, Some(1)))?
                 .version_id,
             foreign_file.to_string(),
         );
         assert_eq!(
-            store.folder_member(USER, None, local, folder, MEMBER.into())?,
+            store.read_artifacts(USER, None, None, &local.to_string(), |r| r
+                .folder_member(folder, MEMBER.into()))?,
             b"local"
         );
 
@@ -478,22 +502,20 @@ mod tests {
         assert_eq!(replayed.issue_version, foreign_receipts[2].issue_version);
         assert_eq!(
             store
-                .folder_current(USER, Some("sibling"), foreign, NAME.into())?
+                .read_artifacts(USER, None, Some("sibling"), &foreign.to_string(), |r| r
+                    .folder_current(NAME.into()))?
                 .version_id,
             replayed.version_id
         );
         assert_eq!(
-            store.folder_manifest(USER, Some("sibling"), foreign, foreign_folder)?,
-            store.folder_manifest(USER, Some("sibling"), foreign, foreign_confirmed)?
+            store.read_artifacts(USER, None, Some("sibling"), &foreign.to_string(), |r| r
+                .folder_manifest(foreign_folder))?,
+            store.read_artifacts(USER, None, Some("sibling"), &foreign.to_string(), |r| r
+                .folder_manifest(foreign_confirmed))?
         );
         assert_eq!(
-            store.folder_member(
-                USER,
-                Some("sibling"),
-                foreign,
-                foreign_confirmed,
-                MEMBER.into()
-            )?,
+            store.read_artifacts(USER, None, Some("sibling"), &foreign.to_string(), |r| r
+                .folder_member(foreign_confirmed, MEMBER.into()))?,
             b"sibling"
         );
         for issue in [foreign, Uuid::nil()] {
@@ -536,6 +558,8 @@ mod tests {
 
         let versions = || {
             Ok(ShowVersions {
+                run_id: None,
+                execution_id: None,
                 name: NAME.into(),
                 before: None,
             })
@@ -545,49 +569,69 @@ mod tests {
                 (
                     "file names",
                     store
-                        .artifact_names(USER, None, issue, Ok(ListNames { after: None }))
+                        .read_artifacts(USER, None, None, &issue.to_string(), |r| {
+                            r.artifact_names(Ok(ListNames {
+                                run_id: None,
+                                execution_id: None,
+                                after: None,
+                            }))
+                        })
                         .map(drop),
                 ),
                 (
                     "file versions",
                     store
-                        .artifact_versions(USER, None, issue, versions())
+                        .read_artifacts(USER, None, None, &issue.to_string(), |r| {
+                            r.artifact_versions(versions())
+                        })
                         .map(drop),
                 ),
                 (
                     "current file",
                     store
-                        .find_artifact_version(USER, None, issue, NAME, None)
+                        .read_artifacts(USER, None, None, &issue.to_string(), |r| {
+                            r.find_artifact_version(NAME, None)
+                        })
                         .map(drop),
                 ),
                 (
                     "exact file",
                     store
-                        .find_artifact_version(USER, None, issue, NAME, Some(1))
+                        .read_artifacts(USER, None, None, &issue.to_string(), |r| {
+                            r.find_artifact_version(NAME, Some(1))
+                        })
                         .map(drop),
                 ),
                 (
                     "file bytes",
                     store
-                        .artifact_content(USER, None, issue, foreign_file)
+                        .read_artifacts(USER, None, None, &issue.to_string(), |r| {
+                            r.artifact_content(foreign_file)
+                        })
                         .map(drop),
                 ),
                 (
                     "current folder",
                     store
-                        .folder_current(USER, None, issue, NAME.into())
+                        .read_artifacts(USER, None, None, &issue.to_string(), |r| {
+                            r.folder_current(NAME.into())
+                        })
                         .map(drop),
                 ),
                 (
                     "folder manifest",
                     store
-                        .folder_manifest(USER, None, issue, foreign_folder)
+                        .read_artifacts(USER, None, None, &issue.to_string(), |r| {
+                            r.folder_manifest(foreign_folder)
+                        })
                         .map(drop),
                 ),
                 (
                     "folder member",
                     store
-                        .folder_member(USER, None, issue, foreign_folder, MEMBER.into())
+                        .read_artifacts(USER, None, None, &issue.to_string(), |r| {
+                            r.folder_member(foreign_folder, MEMBER.into())
+                        })
                         .map(drop),
                 ),
             ] {
@@ -599,16 +643,24 @@ mod tests {
         }
         for result in [
             store
-                .find_artifact_version(USER, None, local, NAME, Some(4))
+                .read_artifacts(USER, None, None, &local.to_string(), |r| {
+                    r.find_artifact_version(NAME, Some(4))
+                })
                 .map(drop),
             store
-                .artifact_content(USER, None, local, foreign_file)
+                .read_artifacts(USER, None, None, &local.to_string(), |r| {
+                    r.artifact_content(foreign_file)
+                })
                 .map(drop),
             store
-                .folder_manifest(USER, None, local, foreign_folder)
+                .read_artifacts(USER, None, None, &local.to_string(), |r| {
+                    r.folder_manifest(foreign_folder)
+                })
                 .map(drop),
             store
-                .folder_member(USER, None, local, foreign_folder, MEMBER.into())
+                .read_artifacts(USER, None, None, &local.to_string(), |r| {
+                    r.folder_member(foreign_folder, MEMBER.into())
+                })
                 .map(drop),
         ] {
             assert!(matches!(result, Err(Error::MissingArtifact)), "{result:?}");

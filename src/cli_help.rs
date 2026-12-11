@@ -687,7 +687,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                 });
             }
             if kind == Run {
-                sub.mut_subcommands(|verb| {
+                sub.about("Read artifacts in the run’s project. Attach non-folder evidence with a live claim.").mut_subcommands(|verb| {
                     if verb.get_name() == "attach" {
                         verb.mut_arg("folder", |arg| arg.hide(true))
                             .mut_group("artifact_input", |group| {
@@ -700,7 +700,8 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                                 group.arg(clap::builder::Resettable::Reset).args(visible)
                             })
                     } else {
-                        verb.hide(true)
+                        let visible = matches!(verb.get_name(), "list" | "show" | "get" | "current");
+                        verb.hide(!visible)
                     }
                 })
             } else {
@@ -1011,7 +1012,10 @@ mod tests {
             visible_subs(Kind::Run, &["journal"]),
             vec!["show", "append"]
         );
-        assert_eq!(visible_subs(Kind::Run, &["artifact"]), vec!["attach"]);
+        assert_eq!(
+            visible_subs(Kind::Run, &["artifact"]),
+            vec!["list", "show", "attach", "current", "get"]
+        );
         assert_eq!(
             visible_subs(Kind::Integration, &["project"]),
             vec!["list", "show"]

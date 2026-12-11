@@ -3,7 +3,7 @@ use crate::artifacts::{
     ArtifactName, ArtifactRevision, ListNames, NamePage, ShowVersions, Version, VersionPage,
     check_name,
 };
-use crate::store::{Error, Result, Store, folders, issues};
+use crate::store::{Error, Result, folders};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 const PAGE_SIZE: usize = 32;
@@ -62,21 +62,14 @@ pub(in crate::store) fn ensure_new_upload_request(
     Ok(())
 }
 
-impl Store {
-    pub fn find_artifact_version<'a>(
-        &self,
-        key: &str,
-        project: Option<&str>,
-        issue: impl Into<issues::OwnerIssueOperand<'a>>,
-        name: &str,
-        version: Option<i64>,
-    ) -> Result<Version> {
-        let (tx, issue) = self.artifact_read_scope(key, project, issue)?;
+impl super::ArtifactRead<'_> {
+    pub fn find_artifact_version(self, name: &str, version: Option<i64>) -> Result<Version> {
+        let Self { tx, issue } = self;
         check_name(name)?;
         if version.is_some_and(|version| version < 1) {
             return Err(Error::Invalid("expected a positive artifact version"));
         }
-        Self::artifact_at_or_before(&tx, &issue, name, version.unwrap_or(i64::MAX))?
+        Self::artifact_at_or_before(tx, &issue, name, version.unwrap_or(i64::MAX))?
             .filter(|item| version.is_none_or(|version| item.version == version))
             .ok_or(Error::MissingArtifact)
     }
@@ -93,14 +86,8 @@ impl Store {
             .optional()?)
     }
 
-    pub(crate) fn artifact_names<'a>(
-        &self,
-        key: &str,
-        project: Option<&str>,
-        issue: impl Into<issues::OwnerIssueOperand<'a>>,
-        query: Result<ListNames>,
-    ) -> Result<NamePage> {
-        let (tx, issue) = self.artifact_read_scope(key, project, issue)?;
+    pub(crate) fn artifact_names(self, query: Result<ListNames>) -> Result<NamePage> {
+        let Self { tx, issue } = self;
         let query = query?;
         if let Some(after) = &query.after {
             check_name(after)?;
@@ -118,27 +105,21 @@ impl Store {
             if items.len() == PAGE_SIZE {
                 break Some(after.to_owned());
             }
-            let current = Self::artifact_at_or_before(&tx, &issue, &name, i64::MAX)?
+            let current = Self::artifact_at_or_before(tx, &issue, &name, i64::MAX)?
                 .ok_or(Error::MissingArtifact)?;
             items.push(ArtifactName { name, current });
         };
         Ok(NamePage { items, next_after })
     }
 
-    pub(crate) fn artifact_versions<'a>(
-        &self,
-        key: &str,
-        project: Option<&str>,
-        issue: impl Into<issues::OwnerIssueOperand<'a>>,
-        query: Result<ShowVersions>,
-    ) -> Result<VersionPage> {
-        let (tx, issue) = self.artifact_read_scope(key, project, issue)?;
-        let ShowVersions { name, before } = query?;
+    pub(crate) fn artifact_versions(self, query: Result<ShowVersions>) -> Result<VersionPage> {
+        let Self { tx, issue } = self;
+        let ShowVersions { name, before, .. } = query?;
         check_name(&name)?;
         if before.is_some_and(|version| version < 1) {
             return Err(Error::Invalid("before must be a positive artifact version"));
         }
-        let current = Self::artifact_at_or_before(&tx, &issue, &name, i64::MAX)?
+        let current = Self::artifact_at_or_before(tx, &issue, &name, i64::MAX)?
             .ok_or(Error::MissingArtifact)?;
         let upper_bound = before.unwrap_or(current.version).min(current.version) - 1;
         let mut history = tx
@@ -158,7 +139,7 @@ impl Store {
             let manifest = if metadata.kind.is_blob() {
                 None
             } else {
-                Some(folders::manifest(&tx, &issue, &metadata.version_id)?)
+                Some(folders::manifest(tx, &issue, &metadata.version_id)?)
             };
             Ok(ArtifactRevision { metadata, manifest })
         };
