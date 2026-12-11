@@ -1,4 +1,8 @@
-use std::{fs::File, io::Read, path::PathBuf};
+use std::{
+    fs::File,
+    io::{self, IsTerminal, Read},
+    path::PathBuf,
+};
 
 use anyhow::{Context, Result, ensure};
 use reqwest::Method;
@@ -40,9 +44,9 @@ pub(crate) enum Command {
         /// Reuse this ID to retry the same write.
         #[arg(long, default_value_t = Uuid::new_v4(), hide_default_value = true)]
         request_id: Uuid,
-        /// UTF-8 file containing the new entry.
+        /// UTF-8 entry text; use "-" to read from stdin.
         #[arg(long)]
-        file: PathBuf,
+        body: String,
     },
     /// Replace the live journal body at an observed version.
     Rewrite {
@@ -76,6 +80,33 @@ fn read_text(file: PathBuf, limit: usize) -> Result<String> {
     Ok(text)
 }
 
+fn read_append_body(body: String) -> Result<String> {
+    if body != "-" {
+        ensure!(
+            body.len() <= JOURNAL_ENTRY_LIMIT,
+            "journal input exceeds {JOURNAL_ENTRY_LIMIT} bytes"
+        );
+        return Ok(body);
+    }
+
+    let stdin = io::stdin();
+    ensure!(
+        !stdin.is_terminal(),
+        "--body - requires a pipe or input redirection"
+    );
+    let mut bytes = Vec::new();
+    stdin
+        .lock()
+        .take((JOURNAL_ENTRY_LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .context("could not read journal entry from stdin")?;
+    ensure!(
+        bytes.len() <= JOURNAL_ENTRY_LIMIT,
+        "journal input exceeds {JOURNAL_ENTRY_LIMIT} bytes"
+    );
+    String::from_utf8(bytes).context("journal stdin must be valid UTF-8")
+}
+
 impl Command {
     pub fn run(self, server: &str, project: Option<&str>, explicit_instance: bool) -> Result<()> {
         use crate::api_key::Kind;
@@ -99,7 +130,7 @@ impl Command {
                 Self::Append {
                     state,
                     request_id,
-                    file,
+                    body,
                 } => {
                     ensure!(
                         project.is_none() && !explicit_instance && state.is_none(),
@@ -111,7 +142,7 @@ impl Command {
                         &serde_json::json!({
                             "execution_id": execution,
                             "request_id": request_id,
-                            "entry": read_text(file, JOURNAL_ENTRY_LIMIT)?,
+                            "entry": read_append_body(body)?,
                         }),
                     )
                 }
@@ -143,13 +174,13 @@ impl Command {
             Self::Append {
                 state,
                 request_id,
-                file,
+                body,
             } => api.post(
                 &path(&project, state.context("journal append requires --state")?)?,
                 &key,
                 &Append {
                     request_id,
-                    entry: read_text(file, JOURNAL_ENTRY_LIMIT)?,
+                    entry: read_append_body(body)?,
                 },
             ),
             Self::Rewrite {

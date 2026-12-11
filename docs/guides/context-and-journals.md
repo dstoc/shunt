@@ -71,14 +71,14 @@ If context exceeds a launch limit, Shunt holds the launch instead of dropping re
 
 A journal is shared by agents in one project and workflow state. Agents in another project have a different journal even when they use the same workflow. Use it for findings that later or concurrent agents should see without changing their launch context.
 
-From an admitted run, read the current body and version with `shunt journal show`. Shunt uses the run’s project and state. To append a note for later runs in the same project and state, use `shunt journal append --file entry.txt`. Neither command accepts a project or state selector with a run key; `journal show` reads the live version only. If an append fails after it may have reached the server, retry with the same file and `--request-id UUID` using the ID from stderr.
+From an admitted run, read the current body and version with `shunt journal show`. Shunt uses the run’s project and state. To append a note for later runs in the same project and state, use `shunt journal append --body "Found a faster test command."` or `shunt journal append --body - < entry.txt`. Neither command accepts a project or state selector with a run key; `journal show` reads the live version only. If an append fails after it may have reached the server, retry with the same text and `--request-id UUID` using the ID from stderr.
 
-Select a project and set `state` to its workflow state UUID. `read-journals` permits `show` and `history` in granted projects. `manage-journals` includes those reads and also permits append and rewrite. Put the text to append in `entry.txt` or the replacement body in `replacement.txt`.
+Select a project and set `state` to its workflow state UUID. `read-journals` permits `show` and `history` in granted projects. `manage-journals` includes those reads and also permits append and rewrite. Pass append text with `--body`, or use `--body -` to read it from stdin. Put replacement text in `replacement.txt`.
 
 ```sh
 shunt --project work/default journal show --state "$state"
 shunt --project work/default journal append --state "$state" \
-    --file entry.txt
+    --body - < entry.txt
 shunt --project work/default journal history --state "$state"
 shunt --project work/default journal show --state "$state" --version 1
 shunt --project work/default journal rewrite --state "$state" \
