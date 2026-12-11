@@ -150,7 +150,7 @@ fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Re
         store.append_agent_comment(&key, scope, target, comment(format!("comment {index}")))?;
     }
     store.append_agent_comment(&key, scope, peer, comment("unclaimed comment".into()))?;
-    let version = store.show_for_agent(&key, scope, target)?.version;
+    let version = store.show_for_agent(&key, scope, target)?.issue.version;
     store.claim_issue(
         run,
         &key,
@@ -162,8 +162,8 @@ fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Re
         |_, _| Ok(None),
     )?;
 
-    assert!(store.show_for_agent(&key, scope, target)?.claimed);
-    assert!(!store.show_for_agent(&key, scope, peer)?.claimed);
+    assert!(store.show_for_agent(&key, scope, target)?.issue.claimed);
+    assert!(!store.show_for_agent(&key, scope, peer)?.issue.claimed);
     let absent_state = store.list_issues_for_agent(
         &key,
         scope,
@@ -287,6 +287,36 @@ fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Re
         store.list_comments_for_agent(&key, scope, target, history(Some(33))),
         Err(Error::Unauthorized)
     ));
+    Ok(())
+}
+
+#[test]
+fn run_show_bounds_direct_relations_in_uuid_order() -> anyhow::Result<()> {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let center = issue(&mut store);
+    let (run, key, execution) = launch(&mut store);
+    let mut prerequisites = Vec::new();
+    let mut dependents = Vec::new();
+    for _ in 0..33 {
+        let before = issue(&mut store);
+        let after = issue(&mut store);
+        store.set_blocker("test-user", center, before, true)?;
+        store.set_blocker("test-user", after, center, true)?;
+        prerequisites.push(before);
+        dependents.push(after);
+    }
+    prerequisites.sort();
+    dependents.sort();
+    let view = serde_json::to_value(store.show_for_agent(&key, (run, execution), center)?)?;
+    let expected: Vec<_> = prerequisites[..32]
+        .iter()
+        .map(|id| json!({"issue_id":id,"canonical_issue_id":id}))
+        .collect();
+    assert_eq!(view["blocked_by"], json!(expected));
+    assert_eq!(view["blocks"], json!(dependents[..32]));
+    assert_eq!(view["blocked_by_truncated"], true);
+    assert_eq!(view["blocks_truncated"], true);
     Ok(())
 }
 

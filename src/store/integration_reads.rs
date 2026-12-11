@@ -1,4 +1,4 @@
-//! Narrow shared issue views for a project-scoped read grant.
+//! Bounded issue relationships for admitted runs and project-scoped integrations.
 use super::*;
 use crate::integration_grant::Capability;
 use external_project_grants::GrantScope;
@@ -15,9 +15,15 @@ enum Relation {
     DuplicateOf,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PeerScope<'a> {
+    Run(&'a str),
+    Integration(&'a external_project_grants::GrantObservation),
+}
+
 fn visible_peers(
     tx: &Transaction<'_>,
-    grant: &external_project_grants::GrantObservation,
+    scope: PeerScope<'_>,
     issue: &str,
     relation: Relation,
     limit: usize,
@@ -29,23 +35,24 @@ fn visible_peers(
     };
     // Filter before limiting. Keep the indexed relation lookup on the outer
     // side of the join, so SQLite can stop after the last visible peer.
+    let (predicate, binding) = match scope {
+        PeerScope::Run(project) => ("i.project_id=?2", project.to_owned()),
+        PeerScope::Integration(grant) if grant.scope == GrantScope::All => ("1", String::new()),
+        PeerScope::Integration(grant) => (
+            "EXISTS(SELECT 1 FROM external_project_grant_members
+                    WHERE grant_id=?2 AND project_id=i.project_id)",
+            grant.grant_id.to_string(),
+        ),
+    };
     let sql = format!(
         "SELECT p.peer,i.project_id FROM ({peers}) p
          CROSS JOIN issues i ON i.id=p.peer
-         WHERE ?2 OR EXISTS(SELECT 1 FROM external_project_grant_members
-                            WHERE grant_id=?3 AND project_id=i.project_id)
-         ORDER BY p.peer LIMIT ?4"
+         WHERE {predicate} ORDER BY p.peer LIMIT ?3"
     );
     let mut stmt = tx.prepare_cached(&sql)?;
-    let rows = stmt.query_map(
-        params![
-            issue,
-            grant.scope == GrantScope::All,
-            grant.grant_id.to_string(),
-            limit
-        ],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let rows = stmt.query_map(params![issue, binding, limit], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -67,6 +74,41 @@ fn canonical_in_project(tx: &Transaction<'_>, issue: &str, project: &str) -> Res
     .ok_or(Error::InvalidActivity)
 }
 
+#[derive(serde::Serialize, ts_rs::TS)]
+pub(super) struct DirectRelations {
+    blocked_by: Vec<BlockerRef>,
+    blocked_by_truncated: bool,
+    blocks: Vec<String>,
+    blocks_truncated: bool,
+}
+
+pub(super) fn direct_relations(
+    tx: &Transaction<'_>,
+    scope: PeerScope<'_>,
+    issue: &str,
+) -> Result<DirectRelations> {
+    let mut blockers = visible_peers(tx, scope, issue, Relation::BlockedBy, RELATION_PAGE + 1)?;
+    let blocked_by_truncated = blockers.len() > RELATION_PAGE;
+    blockers.truncate(RELATION_PAGE);
+    let mut blocked_by = Vec::with_capacity(blockers.len());
+    for (issue_id, peer_project) in blockers {
+        let canonical_issue_id = canonical_in_project(tx, &issue_id, &peer_project)?;
+        blocked_by.push(BlockerRef {
+            issue_id,
+            canonical_issue_id,
+        });
+    }
+    let mut dependents = visible_peers(tx, scope, issue, Relation::Blocks, RELATION_PAGE + 1)?;
+    let blocks_truncated = dependents.len() > RELATION_PAGE;
+    dependents.truncate(RELATION_PAGE);
+    Ok(DirectRelations {
+        blocked_by,
+        blocked_by_truncated,
+        blocks: dependents.into_iter().map(|(id, _)| id).collect(),
+        blocks_truncated,
+    })
+}
+
 impl Store {
     pub(crate) fn show_project_issue_for_integration(
         &self,
@@ -84,6 +126,8 @@ impl Store {
         )?;
         let id = issues::resolve_project_path_issue(&tx, project, reference)?;
         let issue = id.to_string();
+        let scope = PeerScope::Integration(&grant);
+        let relations = direct_relations(&tx, scope, &issue)?;
         let mut detail = tx.query_row(
             concat!(
                 "SELECT i.number,i.task,i.description,i.version,i.workflow_id,h.revision,
@@ -117,36 +161,20 @@ impl Store {
                     proposal_status: row.get(11)?,
                     labels: Vec::new(),
                     duplicate_of: None,
-                    blocked_by: Vec::new(),
-                    blocked_by_truncated: false,
-                    blocks: Vec::new(),
-                    blocks_truncated: false,
+                    blocked_by: relations.blocked_by,
+                    blocked_by_truncated: relations.blocked_by_truncated,
+                    blocks: relations.blocks,
+                    blocks_truncated: relations.blocks_truncated,
                 })
             },
         )?;
         detail.labels = issue_labels::read(&tx, &issue)?;
         if let Some((target, peer_project)) =
-            visible_peers(&tx, &grant, &issue, Relation::DuplicateOf, 1)?.pop()
+            visible_peers(&tx, scope, &issue, Relation::DuplicateOf, 1)?.pop()
         {
             canonical_in_project(&tx, &target, &peer_project)?;
             detail.duplicate_of = Some(target);
         }
-        let mut blockers =
-            visible_peers(&tx, &grant, &issue, Relation::BlockedBy, RELATION_PAGE + 1)?;
-        detail.blocked_by_truncated = blockers.len() > RELATION_PAGE;
-        blockers.truncate(RELATION_PAGE);
-        for (issue_id, peer_project) in blockers {
-            let canonical_issue_id = canonical_in_project(&tx, &issue_id, &peer_project)?;
-            detail.blocked_by.push(BlockerRef {
-                issue_id,
-                canonical_issue_id,
-            });
-        }
-        let mut dependents =
-            visible_peers(&tx, &grant, &issue, Relation::Blocks, RELATION_PAGE + 1)?;
-        detail.blocks_truncated = dependents.len() > RELATION_PAGE;
-        dependents.truncate(RELATION_PAGE);
-        detail.blocks = dependents.into_iter().map(|(id, _)| id).collect();
         Ok(detail)
     }
 }

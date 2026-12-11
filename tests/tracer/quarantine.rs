@@ -888,8 +888,6 @@ fn foreign_handoff_filters_claim_view_and_replay_but_keeps_owner_proof() {
     let first = create_named(&instance, "foreign-only parent");
     let second = create_named(&instance, "mixed parent");
     let (stream, run, execution) = admit_named(&instance);
-    let first_claim = claim_issue(origin, &run, execution, &first);
-    let second_claim = claim_issue(origin, &run, execution, &second);
     let run_id = run["run_id"].as_str().unwrap();
     let key = run["run_key"].as_str().unwrap();
     let project: Value = http()
@@ -958,7 +956,53 @@ fn foreign_handoff_filters_claim_view_and_replay_but_keeps_owner_proof() {
             assert!(!payload.contains(private));
         }
     };
+    // Inspect a candidate and its dependents before taking any claims.
+    let run_issue = |verb: &str, issue: &str| {
+        command()
+            .env("SHUNT_SERVER", origin)
+            .env("SHUNT_API_KEY", key)
+            .env("SHUNT_AGENT_RUN", run_id)
+            .env("SHUNT_AGENT_EXECUTION", execution.to_string())
+            .args(["issue", verb, issue])
+            .output()
+            .unwrap()
+    };
+    let put = reqwest::Method::PUT;
+    let delete = reqwest::Method::DELETE;
+    assert_eq!(set(url, put.clone(), &first, foreign, owner), 204);
+    let hidden = ok(run_issue("show", "1"));
+    assert_eq!(hidden["issue_id"], first);
+    assert_eq!(hidden["effective_status"], "blocked");
+    assert_eq!(hidden["blocked_by"], json!([]));
+    assert_eq!(hidden["blocked_by_truncated"], false);
+    assert_private(&hidden);
+    for reference in [foreign, "work/ops/1"] {
+        let denied = run_issue("show", reference);
+        assert!(!denied.status.success() && denied.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("HTTP 404"));
+    }
+    assert_eq!(set(url, put.clone(), &first, &local, owner), 204);
+    assert_eq!(set(url, put, foreign, &local, owner), 204);
+    let mixed = ok(run_issue("show", &first));
+    assert_eq!(
+        mixed["blocked_by"],
+        json!([{"issue_id":local,"canonical_issue_id":local}])
+    );
+    assert_private(&mixed);
+    let candidate = ok(run_issue("show", &local));
+    assert_eq!(candidate["claimed"], false);
+    assert_eq!(candidate["blocks"], json!([first]));
+    assert_eq!(candidate["blocks_truncated"], false);
+    assert_private(&candidate);
+    assert!(!run_issue("actions", &local).status.success());
+    assert_eq!(set(url, delete.clone(), &first, foreign, owner), 204);
+    assert_eq!(set(url, delete.clone(), &first, &local, owner), 204);
+    assert_eq!(set(url, delete, foreign, &local, owner), 204);
+
+    let first_claim = claim_issue(origin, &run, execution, &first);
+    let second_claim = claim_issue(origin, &run, execution, &second);
     let first_before = inspect(&first_claim);
+    assert_eq!(ok(run_issue("actions", &first)), first_before);
     assert_eq!(first_before["has_effective_blocker"], false);
     assert_eq!(
         handoff(

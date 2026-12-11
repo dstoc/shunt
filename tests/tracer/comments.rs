@@ -744,6 +744,10 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
             "workflow_state_kind": "active",
             "effective_status": "ready",
             "claimed": false,
+            "blocked_by": [],
+            "blocked_by_truncated": false,
+            "blocks": [],
+            "blocks_truncated": false,
         })
     );
     assert_eq!(run_view(&issue), observed);
@@ -984,6 +988,10 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
             "state_entry_version": null,
             "workflow_revision": shunt::workflow::WORKFLOW_REVISION,
             "claimed": false,
+            "blocked_by": [],
+            "blocked_by_truncated": false,
+            "blocks": [],
+            "blocks_truncated": false,
         })
     );
     let listed = instance.issue(&["comments", &issue]);

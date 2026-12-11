@@ -128,6 +128,25 @@ pub(crate) struct AgentIssueView {
     pub(crate) claimed: bool,
 }
 
+#[derive(serde::Serialize, ts_rs::TS)]
+pub(crate) struct AgentIssueDetail {
+    #[serde(flatten)]
+    pub(super) issue: AgentIssueView,
+    #[serde(flatten)]
+    relations: integration_reads::DirectRelations,
+}
+
+fn agent_detail(tx: &Transaction<'_>, project: &str, id: Uuid) -> Result<AgentIssueDetail> {
+    Ok(AgentIssueDetail {
+        issue: read_agent_issue(tx, id)?,
+        relations: integration_reads::direct_relations(
+            tx,
+            integration_reads::PeerScope::Run(project),
+            &id.to_string(),
+        )?,
+    })
+}
+
 impl Store {
     /// Resolve a project only after authenticating the admitted execution.
     pub(super) fn with_run_project<T>(
@@ -188,10 +207,10 @@ impl Store {
         actor: (Uuid, Uuid),
         selected: &str,
         reference: &str,
-    ) -> Result<AgentIssueView> {
+    ) -> Result<AgentIssueDetail> {
         self.with_run_project(key, actor, |tx, project| {
             let id = resolve_agent_show_reference(tx, project, selected, reference)?;
-            read_agent_issue(tx, id)
+            agent_detail(tx, project, id)
         })
     }
 
@@ -200,10 +219,10 @@ impl Store {
         key: &str,
         actor: (Uuid, Uuid),
         id: Uuid,
-    ) -> Result<AgentIssueView> {
+    ) -> Result<AgentIssueDetail> {
         self.with_run_project(key, actor, |tx, project| {
             require_project_issue(tx, project, &id.to_string())?;
-            read_agent_issue(tx, id)
+            agent_detail(tx, project, id)
         })
     }
 

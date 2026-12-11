@@ -25,7 +25,7 @@ use crate::{
         agent_work::Candidate,
         agents::{ActionReceipt, AgentHistory},
         context::{ContextItemRecord, ContextRevisionReceipt, owner::ContextPage},
-        issues::AgentIssueView,
+        issues::AgentIssueDetail,
         journals::{JournalVersionRecord, JournalWriteReceipt, LiveJournal, owner::JournalPage},
         restore::RestoreStatus,
         shared_runs::{SharedRunDetail, SharedRunPage, SharedUsage, SharedUsagePage},
@@ -511,9 +511,9 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             None,
         ),
         ("show", Owner) => owner_show_help(command),
-        ("show", Run) => typed_help::<AgentIssueView>(
+        ("show", Run) => typed_help::<AgentIssueDetail>(
             command,
-            "JSON Output\nThe state entry fields are null if the issue has no entry.",
+            "JSON Output\nThe state entry fields are null if the issue has no entry. Before claiming, inspect blocked_by and blocks for up to 32 direct links each in the run’s project. Other projects can affect effective_status.",
             None,
         ),
         ("queue", Integration) => typed_help::<shunt_api::routed::RoutedQueue>(
@@ -1051,12 +1051,12 @@ mod tests {
                 Kind::Owner,
                 &["issue", "show"][..],
                 "OwnerIssueDetail",
-                Some("AgentIssueView"),
+                Some("AgentIssueDetail"),
             ),
             (
                 Kind::Run,
                 &["issue", "show"],
-                "AgentIssueView",
+                "AgentIssueDetail",
                 Some("OwnerIssueDetail"),
             ),
             (
