@@ -119,6 +119,8 @@ shunt --instance work workflow edit "$workflow_id" workflow.json
 
 Set `workflow_id` to a UUID from `workflow list`. Edit the file before submitting it, preserving its ID, observed revision, and the IDs of retained states. A state ID cannot change category. Edits publish a new revision without moving issues out of their current state. Use `workflow show ID --revision N` to read an earlier revision. To create a separate workflow, use `workflow create FILE` with a new workflow UUID, unique name, its own state and transition IDs, and no `revision` field.
 
+To read a JSON definition from stdin, use `workflow create -` or `workflow edit ID -`.
+
 To change the workflow used for future issues, read `default_workflow_revision` from `project show`, then use `project set-default-workflow WORKFLOW_ID --base-revision REVISION` in the selected project. It does not move existing issues.
 
 ## Grant an integration access

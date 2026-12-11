@@ -5,6 +5,7 @@ mod auth;
 mod backup;
 mod cli_config;
 mod cli_help;
+mod cli_input;
 mod client;
 mod credentials;
 mod deployment;
@@ -190,14 +191,14 @@ enum Workflow {
     },
     /// Create a shared workflow from a JSON definition.
     Create {
-        /// JSON workflow definition file.
+        /// JSON workflow definition file, or "-" to read from stdin.
         file: std::path::PathBuf,
     },
     /// Publish an edited workflow definition.
     Edit {
         /// Workflow UUID.
         id: Uuid,
-        /// JSON workflow definition file.
+        /// JSON workflow definition file, or "-" to read from stdin.
         file: std::path::PathBuf,
     },
     /// Retire an unused workflow.
@@ -213,7 +214,7 @@ enum Workflow {
 impl Workflow {
     fn run(self, endpoint: &str) -> Result<()> {
         use shunt::workflow_graph::{MAX_WORKFLOW_EDIT_BYTES, WorkflowDefinition};
-        use std::io::{Read, Write};
+        use std::io::Write;
         let api = client::Api::new(endpoint)?;
         let key = crate::api_key::read()?;
         let request = match self {
@@ -251,14 +252,7 @@ impl Workflow {
                     Self::List { .. } | Self::Show { .. } | Self::Retire { .. } => unreachable!(),
                 };
                 let limit = MAX_WORKFLOW_EDIT_BYTES * 4;
-                let mut bytes = Vec::new();
-                std::fs::File::open(file)?
-                    .take(limit as u64 + 1)
-                    .read_to_end(&mut bytes)?;
-                anyhow::ensure!(
-                    bytes.len() <= limit,
-                    "workflow definition file exceeds {limit} bytes"
-                );
+                let bytes = cli_input::file_or_stdin(file, limit, "workflow definition")?;
                 let definition: WorkflowDefinition = serde_json::from_slice(&bytes)?;
                 let bytes = serde_json::to_vec(&definition)?;
                 anyhow::ensure!(

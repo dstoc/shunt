@@ -1,9 +1,3 @@
-use std::{
-    fs::File,
-    io::{self, IsTerminal, Read},
-    path::PathBuf,
-};
-
 use anyhow::{Context, Result, ensure};
 use reqwest::Method;
 use shunt::context::{JOURNAL_BODY_LIMIT, JOURNAL_ENTRY_LIMIT};
@@ -11,7 +5,7 @@ pub(crate) use shunt_api::journals::{Append, Rewrite};
 use uuid::Uuid;
 
 use crate::{
-    client,
+    cli_input, client,
     issue_reference::{project_path, selected_project},
     print_json,
 };
@@ -59,9 +53,9 @@ pub(crate) enum Command {
         /// Current version from journal show.
         #[arg(long)]
         base_version: i64,
-        /// UTF-8 file containing the replacement journal.
+        /// UTF-8 replacement text; use "-" to read from stdin.
         #[arg(long)]
-        file: PathBuf,
+        body: String,
     },
 }
 
@@ -69,42 +63,6 @@ fn path(reference: &str, state: Uuid) -> Result<String> {
     project_path(reference, |project| {
         format!("/v1/projects/{project}/states/{state}/journal")
     })
-}
-
-fn read_text(file: PathBuf, limit: usize) -> Result<String> {
-    let mut text = String::new();
-    File::open(file)?
-        .take(limit as u64 + 1)
-        .read_to_string(&mut text)?;
-    ensure!(text.len() <= limit, "journal input exceeds {limit} bytes");
-    Ok(text)
-}
-
-fn read_append_body(body: String) -> Result<String> {
-    if body != "-" {
-        ensure!(
-            body.len() <= JOURNAL_ENTRY_LIMIT,
-            "journal input exceeds {JOURNAL_ENTRY_LIMIT} bytes"
-        );
-        return Ok(body);
-    }
-
-    let stdin = io::stdin();
-    ensure!(
-        !stdin.is_terminal(),
-        "--body - requires a pipe or input redirection"
-    );
-    let mut bytes = Vec::new();
-    stdin
-        .lock()
-        .take((JOURNAL_ENTRY_LIMIT + 1) as u64)
-        .read_to_end(&mut bytes)
-        .context("could not read journal entry from stdin")?;
-    ensure!(
-        bytes.len() <= JOURNAL_ENTRY_LIMIT,
-        "journal input exceeds {JOURNAL_ENTRY_LIMIT} bytes"
-    );
-    String::from_utf8(bytes).context("journal stdin must be valid UTF-8")
 }
 
 impl Command {
@@ -142,7 +100,7 @@ impl Command {
                         &serde_json::json!({
                             "execution_id": execution,
                             "request_id": request_id,
-                            "entry": read_append_body(body)?,
+                            "entry": cli_input::text_or_stdin(body, JOURNAL_ENTRY_LIMIT, "journal input")?,
                         }),
                     )
                 }
@@ -180,20 +138,20 @@ impl Command {
                 &key,
                 &Append {
                     request_id,
-                    entry: read_append_body(body)?,
+                    entry: cli_input::text_or_stdin(body, JOURNAL_ENTRY_LIMIT, "journal input")?,
                 },
             ),
             Self::Rewrite {
                 state,
                 request_id,
                 base_version,
-                file,
+                body,
             } => api
                 .request(Method::PUT, &path(&project, state)?, &key)
                 .json(&Rewrite {
                     request_id,
                     base_version,
-                    body: read_text(file, JOURNAL_BODY_LIMIT)?,
+                    body: cli_input::text_or_stdin(body, JOURNAL_BODY_LIMIT, "journal input")?,
                 }),
         };
         print_json(&client::request_bounded(request, 512 * 1024)?)

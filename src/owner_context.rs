@@ -1,4 +1,4 @@
-use std::{fs::File, io::Read, path::PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Result, ensure};
 use reqwest::{Method, header::CONTENT_TYPE};
@@ -8,14 +8,14 @@ pub(crate) use shunt_api::context::PUT_LIMIT;
 use uuid::Uuid;
 
 use crate::{
-    client,
+    cli_input, client,
     issue_reference::{project_path, selected_project},
     print_json,
 };
 
 pub(crate) const ITEMS: &str = "/v1/context/items";
 pub(crate) const SHARED_ITEMS: &str = "/v1/context/shared/items";
-const FILE_LIMIT: u64 = 2 * 1024 * 1024;
+const FILE_LIMIT: usize = 2 * 1024 * 1024;
 const RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize, ts_rs::TS)]
@@ -51,14 +51,14 @@ pub(crate) enum Command {
         #[arg(long)]
         shared: bool,
     },
-    /// Create or replace one context item from a JSON file.
+    /// Create or replace one context item from JSON.
     Put {
         /// New or existing context item UUID.
         item: Uuid,
         /// Current item revision, or 0 for a new item.
         #[arg(long)]
         base_revision: i64,
-        /// JSON context item file.
+        /// JSON context item file, or "-" to read from stdin.
         #[arg(long)]
         file: PathBuf,
     },
@@ -114,16 +114,9 @@ impl Command {
                 base_revision,
                 file,
             } => {
-                let mut data = Vec::new();
-                File::open(file)?
-                    .take(FILE_LIMIT + 1)
-                    .read_to_end(&mut data)?;
-                ensure!(
-                    data.len() as u64 <= FILE_LIMIT,
-                    "context item file exceeds 2 MiB"
-                );
+                let data = cli_input::file_or_stdin(&file, FILE_LIMIT, "context item")?;
                 let data = serde_json::from_slice(&data)
-                    .map_err(|_| anyhow::anyhow!("invalid context item file"))?;
+                    .map_err(|_| anyhow::anyhow!("invalid context item JSON"))?;
                 let body = serde_json::to_vec(&Put {
                     base_revision,
                     item: data,

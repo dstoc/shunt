@@ -24,6 +24,8 @@ shunt --project work/default context delete "$item" --base-revision 1
 shunt --project work/default context show "$item" --revision 1
 ```
 
+Use `--file -` to read a context item from stdin.
+
 Use revision `0` to create an item. For an edit or deletion, use the current revision from `context show`; if it is stale, read again before writing. Deleting an item removes it from future resolution, not from history. Use `show --revision N` to read a retained revision even after deletion. Use `list --cursor` with the returned `next_cursor` to continue a listing at the same cutoff.
 
 ### Choose a scope
@@ -73,7 +75,7 @@ A journal is shared by agents in one project and workflow state. Agents in anoth
 
 From an admitted run, read the current body and version with `shunt journal show`. Shunt uses the run’s project and state. To append a note for later runs in the same project and state, use `shunt journal append --body "Found a faster test command."` or `shunt journal append --body - < entry.txt`. Neither command accepts a project or state selector with a run key; `journal show` reads the live version only. If an append fails after it may have reached the server, retry with the same text and `--request-id UUID` using the ID from stderr.
 
-Select a project and set `state` to its workflow state UUID. `read-journals` permits `show` and `history` in granted projects. `manage-journals` includes those reads and also permits append and rewrite. Pass append text with `--body`, or use `--body -` to read it from stdin. Put replacement text in `replacement.txt`.
+Select a project and set `state` to its workflow state UUID. `read-journals` permits `show` and `history` in granted projects. `manage-journals` includes those reads and also permits append and rewrite. Pass append or replacement text with `--body`, or use `--body -` to read it from stdin. A rewrite still requires the current journal version.
 
 ```sh
 shunt --project work/default journal show --state "$state"
@@ -82,7 +84,7 @@ shunt --project work/default journal append --state "$state" \
 shunt --project work/default journal history --state "$state"
 shunt --project work/default journal show --state "$state" --version 1
 shunt --project work/default journal rewrite --state "$state" \
-    --base-version "$version" --file replacement.txt
+    --base-version "$version" --body - < replacement.txt
 ```
 
 The first append creates version 1. Read the current version before rewriting; use version 0 to create a new journal by rewriting with nonblank text. Prior bodies stay readable. Pass the returned `next_cursor` to `history --cursor` to continue the same history scan. If the outcome is uncertain, repeat the same command and text as the same authenticated writer, adding `--request-id UUID` with the ID from stderr.

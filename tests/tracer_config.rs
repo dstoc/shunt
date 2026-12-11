@@ -2754,7 +2754,7 @@ async fn run_journal_show_reads_only_its_live_journal_in_one_request() {
             EXECUTION,
             "--request-id",
             RUN,
-            "--file",
+            "--body",
             "-",
             "--base-version",
             "0",
@@ -2935,8 +2935,8 @@ async fn scoped_journal_commands_use_exactly_one_project_state_request() {
         axum::serve(listener, app).await.unwrap();
     });
     let entry = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(entry.path(), "journal text").unwrap();
-    let file = entry.path().to_str().unwrap();
+    let replacement = format!("  café {}\n", "x".repeat(8192));
+    std::fs::write(entry.path(), &replacement).unwrap();
     let run = |project: Option<&str>, args: &[&str]| {
         let mut command = cli();
         command
@@ -2982,18 +2982,21 @@ async fn scoped_journal_commands_use_exactly_one_project_state_request() {
                 ID,
                 "--base-version",
                 "2",
-                "--file",
-                file,
+                "--body",
+                "-",
             ],
             Method::PUT,
             &explicit,
-            Some(json!({"request_id":ID,"base_version":2,"body":"journal text"})),
+            Some(json!({"request_id":ID,"base_version":2,"body":replacement})),
         ),
     ];
     for (n, (args, method, expected_path, body)) in calls.iter().enumerate() {
         let mut command = run((n != 0).then_some("lab/ops"), args);
         if n == 0 {
             command.env("SHUNT_PROJECT", "lab/from-env");
+        }
+        if args.first() == Some(&"rewrite") {
+            command.stdin(std::fs::File::open(entry.path()).unwrap());
         }
         assert_eq!(
             parse_report(bounded_output(command).await),
@@ -3027,6 +3030,19 @@ async fn scoped_journal_commands_use_exactly_one_project_state_request() {
         );
         assert!(seen.try_recv().is_err(), "invalid scope reached the server");
     }
+    for args in [
+        &["rewrite", "--base-version", "2", "--file", "-"][..],
+        &["rewrite", "--body", "missing base version"][..],
+        &["rewrite", "--base-version", "2", "--body", "-"][..],
+    ] {
+        let mut cmd = run(Some("lab/ops"), args);
+        let invalid = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(invalid.path(), vec![b'x'; 64 * 1024 + 1]).unwrap();
+        cmd.stdin(std::fs::File::open(invalid.path()).unwrap());
+        let output = bounded_output(cmd).await;
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        assert!(seen.try_recv().is_err(), "{args:?} reached the server");
+    }
     server.abort();
 }
 
@@ -3056,15 +3072,12 @@ async fn integration_context_and_journal_use_one_instance_project_request() {
     });
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("context.json");
-    let text = directory.path().join("entry.txt");
     let payload = json!({
         "scope":{"scope":"project","project_id":"ops"},"position":0,"name":"guide",
         "payload":{"kind":"prompt","body":"fixture","required":true},
     });
     std::fs::write(&file, payload.to_string()).unwrap();
-    std::fs::write(&text, "fixture").unwrap();
     let file = file.to_str().unwrap();
-    let text = text.to_str().unwrap();
     let context = "/instances/work/v1/projects/ops/context/items";
     let item = format!("{context}/{ID}");
     let journal = format!("/instances/work/v1/projects/ops/states/{ID}/journal");
@@ -3139,8 +3152,8 @@ async fn integration_context_and_journal_use_one_instance_project_request() {
                 ID,
                 "--base-version",
                 "1",
-                "--file",
-                text,
+                "--body",
+                "fixture",
             ],
             Method::PUT,
             journal,
@@ -5624,30 +5637,57 @@ async fn remaining_online_commands_make_one_request() {
     ];
 
     for (key, instance, project, args, expected_method, expected_path) in cases {
-        let mut cmd = cli();
-        cmd.env("SHUNT_SERVER", &origin).env("SHUNT_API_KEY", key);
-        if let Some(inst) = instance {
-            cmd.env("SHUNT_INSTANCE", inst);
+        let input = [&wf_create, &wf_edit, &rego_file, &ctx_file]
+            .into_iter()
+            .find_map(|file| {
+                args.iter()
+                    .position(|arg| file.to_str() == Some(arg))
+                    .map(|i| (i, file))
+            });
+        let run = |args: &[&str], file: Option<&std::path::Path>| {
+            let mut cmd = cli();
+            cmd.env("SHUNT_SERVER", &origin).env("SHUNT_API_KEY", key);
+            if let Some(inst) = instance {
+                cmd.env("SHUNT_INSTANCE", inst);
+            }
+            if let Some(proj) = project {
+                cmd.env("SHUNT_PROJECT", proj);
+            }
+            if key == RUN {
+                cmd.env("SHUNT_AGENT_RUN", ID)
+                    .env("SHUNT_AGENT_EXECUTION", ID);
+            }
+            cmd.args(args);
+            if let Some(file) = file {
+                cmd.stdin(std::fs::File::open(file).unwrap());
+            }
+            cmd
+        };
+        let mut check = |output: Output, args: &[&str]| {
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                (
+                    expected_method.clone(),
+                    expected_path.clone(),
+                    format!("Bearer {key}")
+                ),
+                "{args:?}"
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "{args:?} made more than one request"
+            );
+        };
+        check(bounded_output(run(&args, None)).await, &args);
+        if let Some((i, file)) = input {
+            let mut stdin_args = args;
+            stdin_args[i] = "-";
+            check(
+                bounded_output(run(&stdin_args, Some(file))).await,
+                &stdin_args,
+            );
         }
-        if let Some(proj) = project {
-            cmd.env("SHUNT_PROJECT", proj);
-        }
-        if key == RUN {
-            cmd.env("SHUNT_AGENT_RUN", ID)
-                .env("SHUNT_AGENT_EXECUTION", ID);
-        }
-        cmd.args(&args);
-        let output = bounded_output(cmd).await;
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            (expected_method, expected_path, format!("Bearer {key}")),
-            "{args:?}"
-        );
-        assert!(
-            rx.try_recv().is_err(),
-            "{args:?} made more than one request"
-        );
     }
     server.abort();
 }
@@ -5665,8 +5705,8 @@ fn every_cli_request_id_is_optional_and_reported_on_error() {
             ID,
             "--base-version",
             "1",
-            "--file",
-            "entry.txt",
+            "--body",
+            "a replacement",
         ],
         &[
             "artifact",
