@@ -2815,16 +2815,19 @@ async fn run_journal_append_posts_one_scoped_write() {
         );
         axum::serve(listener, app).await.unwrap();
     });
-    let run = |args: &[&str]| {
+    let command = || {
         let mut cmd = cli();
         cmd.env("SHUNT_API_KEY", KEY)
             .env("SHUNT_AGENT_RUN", RUN)
             .env("SHUNT_AGENT_EXECUTION", EXECUTION)
             .env("SHUNT_SERVER", &origin)
             .env("SHUNT_PROJECT", "other/project")
-            .env("SHUNT_INSTANCE", "other")
-            .args(["journal", "append"])
-            .args(args);
+            .env("SHUNT_INSTANCE", "other");
+        cmd
+    };
+    let run = |args: &[&str]| {
+        let mut cmd = command();
+        cmd.args(["journal", "append"]).args(args);
         cmd
     };
     let stdin_file = |input: &[u8]| {
@@ -2864,8 +2867,15 @@ async fn run_journal_append_posts_one_scoped_write() {
         ["--instance", "other"],
         ["--state", EXECUTION],
     ] {
-        let mut cmd = run(&["--body", "-"]);
-        cmd.args(selector).stdin(stdin_file(&[0xff]));
+        let mut cmd = command();
+        if selector[0] == "--project" {
+            cmd.args(selector)
+                .args(["journal", "append", "--body", "-"]);
+        } else {
+            cmd.args(["journal", "append", "--body", "-"])
+                .args(selector);
+        }
+        cmd.stdin(stdin_file(&[0xff]));
         let output = bounded_output(cmd).await;
         assert!(
             !output.status.success() && output.stdout.is_empty(),
