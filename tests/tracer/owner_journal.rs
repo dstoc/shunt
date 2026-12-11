@@ -188,9 +188,28 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
         )
     };
     assert_eq!(agent_append(append_id, entry).status(), 409);
-    let second = ok(agent_append(agent_id, agent_entry));
+    let agent_file = root.path().join("agent-entry.txt");
+    std::fs::write(&agent_file, agent_entry).unwrap();
+    let append_from_cli = || {
+        super::deployment::success(
+            instance
+                .cli()
+                .env("SHUNT_API_KEY", key)
+                .env("SHUNT_AGENT_RUN", run)
+                .env("SHUNT_AGENT_EXECUTION", execution.to_string())
+                .args([
+                    "journal",
+                    "append",
+                    "--request-id",
+                    &agent_id.to_string(),
+                    "--file",
+                ])
+                .arg(&agent_file),
+        )
+    };
+    let second = append_from_cli();
     assert_eq!(second["version"], 2);
-    assert_eq!(ok(agent_append(agent_id, agent_entry)), second);
+    assert_eq!(append_from_cli(), second);
     assert_eq!(
         write(
             Method::POST,

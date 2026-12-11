@@ -2785,6 +2785,86 @@ async fn run_journal_show_reads_only_its_live_journal_in_one_request() {
 }
 
 #[tokio::test]
+async fn run_journal_append_posts_one_scoped_write() {
+    const KEY: &str = "sk-shr-synthetic-journal";
+    const RUN: &str = "a0a796bf-19d7-4275-bda4-603ba52abec6";
+    const EXECUTION: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("entry.txt"), "a finding\n").unwrap();
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
+                let sent = sent.clone();
+                async move {
+                    sent.send((
+                        method,
+                        uri.to_string(),
+                        headers["authorization"].clone(),
+                        body,
+                    ))
+                    .unwrap();
+                    (
+                        StatusCode::CONFLICT,
+                        Json(json!({"error":"fixture conflict"})),
+                    )
+                }
+            },
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let run = || {
+        let mut cmd = cli();
+        cmd.env("SHUNT_API_KEY", KEY)
+            .env("SHUNT_AGENT_RUN", RUN)
+            .env("SHUNT_AGENT_EXECUTION", EXECUTION)
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_PROJECT", "other/project")
+            .env("SHUNT_INSTANCE", "other")
+            .current_dir(directory.path())
+            .args(["journal", "append", "--file", "entry.txt"]);
+        cmd
+    };
+    let output = bounded_output(run()).await;
+    assert!(!output.status.success() && output.stdout.is_empty());
+    let (method, path, bearer, body) = seen.try_recv().unwrap();
+    assert_eq!(method, Method::POST);
+    assert_eq!(path, format!("/v1/agents/{RUN}/journal"));
+    assert_eq!(bearer, format!("Bearer {KEY}"));
+    let id = body["request_id"].as_str().unwrap();
+    assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
+    assert_eq!(
+        body,
+        json!({"execution_id": EXECUTION, "request_id": id, "entry": "a finding\n"})
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("request_id: {id}")));
+    assert!(seen.try_recv().is_err(), "unexpected additional request");
+
+    for selector in [
+        ["--project", "other/project"],
+        ["--instance", "other"],
+        ["--state", EXECUTION],
+    ] {
+        let output = bounded_output({
+            let mut cmd = run();
+            cmd.args(selector);
+            cmd
+        })
+        .await;
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{selector:?}"
+        );
+        assert!(seen.try_recv().is_err(), "{selector:?} reached the server");
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn scoped_journal_commands_use_exactly_one_project_state_request() {
     const OWNER: &str = "sk-shu-fixture-only";
     const STATE: &str = "a0a796bf-19d7-4275-bda4-603ba52abec6";

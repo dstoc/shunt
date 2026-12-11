@@ -34,9 +34,9 @@ pub(crate) enum Command {
     },
     /// Append a UTF-8 entry and record a new version.
     Append {
-        /// Workflow state UUID.
-        #[arg(long)]
-        state: Uuid,
+        /// Workflow state UUID (inferred for an admitted run).
+        #[arg(long, required = crate::api_key::Kind::from_env() != Some(crate::api_key::Kind::Run))]
+        state: Option<Uuid>,
         /// Reuse this ID to retry the same write.
         #[arg(long, default_value_t = Uuid::new_v4(), hide_default_value = true)]
         request_id: Uuid,
@@ -83,17 +83,40 @@ impl Command {
         let key = crate::api_key::read()?;
         let api = client::Api::new(server)?;
         if Kind::of(&key) == Some(Kind::Run) {
-            let Self::Show { state, version } = self else {
-                anyhow::bail!("only journal show is available to a run");
-            };
-            ensure!(
-                project.is_none() && !explicit_instance && state.is_none() && version.is_none(),
-                "run journal show does not accept --project, --instance, --state, or --version"
-            );
             let (run, execution) = crate::agent_ids()?;
-            let request = api
-                .get(&format!("/v1/agents/{run}/journal"), &key)
-                .query(&[("execution_id", execution)]);
+            let path = format!("/v1/agents/{run}/journal");
+            let request = match self {
+                Self::Show { state, version } => {
+                    ensure!(
+                        project.is_none()
+                            && !explicit_instance
+                            && state.is_none()
+                            && version.is_none(),
+                        "run journal show does not accept --project, --instance, --state, or --version"
+                    );
+                    api.get(&path, &key).query(&[("execution_id", execution)])
+                }
+                Self::Append {
+                    state,
+                    request_id,
+                    file,
+                } => {
+                    ensure!(
+                        project.is_none() && !explicit_instance && state.is_none(),
+                        "run journal append does not accept --project, --instance, or --state"
+                    );
+                    api.post(
+                        &path,
+                        &key,
+                        &serde_json::json!({
+                            "execution_id": execution,
+                            "request_id": request_id,
+                            "entry": read_text(file, JOURNAL_ENTRY_LIMIT)?,
+                        }),
+                    )
+                }
+                _ => anyhow::bail!("only journal show and append are available to a run"),
+            };
             return print_json(&client::request_bounded(request, 512 * 1024)?);
         }
         ensure!(
@@ -122,7 +145,7 @@ impl Command {
                 request_id,
                 file,
             } => api.post(
-                &path(&project, state)?,
+                &path(&project, state.context("journal append requires --state")?)?,
                 &key,
                 &Append {
                     request_id,
