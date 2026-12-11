@@ -584,14 +584,15 @@ fn for_kind(command: Command, kind: Kind) -> Command {
             if kind != Run {
                 return journal;
             }
-            journal.about("Read the live journal.").mut_subcommands(|verb| {
-                if verb.get_name() != "show" {
-                    return verb.hide(true);
+            journal.about("Read or append to the live journal.").mut_subcommands(|verb| {
+                match verb.get_name() {
+                    "show" => verb.about("Read the live journal.")
+                        .mut_arg("state", |arg| arg.hide(true).required(false))
+                        .mut_arg("version", |arg| arg.hide(true))
+                        .after_long_help(format!("JSON Output\n\n{}", json_types::<LiveJournal>(None))),
+                    "append" => verb.mut_arg("state", |arg| arg.hide(true).required(false)),
+                    _ => verb.hide(true),
                 }
-                verb.about("Read the live journal.")
-                    .mut_arg("state", |arg| arg.hide(true).required(false))
-                    .mut_arg("version", |arg| arg.hide(true))
-                    .after_long_help(format!("JSON Output\n\n{}", json_types::<LiveJournal>(None)))
             })
         })
         .mut_subcommand("integration", |sub| {
@@ -1006,7 +1007,10 @@ mod tests {
                 && !owner_issue.contains(&"handoff".into())
         );
 
-        assert_eq!(visible_subs(Kind::Run, &["journal"]), vec!["show"]);
+        assert_eq!(
+            visible_subs(Kind::Run, &["journal"]),
+            vec!["show", "append"]
+        );
         assert_eq!(visible_subs(Kind::Run, &["artifact"]), vec!["attach"]);
         assert_eq!(
             visible_subs(Kind::Integration, &["project"]),

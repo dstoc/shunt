@@ -71,7 +71,7 @@ If context exceeds a launch limit, Shunt holds the launch instead of dropping re
 
 A journal is shared by agents in one project and workflow state. Agents in another project have a different journal even when they use the same workflow. Use it for findings that later or concurrent agents should see without changing their launch context.
 
-From an admitted run, read the current body and version with `shunt journal show`. Shunt uses the run’s project and state. The command does not take a project, state, or version selector.
+From an admitted run, read the current body and version with `shunt journal show`. Shunt uses the run’s project and state. To append a note for later runs in the same project and state, use `shunt journal append --file entry.txt`. Neither command accepts a project or state selector with a run key; `journal show` reads the live version only. If an append fails after it may have reached the server, retry with the same file and `--request-id UUID` using the ID from stderr.
 
 Select a project and set `state` to its workflow state UUID. `read-journals` permits `show` and `history` in granted projects. `manage-journals` includes those reads and also permits append and rewrite. Put the text to append in `entry.txt` or the replacement body in `replacement.txt`.
 
