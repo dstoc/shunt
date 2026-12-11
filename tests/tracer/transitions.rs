@@ -428,7 +428,7 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
         assert_eq!(
             agent.finish(
                 origin,
-                &json!({"process":settled["settlement"]["process"],"usage":null})
+                &json!({"process":settled["settlement"]["process"],"usage":null,"log_status":"complete"})
             ),
             settled["settlement"]
         );

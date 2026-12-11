@@ -570,7 +570,7 @@ EOF
     let replay: Value = post(
         &format!("{origin}/v1/runs/{run}/finish"),
         key,
-        json!({"execution_id":execution,"report":{"process":receipt["process"],"usage":null}}),
+        json!({"execution_id":execution,"report":{"process":receipt["process"],"usage":null,"log_status":"complete"}}),
     )
     .error_for_status()
     .unwrap()
@@ -717,7 +717,7 @@ EOF
             assert_eq!(show(peer)["strikes"], 0);
         }
         let finish = json!({"execution_id":execution,"report":{
-            "process":history["settlement"]["process"], "usage":null
+            "process":history["settlement"]["process"], "usage":null, "log_status":"complete"
         }});
         let replay: Value = post(&format!("{origin}/v1/runs/{run}/finish"), key, finish)
             .error_for_status()

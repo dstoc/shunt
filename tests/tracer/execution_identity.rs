@@ -122,7 +122,8 @@ fn competing_executors_keep_one_owner_through_reconnect_finish_and_stop() {
     assert_eq!(settled["logs"][0]["text"], "owner-result\n");
     assert_eq!(settled["settlement"]["process"]["code"], 0);
     assert_eq!(settled["stop_pending"], true);
-    let report = json!({"process":settled["settlement"]["process"], "usage":null});
+    let report =
+        json!({"process":settled["settlement"]["process"], "usage":null, "log_status":"complete"});
     let finish = |id: &str| post("finish", key, json!({"execution_id":id, "report":report}));
     let receipt = finish(&owner_id)
         .error_for_status()
@@ -131,6 +132,17 @@ fn competing_executors_keep_one_owner_through_reconnect_finish_and_stop() {
         .unwrap();
     assert_eq!(receipt, settled["settlement"]);
     assert_eq!(finish(&other_id).status(), 403);
+    let mut altered = report.clone();
+    altered["log_status"] = json!("truncated");
+    assert_eq!(
+        post(
+            "finish",
+            key,
+            json!({"execution_id":owner_id, "report":altered})
+        )
+        .status(),
+        403
+    );
     assert_eq!(observe(&other_id, "stopped"), "stop");
     assert_eq!(instance.history(run), settled);
     let next = issue_id(&instance, "next slot");
