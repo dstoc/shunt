@@ -113,6 +113,10 @@ pub(crate) struct Candidate {
     pub issue: Uuid,
     pub number: i64,
     pub version: i64,
+    // Display only; claim validation uses the issue ID and version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub title: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -203,7 +207,7 @@ const CONSENT_SOURCE: &str = "issue_runner_opt_ins opt INDEXED BY issue_runner_p
 
 fn opt_in_candidates(scope: &str, limit: usize) -> String {
     ordered_candidates(
-        "i.id,i.number,i.version",
+        "i.id,i.number,i.version,i.task",
         CONSENT_SOURCE,
         scope,
         "opt.issue_number",
@@ -280,20 +284,26 @@ fn candidates_for_pair(
             args.push(&pair.effort);
         }
         (
-            candidate_sql("i.id,i.number,i.version", source, &scope, limit),
+            candidate_sql("i.id,i.number,i.version,i.task", source, &scope, limit),
             args,
         )
     };
     let mut query = db.prepare_cached(&sql)?;
     let rows = query.query_map(rusqlite::params_from_iter(args), |row| {
-        Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+        ))
     })?;
     rows.map(|row| {
-        let (issue, number, version) = row?;
+        let (issue, number, version, title) = row?;
         Ok(Candidate {
             issue: parse_id(&issue)?,
             number,
             version,
+            title: Some(title),
         })
     })
     .collect()
@@ -3005,6 +3015,7 @@ destination := {"kind":"agent","pairs":[{"model":"sol","effort":"medium"},{"mode
                 issue: first,
                 number: 1,
                 version: 1,
+                title: None,
             },
         };
         let claim_id = store.take_published_claim(&run.run_key, run.run_id, claim_body())?;
@@ -3038,6 +3049,7 @@ destination := {"kind":"agent","pairs":[{"model":"sol","effort":"medium"}]}"#
                         issue: second,
                         number: 2,
                         version: 1,
+                        title: None,
                     },
                 },
             ),
@@ -3139,6 +3151,7 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
                 issue: first.issue,
                 number: first.number,
                 version: first.version,
+                title: None,
             },
         };
         let id = store.take_published_claim(&run.run_key, run.run_id, claim())?;

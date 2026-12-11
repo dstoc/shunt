@@ -291,6 +291,7 @@ impl Api {
                 let response = self
                     .request(Method::GET, url)
                     .header(reqwest::header::ACCEPT, "text/event-stream")
+                    .header(shunt_api::routed::QUEUE_TITLES_HEADER, "true")
                     .send()
                     .await
                     .map_err(|_| anyhow::anyhow!("Shunt queue is unavailable"))?;
@@ -605,7 +606,7 @@ pub(crate) fn catalog() -> Value {
     routed_transition["annotations"]["idempotentHint"] = json!(false);
     let mut catalog = json!({"tools":[
         tool("server_info","Report the live Shunt MCP adapter and upstream server versions. An older upstream without version reporting returns a null server_version.",schema(json!({}),&[]),true),
-        tool("list_routed_issues","Read a complete snapshot of issues currently routed to this integration in a granted project. This does not watch for changes.",schema(json!({"project":project}),&["project"]),true),
+        tool("list_routed_issues","Read a complete snapshot with issue titles for the work currently routed to this integration in a granted project. This does not watch for changes.",schema(json!({"project":project}),&["project"]),true),
         tool("list_routed_issue_actions","Read permitted actions and current artifact gate and pull request evidence for an issue routed to this integration.",schema(json!({"project":project,"issue":issue}),&["project","issue"]),true),
         routed_transition,
         tool("list_projects","List granted projects in stable ID order; requires read-projects.",schema(json!({"after":{"type":"string","description":"Continue with the previous page's next_after project ID."}}),&[]),true),

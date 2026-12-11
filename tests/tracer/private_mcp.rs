@@ -315,6 +315,7 @@ fn mcp_entry_point_uses_current_integration_reads_and_routed_comments() {
     let queue = call(&url, "list_routed_issues", json!({"project":"default"}));
     let queued = &queue["structuredContent"]["issues"][0];
     assert!(queued["issue_id"].is_string(), "{queue}");
+    assert_eq!(queued["title"], "MCP rehearsal", "{queue}");
     assert!(queue["structuredContent"].get("through").is_none());
     assert_eq!(
         call(&url, "list_routed_issues", json!({"project":"outside"}))["isError"],

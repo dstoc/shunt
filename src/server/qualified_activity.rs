@@ -11,6 +11,7 @@ use tokio::sync::OwnedSemaphorePermit;
 const STREAM_LIMIT: usize = 4;
 use shunt_api::routed::MAX_QUEUE_SNAPSHOT_BYTES as SNAPSHOT_BYTES;
 const PAGE_BYTES: usize = 16 * 1024;
+const SSE_OVERHEAD: usize = "id: \ndata: \n\n".len();
 const IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 pub(super) fn routes() -> Router<App> {
@@ -25,6 +26,7 @@ struct Scope {
     actor: String,
     project: String,
     issue: Option<Uuid>,
+    queue_titles: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -47,12 +49,36 @@ fn frame(data: Frame, token: &str, limit: usize) -> Result<Event, ApiError> {
     let json = serde_json::to_string(&data).map_err(|_| ApiError::Internal)?;
     // Compact JSON has no literal line breaks. Account for both SSE fields
     // and their line endings, plus the blank line that completes the event.
-    if json.len() + token.len() + "id: \ndata: \n\n".len() > limit {
+    if json.len() + token.len() + SSE_OVERHEAD > limit {
         return Err(ApiError::Domain(Error::Conflict(
             "qualified activity frame exceeds its byte limit",
         )));
     }
     Ok(Event::default().id(token).data(json))
+}
+
+// Keep the entire queue if titles do not fit. Bound the JSON encoder before
+// it can allocate an oversized frame, including expansion from escaping.
+fn titled_snapshot_frame(mut data: Frame, token: &str) -> Result<Event, ApiError> {
+    let budget = SNAPSHOT_BYTES - token.len() - SSE_OVERHEAD;
+    let mut bytes = vec![0; budget];
+    let mut output = io::Cursor::new(bytes.as_mut_slice());
+    match serde_json::to_writer(&mut output, &data) {
+        Ok(()) => {
+            let len = output.position() as usize;
+            bytes.truncate(len);
+            let json = String::from_utf8(bytes).map_err(|_| ApiError::Internal)?;
+            Ok(Event::default().id(token).data(json))
+        }
+        Err(error) if error.io_error_kind() == Some(io::ErrorKind::WriteZero) => {
+            let Frame::Snapshot { issues } = &mut data else {
+                return Err(ApiError::Internal);
+            };
+            issues.iter_mut().for_each(|issue| issue.title = None);
+            frame(data, token, SNAPSHOT_BYTES)
+        }
+        Err(_) => Err(ApiError::Internal),
+    }
 }
 
 fn resume_header(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
@@ -124,18 +150,27 @@ async fn subscribe(
         let key = key.clone();
         app.db(move |db| db.integration_actor_name(&key)).await?
     };
-    let scope = Arc::new(Scope {
-        key,
-        actor,
-        project,
-        issue: None,
-    });
     if query.is_some_and(|query| !query.is_empty()) {
         return Err(ApiError::Domain(Error::Invalid(
             "qualified activity does not accept query parameters",
         )));
     }
+    let queue_titles = headers
+        .get(shunt_api::routed::QUEUE_TITLES_HEADER)
+        .is_some_and(|value| value == "true");
     let resume = resume_header(&headers)?;
+    if queue_titles && resume.is_some() {
+        return Err(ApiError::Domain(Error::Invalid(
+            "titled queue snapshots do not support resume",
+        )));
+    }
+    let scope = Arc::new(Scope {
+        key,
+        actor,
+        project,
+        issue: None,
+        queue_titles,
+    });
     let Ok(permit) = slots.try_acquire_owned() else {
         return Ok((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -171,6 +206,7 @@ pub(super) async fn subscribe_issue(
                 actor,
                 project,
                 issue: Some(issue),
+                queue_titles: false,
             })
         })
         .await?;
@@ -197,13 +233,15 @@ async fn subscribe_scoped(
                     actor,
                     project,
                     issue,
+                    queue_titles,
                 } = initial_scope.as_ref();
                 let (position, frame) = if let Some(id) = issue {
                     let (position, issue) =
                         db.qualified_actor_issue_snapshot(key, actor, project, *id)?;
                     (position, Frame::IssueSnapshot { issue })
                 } else {
-                    let snapshot = db.qualified_actor_snapshot(key, actor, project)?;
+                    let snapshot =
+                        db.qualified_actor_snapshot(key, actor, project, *queue_titles)?;
                     (
                         snapshot.position,
                         Frame::Snapshot {
@@ -215,7 +253,11 @@ async fn subscribe_scoped(
                 Ok((position, frame, token))
             })
             .await?;
-        let event = frame(snapshot, &token, SNAPSHOT_BYTES)?;
+        let event = if scope.queue_titles {
+            titled_snapshot_frame(snapshot, &token)?
+        } else {
+            frame(snapshot, &token, SNAPSHOT_BYTES)?
+        };
         (position, Some((event, token)))
     };
 
@@ -228,6 +270,9 @@ async fn subscribe_scoped(
                 return;
             }
             yield event;
+            if scope.queue_titles {
+                return;
+            }
         }
         loop {
             let poll_scope = Arc::clone(&scope);

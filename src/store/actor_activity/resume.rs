@@ -280,7 +280,7 @@ mod tests {
         }
         store.fixture_set_external_project_grant("test-user", 0, GrantRequest::All)?;
         let position = store
-            .qualified_actor_snapshot("sk-she-test", "tracer", "ops")?
+            .qualified_actor_snapshot("sk-she-test", "tracer", "ops", false)?
             .position;
         let token = store.seal_qualified_actor_resume("sk-she-test", "tracer", "ops", &position)?;
         assert_eq!(token.len(), TOKEN_LEN);

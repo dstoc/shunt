@@ -2,6 +2,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub const QUEUE_TITLES_HEADER: &str = "x-shunt-queue-titles";
+
 pub const MAX_REQUIREMENTS: usize = 16;
 pub const MAX_QUEUE_SNAPSHOT_BYTES: usize = 256 * 1024;
 
@@ -25,6 +27,9 @@ pub struct PullRequestEvidence {
 #[derive(Serialize, Deserialize)]
 pub struct QualifiedActorIssue {
     pub issue_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub title: Option<String>,
     pub workflow_revision: u32,
     pub workflow_state: Uuid,
     pub state_entry_version: i64,

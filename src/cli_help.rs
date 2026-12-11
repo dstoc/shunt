@@ -846,6 +846,7 @@ mod tests {
             issue: id,
             number: i64::MAX,
             version: 17,
+            title: None,
         };
         let input = serde_json::to_value(&candidate).unwrap();
         let round_trip: Candidate = serde_json::from_value(input.clone()).unwrap();

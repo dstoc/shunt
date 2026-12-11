@@ -41,7 +41,11 @@ fn seed(path: &Path) -> anyhow::Result<(Uuid, Uuid)> {
                 project,
                 CreateIssue {
                     workflow_id: None,
-                    title: "qualified activity fixture".into(),
+                    title: if project == "ops" && n < 24 {
+                        "\"".repeat(shunt_api::issues::ISSUE_TITLE_LIMIT)
+                    } else {
+                        "qualified activity fixture".into()
+                    },
                     description: None,
                     request_id: Uuid::new_v4(),
 
@@ -195,6 +199,29 @@ async fn qualified_loopback_snapshot_resume_scope_and_restore() -> anyhow::Resul
     assert_eq!(issues[0]["issue_id"], ops.to_string());
     assert!(issues.iter().all(|row| row["issue_id"] != peer.to_string()));
     assert_eq!(snapshot.as_object().unwrap().len(), 2);
+    assert!(issues.iter().all(|issue| issue.get("title").is_none()));
+
+    // Escaping the quotes in otherwise legal titles exceeds the frame limit.
+    // The one-shot response retains every routed row, then closes.
+    let titled =
+        |project: &str| get(project).header(shunt_api::routed::QUEUE_TITLES_HEADER, "true");
+    let mut oversized = Feed::new(titled("ops").send().await?);
+    assert_eq!(oversized.frame().await?.1, snapshot);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), oversized.next())
+            .await??
+            .is_none()
+    );
+
+    let mut small = Feed::new(titled("peer").send().await?);
+    let (_, snapshot) = small.frame().await?;
+    assert_eq!(snapshot["issues"][0]["issue_id"], peer.to_string());
+    assert_eq!(snapshot["issues"][0]["title"], "qualified activity fixture");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), small.next())
+            .await??
+            .is_none()
+    );
 
     let mut legacy = Feed::new(
         client
