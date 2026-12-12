@@ -312,6 +312,21 @@ fn mcp_entry_point_uses_current_integration_reads_and_routed_comments() {
     );
     grant(&instance, &[]);
     wait_until(|| call(&url, "list_routed_issue_actions", select.clone())["isError"] == false);
+    for tool in ["show_issue", "list_issue_comments"] {
+        assert_eq!(call(&url, tool, select.clone())["isError"], false);
+    }
+    assert_eq!(
+        call(
+            &url,
+            "list_comment_revisions",
+            json!({"project":"default","issue":"1","comment_version":comment["issue_version"]})
+        )["isError"],
+        true
+    );
+    assert_eq!(
+        call(&url, "list_issues", json!({"project":"default"}))["isError"],
+        true
+    );
     let queue = call(&url, "list_routed_issues", json!({"project":"default"}));
     let queued = &queue["structuredContent"]["issues"][0];
     assert!(queued["issue_id"].is_string(), "{queue}");
@@ -357,6 +372,10 @@ fn mcp_entry_point_uses_current_integration_reads_and_routed_comments() {
             json!({"project":"outside","issue":"1"})
         )["isError"],
         true
+    );
+    instance.set_policy(
+        2,
+        "package shunt.routing\ndestination := {\"kind\":\"external_actor\",\"actor\":\"other\"}",
     );
     assert_eq!(
         call(&url, "list_issue_comments", select.clone())["isError"],

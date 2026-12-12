@@ -16,6 +16,9 @@ pub(super) async fn upload(
     let key = bearer(&headers)?;
     let preflight =
         artifacts::preflight_attachment(&app, &key, path.project.as_deref(), &path.id).await?;
+    if let Some(scope) = &preflight {
+        scope.require_folder().map_err(ApiError::Domain)?;
+    }
     publish.validate().map_err(ApiError::Domain)?;
     let bytes = axum::body::Bytes::from_request(body, &()).await?;
     let folder = CheckedFolder::validate(&bytes)

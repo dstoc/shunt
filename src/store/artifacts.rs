@@ -185,7 +185,7 @@ impl Store {
         })
     }
 
-    /// Require the capability and resolve the exact issue inside the snapshot
+    /// Authorize and resolve the exact issue inside the snapshot
     /// from which the manifest, metadata or bytes will be read.
     pub(crate) fn read_artifacts<T>(
         &mut self,
@@ -210,21 +210,24 @@ impl Store {
             });
         }
         let tx = self.db.unchecked_transaction()?;
-        let resolved = if crate::api_key::Kind::of(key) == Some(crate::api_key::Kind::Integration) {
+        let issue = if crate::api_key::Kind::of(key) == Some(crate::api_key::Kind::Integration) {
             let selected = project.ok_or(Error::Unauthorized)?;
-            external_project_grants::read_project_grant(
+            integration_reads::read_issue(
                 &tx,
                 &self.keys,
                 key,
                 selected,
+                reference,
                 crate::integration_grant::Capability::ReadArtifacts,
-            )?;
-            selected
+            )?
+            .0
+            .to_string()
         } else {
-            self.work_project(key, project)?.0
+            let resolved = self.work_project(key, project)?.0;
+            let issue = issues::OwnerIssueOperand::from(reference).resolve(&tx, project)?;
+            issues::require_project_issue(&tx, resolved, &issue)?;
+            issue
         };
-        let issue = issues::OwnerIssueOperand::from(reference).resolve(&tx, project)?;
-        issues::require_project_issue(&tx, resolved, &issue)?;
         read(ArtifactRead { tx: &tx, issue })
     }
 }

@@ -36,7 +36,9 @@ impl Editor {
         let principal = integration_keys::authorize(tx, keys, Proof::Bearer(key))?;
         let grant = external_project_grants::latest_grant(tx, principal.integration)?
             .filter(|grant| {
-                grant.scope != GrantScope::Revoked && capability.allows(&grant.capabilities)
+                grant.scope != GrantScope::Revoked
+                    && (capability.allows(&grant.capabilities)
+                        || capability == Capability::EditIssueRelations)
             })
             .ok_or(Error::Unauthorized)?;
         let actor = format!(
@@ -89,7 +91,7 @@ impl Editor {
 
     // The transaction containing the edit holds both the resolved project and
     // the observed grant constant. A granted UUID is not a canonical lookup.
-    pub(super) fn require_issue(&self, tx: &Transaction<'_>, issue: &str) -> Result<()> {
+    pub(super) fn issue_project(&self, tx: &Transaction<'_>, issue: &str) -> Result<String> {
         let project: String = tx
             .query_row("SELECT project_id FROM issues WHERE id=?", [issue], |r| {
                 r.get(0)
@@ -100,6 +102,49 @@ impl Editor {
             && !grant.allows_project(tx, &project)?
         {
             return Err(Error::Unauthorized);
+        }
+        Ok(project)
+    }
+
+    pub(super) fn requires_route(&self) -> bool {
+        self.external
+            .as_ref()
+            .is_some_and(|(_, grant)| !Capability::EditIssueRelations.allows(&grant.capabilities))
+    }
+
+    // Check the actual direct operands before even returning a no-op. A
+    // retarget changes two edges, so either the alias or both targets must
+    // be routed here. A write can withdraw these routes in this transaction.
+    pub(super) fn require_edges<'a>(
+        &self,
+        tx: &Transaction<'_>,
+        project: &str,
+        primary: &str,
+        peers: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
+        let Some((principal, grant)) = &self.external else {
+            return Ok(());
+        };
+        if !self.requires_route() {
+            return Ok(());
+        }
+        let actor = integration_keys::actor_name(tx, principal.integration)?;
+        let routed = |id: &str| {
+            transitions::current_integration_route(
+                tx,
+                parse_id(id)?,
+                project,
+                &actor,
+                grant.grant_id,
+            )
+        };
+        match routed(primary) {
+            Ok(_) => return Ok(()),
+            Err(Error::Unauthorized) => (),
+            Err(err) => return Err(err),
+        }
+        for peer in peers {
+            routed(peer)?;
         }
         Ok(())
     }
@@ -135,6 +180,9 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
     // Related events report consequences as well as operands. Only the IDs in
     // the audit row carry the integration's authority; a derived dependent
     // must never become a new authorized edge or a claim revocation.
+    // Version writes emit the primary exit immediately before the event,
+    // then at most one exit per related issue. Match the exact grant,
+    // endpoint and resulting version within that batch, never a later route.
     let valid: bool = db.query_row(
         "WITH audited AS (
             SELECT m.*, a.kind, a.issue_id, a.actor, a.claim_id, a.run_id,
@@ -150,6 +198,22 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
             UNION ALL SELECT sequence,blocker_issue FROM audited WHERE blocker_issue IS NOT NULL
             UNION ALL SELECT sequence,old_target FROM audited WHERE old_target IS NOT NULL
             UNION ALL SELECT sequence,new_target FROM audited WHERE new_target IS NOT NULL
+         ), routed AS MATERIALIZED (
+            SELECT a.sequence, e.issue FROM audited a JOIN operands e USING(sequence)
+            LEFT JOIN activity_related r ON r.sequence=a.sequence AND r.issue_id=e.issue
+            JOIN activity x ON x.sequence BETWEEN a.sequence-1 AND a.sequence+
+                (SELECT count(*) FROM activity_related batch WHERE batch.sequence=a.sequence)
+              AND x.issue_id=e.issue AND x.kind='route_exited' AND x.actor='server'
+            JOIN actor_route_activity audience ON audience.sequence=x.sequence
+              AND audience.issue_id=e.issue AND audience.grant_id=a.grant_id
+              AND audience.project_id=a.primary_project AND audience.related=0
+            WHERE NOT a.edit_relations AND (
+                (e.issue=a.issue_id AND x.sequence=a.sequence-1 AND x.issue_version=a.issue_version)
+                OR (e.issue<>a.issue_id AND x.issue_version=r.issue_version
+                    AND x.sequence>a.sequence
+                    AND NOT EXISTS (SELECT 1 FROM activity intervening
+                         WHERE intervening.sequence>a.sequence AND intervening.sequence<x.sequence
+                           AND intervening.kind<>'route_exited')))
          )
          SELECT NOT EXISTS (
             SELECT 1 FROM audited a
@@ -170,14 +234,14 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                      AND next.sequence<=a.sequence)
                OR CASE
                  WHEN a.kind IN ('blocking_relations_added','blocking_relations_removed') THEN
-                    a.edit_relations AND a.blocker_issue IS NOT NULL AND a.blocker_issue<>a.issue_id
+                    a.blocker_issue IS NOT NULL AND a.blocker_issue<>a.issue_id
                     AND a.old_target IS NULL AND a.new_target IS NULL AND a.revoked_claim IS NULL AND a.run_id IS NULL
                     AND EXISTS(SELECT 1 FROM activity_related r WHERE r.sequence=a.sequence
                         AND r.issue_id=a.blocker_issue AND r.kind=a.kind AND r.run_id IS NULL)
                     AND NOT EXISTS(SELECT 1 FROM activity_related r WHERE r.sequence=a.sequence
                         AND r.issue_id<>a.blocker_issue)
                  WHEN a.kind='duplicate_changed' THEN
-                    a.edit_relations AND a.blocker_issue IS NULL AND a.revoked_claim IS NULL
+                    a.blocker_issue IS NULL AND a.revoked_claim IS NULL
                     AND (a.old_target IS NOT NULL OR a.new_target IS NOT NULL)
                     AND a.old_target IS NOT a.issue_id AND a.new_target IS NOT a.issue_id
                     AND (a.run_id IS NULL OR EXISTS(
@@ -219,6 +283,9 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
             LEFT JOIN activity created ON created.project_id=i.project_id
                AND created.project_default_workflow_revision=1 AND created.kind='project_created'
             WHERE i.id IS NULL OR created.sequence IS NULL OR created.sequence>=a.sequence
+               OR (NOT a.edit_relations AND e.issue<>a.issue_id AND
+                   (i.project_id<>a.primary_project OR NOT EXISTS (
+                       SELECT 1 FROM routed w WHERE w.sequence=e.sequence AND w.issue IN (a.issue_id,e.issue))))
                OR (a.scope='all' OR (a.scope='selected' AND EXISTS (
                    SELECT 1 FROM external_project_grant_members m
                    WHERE m.grant_id=a.grant_id AND m.project_id=i.project_id))) IS NOT TRUE

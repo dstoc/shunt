@@ -30,7 +30,7 @@ struct Read {
 pub(super) fn tool_definition() -> Value {
     tool(
         TOOL,
-        "Read one exact numbered artifact version. Requires read-artifacts. Short text and URLs are inline; files and large text arrive in an embedded resource. A folder returns a manifest unless an exact member_path is supplied. URLs are never fetched.",
+        "Read one exact numbered artifact version. Requires a current route or read-artifacts in the project. Short text and URLs are inline; files and large text arrive in an embedded resource. A folder returns a manifest unless an exact member_path is supplied. URLs are never fetched.",
         schema(
             json!({
                 "project":{"type":"string","description":"Project ID in this connection's instance."},

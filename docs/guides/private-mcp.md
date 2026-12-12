@@ -34,9 +34,9 @@ not stdout.
 | --- | --- |
 | `server_info` | Valid integration key; no grant required. Reports `adapter_version` and `server_version`. An upstream with no version endpoint returns `null` for `server_version`. |
 | `list_issues` | `read-issues` in the named project. Optional limit and cursor paginate results. |
-| `show_issue` | `read-issues` in the named project. Identify the issue by number (as a string) or UUID. |
+| `show_issue` | A current route or `read-issues` in the named project. A route alone shows same-project relations without granting access to the related issues. Identify the issue by number (as a string) or UUID. |
 | `list_projects`, `show_project` | Require `read-projects`. Continue listing with `next_after`. |
-| `list_issue_comments`, `list_comment_revisions` | Require `read-issues`. Use a comment's `issue_version` as `comment_version` when reading revisions, and pass `next_after` to resume either listing. |
+| `list_issue_comments`, `list_comment_revisions` | A current route permits listing current comments. Reading revisions or listing comments off route requires `read-issues`. Use a comment's `issue_version` as `comment_version` when reading revisions, and pass `next_after` to resume either listing. |
 | `list_routed_issues` | Requires a project grant. Returns one complete snapshot of this integration's current queue, with issue titles and without a live watch or resume token. If titles exceed the snapshot limit, returns all rows without titles. An oversized or incomplete metadata-only snapshot fails. |
 | `list_routed_issue_actions` | Requires a project grant and current routing. Shows permitted action IDs, versions, gates, and any exact pull request evidence exposed by the current action view. |
 | `take_routed_issue_action` | Uses the same grant and routing checks. Pass the observed issue version, workflow revision, action ID, and evidence version IDs required by that action. |
@@ -46,11 +46,11 @@ not stdout.
 | `edit_issue` | Requires `edit-issue`. Set a title, a description, or both in one write. Use an empty description to clear it. Omit `base_version` to use the current issue. |
 | `edit_issue_title` | Requires `edit-issue`. Replaces the title; omit `base_version` to use the current issue. Even an unchanged title advances the version. |
 | `change_issue_label` | Requires `edit-issue` or legacy `edit-labels`. Add or remove one exact, case-sensitive label at the observed issue version. The receipt reports the resulting version and whether the label changed. |
-| `change_issue_blocker` | Requires `edit-issue` or legacy `edit-issue-relations` in both named projects. Add or remove a blocker edge within this instance. |
+| `change_issue_blocker` | One routed endpoint suffices within one project. Otherwise grant `edit-issue` or legacy `edit-issue-relations` in both projects. Add or remove a blocker edge within this instance. |
 | `park_issue` / `resume_issue` | Requires `park-issue`. Park an established issue (withdraws any claim) or resume eligible work. Supply the observed issue version. Resume does not guarantee a run. |
 | `direct_move_issue` | Requires `direct-move`. Move a known approved issue directly to a different state by UUID, optionally in a different workflow. Supply the observed issue version. This does not run a named transition and can revoke an active claim. |
 | `review_issue_proposal` | Requires `review-proposals`. Approve or reject a known pending proposal using its observed version. This tool cannot discover proposals. |
-| `change_issue_duplicate` | Requires `edit-issue` or legacy `edit-issue-relations`. Add, conditionally move or remove a duplicate target in one project. |
+| `change_issue_duplicate` | Without `edit-issue` or legacy `edit-issue-relations`, each changed link needs a routed endpoint. A move requires the alias or both targets routed to the integration. Add, conditionally move or remove a duplicate target in one project. |
 | `append_issue_comment` | Requires a project grant and either `edit-issue` or a current route to the integration. `read-issues` alone is not enough. |
 
 Project and issue tools take a project ID in the configured instance, except for the instance-wide project list. The [configuration tools](#instance-configuration) operate on the whole instance. A caller cannot override the instance, credential or server. Each tool makes one Shunt request. For comments, title edits, and label changes, supply the observed `base_version` to reject a stale write or omit it to write against the current issue. If the result is uncertain, resend the same arguments and request ID. For an intentional new comment after a version conflict, inspect the issue first and use a fresh request ID and base version. The adapter never silently retries with a newer version.
@@ -65,8 +65,8 @@ A routed transition has no replay receipt or automatic retry. After a conflict o
 
 ## Artifact metadata
 
-These tools require `read-artifacts` on the named project. They do not require
-the issue to be routed to the integration or grant access to the issue itself.
+A current route in a granted project permits these reads for that issue.
+To read other issues’ artifacts, grant `read-artifacts` on the project.
 
 - `list_issue_artifacts`: List artifact names and current version metadata.
   Pass `next_after` as `after` to continue on the same issue.
@@ -81,7 +81,7 @@ link URLs, or folder manifests and cannot attach or remove anything.
 
 ### Read artifact content
 
-`read_issue_artifact` uses the same project-scoped `read-artifacts` grant as
+`read_issue_artifact` uses the same authorization as
 metadata and existing downloads. Pass the project, issue number or UUID,
 exact artifact name, and a positive `version` from metadata. The tool resolves
 that numbered version, then reads the manifest or bytes by its immutable UUID.
@@ -107,11 +107,11 @@ the goal is to keep file bytes out of model context.
 
 ### Attach inline evidence
 
-`attach_issue_artifact` requires `attach-artifacts` **and** an actionable issue
-currently routed to this integration, not `read-artifacts`. Supply the project,
+`attach_issue_artifact` requires an actionable issue currently routed to this
+integration in a granted project. Supply the project,
 issue, exact name, observed issue version, and an `artifact`:
-`{"kind":"text","text":"..."}`, `{"kind":"link","url":"https://..."}`, or
-`{"kind":"pull_request","url":"https://..."}`. Text can specify a concrete
+`{"kind":"file","content_base64":"AP8="}`, `{"kind":"text","text":"..."}`, `{"kind":"link","url":"https://..."}`, or
+`{"kind":"pull_request","url":"https://..."}`. Files accept up to 64 KiB of bytes in standard base64 and an optional concrete media type. Text can specify a concrete
 `content_type` (default `text/plain`). Links accept HTTP or HTTPS; pull requests
 require HTTPS. Neither accepts credentials in its URL. No URL is fetched.
 
@@ -119,8 +119,7 @@ One call adds an immutable version and advances the issue version, without
 transitioning it. The receipt returns only `version_id`, `version`, and
 `issue_version`. After an uncertain result, repeat the exact arguments and
 request UUID only; an authorized replay returns the original receipt. Do not
-automatically retry a conflict with a newer version. File and folder transfer
-are not supported by this tool.
+automatically retry a conflict with a newer version. The tool does not read host paths or upload folders.
 
 ## Run history and usage
 

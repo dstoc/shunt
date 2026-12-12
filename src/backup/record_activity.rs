@@ -235,7 +235,7 @@ pub(super) fn verify_artifact_publications(db: &Connection) -> Result<()> {
     // The recorded revision and its successor bound the effective interval.
     // The credential-history and audience verifiers check the event-time key,
     // grant lifetime, project membership, and route boundary. Require this
-    // exact grant's own audience and attachment capability on the publication.
+    // exact grant's audience and, for folders, the attachment capability.
     let consistent: bool = db.query_row(
         &format!(
             "WITH lifetimes AS MATERIALIZED ({CLAIM_LIFETIMES}), starts AS ({TYPED_AGENT_STARTS}),
@@ -275,7 +275,7 @@ pub(super) fn verify_artifact_publications(db: &Connection) -> Result<()> {
                                ON (audience.sequence,audience.issue_id,audience.grant_id,audience.project_id)
                                 = (a.sequence,v.issue,g.grant_id,i.project_id)
                              WHERE h.credential_id=a.external_credential_id AND k.actor=a.route_actor
-                               AND a.actor=('external:'||k.actor) AND g.attach_artifacts=1 AND audience.related=0
+                               AND a.actor=('external:'||k.actor) AND (v.folder=0 OR g.attach_artifacts=1) AND audience.related=0
                          )
                          AND state.kind='active' AND publication.sequence<a.sequence
                          AND NOT EXISTS (

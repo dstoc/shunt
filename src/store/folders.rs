@@ -36,6 +36,7 @@ impl Store {
         folder: CheckedFolder,
     ) -> Result<Receipt> {
         self.with_integration_attachment(key, preflight, |tx, authority| {
+            authority.require_folder()?;
             publish_in(
                 tx,
                 &authority.issue(),

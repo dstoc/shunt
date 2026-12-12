@@ -141,7 +141,7 @@ fn agent_detail(tx: &Transaction<'_>, project: &str, id: Uuid) -> Result<AgentIs
         issue: read_agent_issue(tx, id)?,
         relations: integration_reads::direct_relations(
             tx,
-            integration_reads::PeerScope::Run(project),
+            integration_reads::PeerScope::Project(project),
             &id.to_string(),
         )?,
     })

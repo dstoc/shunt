@@ -223,3 +223,144 @@ fn issue_graph_delegation_limits_operands_not_derived_dependents() {
         .unwrap()
         .verify_and_restore(&root.path().join("restored"));
 }
+
+#[test]
+fn routed_relations_require_a_current_endpoint_for_each_edge() -> anyhow::Result<()> {
+    let root = TempDir::new()?;
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let (_, key) = register_actor_with(
+        instance.instance_cli(),
+        &instance.url,
+        &instance.owner,
+        "ci",
+        &root.path().join("ci.key"),
+    );
+    let starter = success(instance.instance_cli().args(["workflow", "list"]));
+    super::quarantine::post(
+        &format!("{}/v1/projects", instance.url),
+        &instance.owner,
+        json!({
+            "id":"ops","name":"Ops","workflow_id":starter["items"][0]["id"],
+            "workflow_revision":starter["items"][0]["revision"]
+        }),
+    )
+    .error_for_status()?;
+    let grant = super::integration_key::grant_actor_projects_with(
+        &instance.url,
+        &instance.owner,
+        "ci",
+        &["default", "ops"],
+    );
+    assert_eq!(grant["capabilities"], json!([]));
+    let a = instance.issue(&["create", "--title", "Alias"]);
+    let b = instance.issue(&["create", "--title", "Old"]);
+    let c = instance.issue(&["create", "--title", "New"]);
+    let other = success(instance.cli().args([
+        "--project",
+        "work/ops",
+        "issue",
+        "create",
+        "--title",
+        "Private",
+    ]));
+    assert!(
+        instance
+            .cli()
+            .args(["issue", "block", "work/default/1", "work/ops/1"])
+            .status()?
+            .success()
+    );
+    let cli = || {
+        let mut cmd = instance.cli();
+        cmd.env("SHUNT_API_KEY", &key)
+            .env("SHUNT_PROJECT", "work/default");
+        cmd
+    };
+    let check = |args: &[&str], allowed: bool| {
+        let result = cli().args(args).output().unwrap();
+        assert_eq!(result.status.success(), allowed, "{args:?}: {result:?}");
+        assert!(result.stdout.is_empty());
+        if !allowed {
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("403"),
+                "{result:?}"
+            );
+        }
+    };
+    let route = |revision, tasks: Value| {
+        instance.set_policy(revision, &format!("package shunt.routing\ndestination := {{\"kind\":\"external_actor\",\"actor\":\"ci\"}} if input.issue.task in {tasks}"));
+    };
+    let show = |id: &str| {
+        let mut result = Value::Null;
+        wait_until(|| {
+            let out = cli().args(["issue", "show", id]).output().unwrap();
+            if !out.status.success() {
+                return false;
+            }
+            result = serde_json::from_slice(&out.stdout).unwrap();
+            true
+        });
+        result
+    };
+    route(1, json!(["Alias"]));
+    let view = show("1");
+    assert_eq!(view["issue_id"], a["issue_id"]);
+    assert_eq!(view["blocks"], json!([]));
+    assert!(
+        !view
+            .to_string()
+            .contains(other["issue_id"].as_str().unwrap())
+    );
+    check(&["issue", "block", "work/default/1", "work/ops/1"], false);
+    check(&["issue", "unblock", "work/default/1", "work/ops/1"], false);
+    check(&["issue", "block", "2", "3"], false);
+    check(&["issue", "block", "1", "2"], true);
+    assert_eq!(show("1")["blocks"], json!([b["issue_id"]]));
+    check(&["issue", "show", "2"], false);
+    check(&["issue", "comments", "2"], false);
+    check(&["artifact", "list", "2"], false);
+    check(&["issue", "unblock", "1", "2"], true);
+    show("1");
+    // A blocked dependent loses its route. Repeating the write needs fresh authority.
+    check(&["issue", "block", "2", "1"], true);
+    check(&["issue", "block", "2", "1"], false);
+    check(&["issue", "show", "1"], false);
+    check(&["issue", "unblock", "2", "1"], false);
+    route(2, json!(["Old"]));
+    show("2");
+    check(&["issue", "unblock", "2", "1"], true);
+    show("2");
+    check(&["issue", "duplicate", "add", "1", "2"], true);
+    show("2");
+    let retarget = ["issue", "duplicate", "move", "1", "2", "3"];
+    check(&retarget, false);
+    route(3, json!(["New"]));
+    show("3");
+    check(&retarget, false);
+    assert_eq!(
+        instance.issue(&["show", "1"])["duplicate_of"],
+        b["issue_id"]
+    );
+    route(4, json!(["Old", "New"]));
+    show("2");
+    show("3");
+    check(&retarget, true);
+    assert_eq!(
+        instance.issue(&["show", "1"])["duplicate_of"],
+        c["issue_id"]
+    );
+    show("3");
+    check(&["issue", "duplicate", "remove", "1", "3"], true);
+    route(5, json!(["Alias"]));
+    show("1");
+    check(&["issue", "duplicate", "add", "1", "2"], true);
+    check(&["issue", "duplicate", "add", "1", "2"], false);
+    check(&["issue", "show", "1"], false);
+    super::restore::stop_server(server);
+    let bundle = super::named_backup::Snapshot::new(root.path(), &instance)?;
+    bundle.verify_and_restore(&root.path().join("restored"));
+    bundle.reject_with("UPDATE activity_related SET issue_version=issue_version+1 WHERE issue_id=?1
+        AND sequence=(SELECT sequence FROM external_issue_graph_audit WHERE old_target IS NOT NULL AND new_target IS NOT NULL)",
+        [c["issue_id"].as_str().unwrap()], "invalid integration issue graph audit", &root.path().join("rejected"))?;
+    Ok(())
+}

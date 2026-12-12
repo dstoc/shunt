@@ -1,4 +1,5 @@
 use super::*;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ring::digest::{SHA256, digest};
 use shunt_api::{
     artifacts::{LIMIT, Receipt, Upload, valid_media_type, valid_url},
@@ -28,6 +29,10 @@ struct Args {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Inline {
+    File {
+        content_base64: String,
+        content_type: Option<String>,
+    },
     Text {
         text: String,
         content_type: Option<String>,
@@ -57,20 +62,36 @@ impl Api {
             "expected a positive observed issue version"
         );
         let (kind, bytes, content_type) = match artifact {
-            Inline::Text { text, content_type } => {
+            Inline::File {
+                content_base64,
+                content_type,
+            } => {
                 ensure!(
-                    content_type.as_deref().is_none_or(valid_media_type),
-                    "invalid text content type"
+                    content_base64.len() <= LIMIT.div_ceil(3) * 4,
+                    "inline artifact exceeds 64 KiB"
                 );
-                (ArtifactKind::Text, text, content_type)
+                let bytes = STANDARD
+                    .decode(content_base64)
+                    .map_err(|_| anyhow::anyhow!("invalid base64 file"))?;
+                (ArtifactKind::File, bytes, content_type)
             }
-            Inline::Link { url } => (ArtifactKind::Link, url, None),
-            Inline::PullRequest { url } => (ArtifactKind::PullRequest, url, None),
+            Inline::Text { text, content_type } => {
+                (ArtifactKind::Text, text.into_bytes(), content_type)
+            }
+            Inline::Link { url } => (ArtifactKind::Link, url.into_bytes(), None),
+            Inline::PullRequest { url } => (ArtifactKind::PullRequest, url.into_bytes(), None),
         };
+        ensure!(
+            content_type.as_deref().is_none_or(valid_media_type),
+            "invalid artifact content type"
+        );
         ensure!(bytes.len() <= LIMIT, "inline artifact exceeds 64 KiB");
-        if kind != ArtifactKind::Text {
+        if matches!(kind, ArtifactKind::Link | ArtifactKind::PullRequest) {
             ensure!(
-                valid_url(&bytes, kind == ArtifactKind::PullRequest),
+                valid_url(
+                    std::str::from_utf8(&bytes)?,
+                    kind == ArtifactKind::PullRequest
+                ),
                 "invalid artifact URL"
             );
         }
@@ -78,7 +99,7 @@ impl Api {
             name,
             request_id,
             base_version,
-            sha256: hex::encode(digest(&SHA256, bytes.as_bytes())),
+            sha256: hex::encode(digest(&SHA256, &bytes)),
             kind,
             content_type,
             project: None,
@@ -119,21 +140,24 @@ impl Api {
 
 pub(super) fn tool_definition() -> Value {
     let data = json!({"type":"string","maxLength":LIMIT,"description":"Exact UTF-8 content, at most 64 KiB."});
-    let shape = |kind: &str, key: &str, extra: bool| {
+    let shape = |kind: &str, key: &str| {
         let mut props = json!({"kind":{"type":"string","const":kind},(key):data});
-        if extra {
+        if kind == "file" {
+            props[key] = json!({"type":"string","maxLength":LIMIT.div_ceil(3)*4,"description":"Standard base64 for up to 64 KiB of file bytes."});
+            props["content_type"] = json!({"type":"string","maxLength":128,"description":"Optional concrete media type."});
+        } else if kind == "text" {
             props["content_type"] = json!({"type":"string","maxLength":128,"description":"Optional concrete media type. Defaults to text/plain."});
         }
         schema(props, &["kind", key])
     };
     tool(
         TOOL,
-        "Attach a new immutable named version of inline text, a link, or an HTTPS pull request URL. URLs are not fetched. Requires attach-artifacts and the current actionable route. For an uncertain result, reuse exactly the original request and ID.",
+        "Attach a new immutable named version of inline file bytes, text, a link, or an HTTPS pull request URL. URLs are not fetched. Requires a current actionable route in a granted project. For an uncertain result, reuse exactly the original request and ID.",
         schema(
             json!({
                 "project":{"type":"string"},"issue":{"type":"string","description":"Issue number as a string, or UUID."},
                 "name":{"type":"string","minLength":1,"maxLength":128},"base_version":{"type":"integer","minimum":1},
-                "request_id":crate::api::request_id_schema(),"artifact":{"oneOf":[shape("text","text",true),shape("link","url",false),shape("pull_request","url",false)]}
+                "request_id":crate::api::request_id_schema(),"artifact":{"oneOf":[shape("file","content_base64"),shape("text","text"),shape("link","url"),shape("pull_request","url")]}
             }),
             &["project", "issue", "name", "base_version", "artifact"],
         ),

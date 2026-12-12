@@ -122,7 +122,7 @@ pub(super) fn tools() -> [Value; 5] {
         content::tool_definition(),
         tool(
             LIST,
-            "List attached artifact names and current version metadata. Requires read-artifacts.",
+            "List attached artifact names and current version metadata. Requires a current route or read-artifacts in the project.",
             schema(
                 json!({"project":project,"issue":issue,"after":{"type":"string","description":"Pass the preceding page's next_after unchanged.","minLength":1,"maxLength":128}}),
                 &["project", "issue"],
@@ -131,7 +131,7 @@ pub(super) fn tools() -> [Value; 5] {
         ),
         tool(
             SHOW,
-            "Read only the metadata for the current or an exact numbered artifact version. Requires read-artifacts. Does not download content.",
+            "Read only the metadata for the current or an exact numbered artifact version. Requires a current route or read-artifacts in the project. Does not download content.",
             schema(
                 json!({"project":project,"issue":issue,"name":name,"version":{"type":"integer","minimum":1}}),
                 &["project", "issue", "name"],
@@ -140,7 +140,7 @@ pub(super) fn tools() -> [Value; 5] {
         ),
         tool(
             HISTORY,
-            "List metadata for a named artifact's current and retained older versions, without folder manifests or file content. Requires read-artifacts.",
+            "List metadata for a named artifact's current and retained older versions, without folder manifests or file content. Requires a current route or read-artifacts in the project.",
             schema(
                 json!({"project":project,"issue":issue,"name":name,"before":{"type":"integer","minimum":1,"description":"Pass the preceding page's next_before unchanged."}}),
                 &["project", "issue", "name"],

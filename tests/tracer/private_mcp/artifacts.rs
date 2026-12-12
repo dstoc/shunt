@@ -130,7 +130,7 @@ fn mcp_attaches_inline_evidence_only_under_current_route_and_grant() {
     );
     let _issue = instance.issue(&["create", "--title", "Inline evidence"]);
     let (_mcp, url) = start(&instance, root.path(), &key);
-    grant_artifacts(&instance, &["attach-artifacts"]);
+    grant_artifacts(&instance, &[]);
     instance.set_policy(
         1,
         "package shunt.routing\ndestination := {\"kind\":\"external_actor\",\"actor\":\"ci\"}",
@@ -162,9 +162,32 @@ fn mcp_attaches_inline_evidence_only_under_current_route_and_grant() {
             "show_issue_artifact",
             json!({"project":"default","issue":"1","name":"Review"})
         )["isError"],
-        true
+        false
     );
-    grant_artifacts(&instance, &[]);
+    let read = json!({"project":"default","issue":"1","name":"Review","version":1});
+    assert_eq!(
+        call(&url, "read_issue_artifact", read.clone())["isError"],
+        false
+    );
+    let file = json!({"project":"default","issue":"1","base_version":version+1,
+        "name":"sample","request_id":Uuid::new_v4(),"artifact":{"kind":"file","content_base64":"AP8="}});
+    let receipt = call(&url, tool, file);
+    assert_eq!(
+        receipt["structuredContent"]["issue_version"],
+        version + 2,
+        "{receipt}"
+    );
+    let bytes = call(
+        &url,
+        "read_issue_artifact",
+        json!({"project":"default","issue":"1","name":"sample","version":1}),
+    );
+    assert_eq!(bytes["content"][1]["resource"]["blob"], "AP8=", "{bytes}");
+    instance.set_policy(
+        2,
+        "package shunt.routing\ndestination := {\"kind\":\"external_actor\",\"actor\":\"other\"}",
+    );
+    assert_eq!(call(&url, "read_issue_artifact", read)["isError"], true);
     assert_eq!(call(&url, tool, args)["isError"], true);
 }
 

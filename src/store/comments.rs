@@ -210,7 +210,18 @@ impl Store {
         query: Result<ListComments>,
     ) -> Result<CommentPage> {
         let tx = self.db.unchecked_transaction()?;
-        let issue = target.into().integration_issue(&tx, &self.keys, key)?;
+        let CommentTarget::Scoped { project, reference } = target.into() else {
+            return Err(Error::Unauthorized);
+        };
+        let (id, _) = integration_reads::read_issue(
+            &tx,
+            &self.keys,
+            key,
+            project,
+            reference,
+            crate::integration_grant::Capability::ReadIssues,
+        )?;
+        let issue = id.to_string();
         comment_page(&tx, &issue, comment_after(query?)?)
     }
 

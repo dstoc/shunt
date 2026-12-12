@@ -231,7 +231,18 @@ fn explicit_activity_filters_hidden_changes_and_fences_the_current_grant() -> Re
         "/v1/projects/default/issues/1/artifacts/names",
         "/v1/projects/default/issues/1/comments",
     ] {
-        assert_eq!(send(&instance, Method::GET, path, &key, None).status(), 403);
+        assert_eq!(send(&instance, Method::GET, path, &key, None).status(), 200);
+        assert_eq!(
+            send(
+                &instance,
+                Method::GET,
+                &path.replace("/1", "/999"),
+                &key,
+                None
+            )
+            .status(),
+            403
+        );
     }
     assert_eq!(
         send(
