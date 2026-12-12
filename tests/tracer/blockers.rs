@@ -383,7 +383,7 @@ fn blocker_invalidates_observed_candidate_and_allows_fresh_pickup_after_completi
             .all(|row| row["issue"] != dependent)
     );
     assert_eq!(named.history(agent.id())["claims"], json!([]));
-    for key in [RUNNER, actor.as_str(), agent.key()] {
+    for key in [RUNNER, agent.key()] {
         assert_eq!(set(url, Method::PUT, &dependent, &prerequisite, key), 403);
         assert_eq!(
             set(url, Method::DELETE, &prerequisite, &dependent, key),
@@ -391,7 +391,27 @@ fn blocker_invalidates_observed_candidate_and_allows_fresh_pickup_after_completi
         );
     }
 
-    named_complete(&named, &actor, &prerequisite);
+    // The routed prerequisite authorizes both no-ops without advancing either issue.
+    let view = activation::named_observation(&named, &actor, &prerequisite);
+    assert_eq!(
+        set(url, Method::PUT, &dependent, &prerequisite, &actor),
+        204
+    );
+    assert_eq!(
+        set(url, Method::DELETE, &prerequisite, &dependent, &actor),
+        204
+    );
+    assert_eq!(
+        named.issue(&["show", &dependent])["version"],
+        blocked["version"]
+    );
+    named_actor_complete(&named, &actor, &prerequisite, &view)
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        set(url, Method::PUT, &dependent, &prerequisite, &actor),
+        403
+    );
     let current = agent.candidate(origin, &dependent);
     assert_ne!(current["version"], candidate["version"]);
     assert_eq!(agent.pickup(origin, request).status(), 409);

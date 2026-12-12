@@ -17,7 +17,7 @@ enum Relation {
 
 #[derive(Clone, Copy)]
 pub(super) enum PeerScope<'a> {
-    Run(&'a str),
+    Project(&'a str),
     Integration(&'a external_project_grants::GrantObservation),
 }
 
@@ -36,7 +36,7 @@ fn visible_peers(
     // Filter before limiting. Keep the indexed relation lookup on the outer
     // side of the join, so SQLite can stop after the last visible peer.
     let (predicate, binding) = match scope {
-        PeerScope::Run(project) => ("i.project_id=?2", project.to_owned()),
+        PeerScope::Project(project) => ("i.project_id=?2", project.to_owned()),
         PeerScope::Integration(grant) if grant.scope == GrantScope::All => ("1", String::new()),
         PeerScope::Integration(grant) => (
             "EXISTS(SELECT 1 FROM external_project_grant_members
@@ -109,6 +109,32 @@ pub(super) fn direct_relations(
     })
 }
 
+/// A project read capability also permits grant-wide relation context.
+/// Otherwise authorize just this issue against the current actionable route.
+pub(super) fn read_issue(
+    tx: &Transaction<'_>,
+    keys: &Keys,
+    key: &str,
+    project: &str,
+    reference: &str,
+    capability: Capability,
+) -> Result<(Uuid, Option<external_project_grants::GrantObservation>)> {
+    let principal = integration_keys::authorize(tx, keys, integration_keys::Proof::Bearer(key))?;
+    let grant = external_project_grants::project_grant_for(tx, principal, project)?
+        .ok_or(Error::Unauthorized)?
+        .grant;
+    if grant.capabilities.contains(&capability) {
+        return Ok((
+            issues::resolve_project_path_issue(tx, project, reference)?,
+            Some(grant),
+        ));
+    }
+    let actor = integration_keys::actor_name(tx, principal.integration)?;
+    let (id, _) =
+        transitions::require_routed_issue(tx, project, reference, &actor, grant.grant_id)?;
+    Ok((id, None))
+}
+
 impl Store {
     pub(crate) fn show_project_issue_for_integration(
         &self,
@@ -117,16 +143,19 @@ impl Store {
         reference: &str,
     ) -> Result<IntegrationIssueView> {
         let tx = self.db.unchecked_transaction()?;
-        let grant = external_project_grants::read_project_grant(
+        let (id, broad) = read_issue(
             &tx,
             &self.keys,
             key,
             project,
+            reference,
             Capability::ReadIssues,
         )?;
-        let id = issues::resolve_project_path_issue(&tx, project, reference)?;
         let issue = id.to_string();
-        let scope = PeerScope::Integration(&grant);
+        let scope = match &broad {
+            Some(grant) => PeerScope::Integration(grant),
+            None => PeerScope::Project(project),
+        };
         let relations = direct_relations(&tx, scope, &issue)?;
         let mut detail = tx.query_row(
             concat!(

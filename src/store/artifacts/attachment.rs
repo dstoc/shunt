@@ -17,11 +17,16 @@ pub(crate) struct AttachmentAuthority {
     principal: integration_keys::Principal,
     grant: Uuid,
     route: Uuid,
+    folder_allowed: bool,
 }
 
 impl AttachmentAuthority {
     pub(in crate::store) fn issue(&self) -> String {
         self.issue.to_string()
+    }
+
+    pub(crate) fn require_folder(&self) -> Result<()> {
+        self.folder_allowed.then_some(()).ok_or(Error::Unauthorized)
     }
 
     fn authorize(
@@ -34,15 +39,10 @@ impl AttachmentAuthority {
         let principal =
             integration_keys::authorize(tx, keys, integration_keys::Proof::Bearer(key))?;
         let grant = external_project_grants::project_grant_for(tx, principal, project)?
-            .filter(|grant| {
-                grant
-                    .grant
-                    .capabilities
-                    .contains(&Capability::AttachArtifacts)
-            })
             .ok_or(Error::Unauthorized)?
-            .grant
-            .grant_id;
+            .grant;
+        let folder_allowed = grant.capabilities.contains(&Capability::AttachArtifacts);
+        let grant = grant.grant_id;
         restore::allow_work(tx)?;
         let name = integration_keys::actor_name(tx, principal.integration)?;
         let (issue, route) =
@@ -54,6 +54,7 @@ impl AttachmentAuthority {
             principal,
             grant,
             route,
+            folder_allowed,
         })
     }
 }

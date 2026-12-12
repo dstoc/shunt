@@ -105,4 +105,23 @@ fn mcp_entry_point_requires_both_blocker_grants_and_keeps_duplicate_scope() {
         duplicate(json!({"action":"remove","target":"3"})),
     );
     assert!(instance.issue(&["show", "1"])["duplicate_of"].is_null());
+
+    grant_to(json!(["default", "ops"]), json!([]));
+    instance.set_policy(
+        1,
+        r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"ci"} if input.issue.task == "Dependent""#,
+    );
+    let routed =
+        || call(&url, "show_issue", json!({"project":"default","issue":"1"}))["isError"] == false;
+    wait_until(routed);
+    refused("change_issue_blocker", blocker("add"));
+    ok(
+        "change_issue_blocker",
+        json!({"dependent_project":"default","dependent":"2","prerequisite_project":"default","prerequisite":"1","operation":"add"}),
+    );
+    wait_until(routed);
+    let add = duplicate(json!({"action":"add","target":"3"}));
+    ok("change_issue_duplicate", add.clone());
+    refused("change_issue_duplicate", add);
 }

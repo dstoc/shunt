@@ -65,6 +65,20 @@ shunt --instance work integration grant revoke ci --base-version "$grant_version
 
 > Each `integration grant set` replaces **both** the project selection and the capability set. Grant only the minimum capabilities an integration needs.
 
+### Work on a routed issue
+
+A project grant with no extra capabilities is enough while the issue is actionable and routed to this integration. For example, if issue 42 is routed to you, you can inspect its current comments and read an older artifact version.
+
+```sh
+shunt issue show work/ops/42
+shunt issue comments work/ops/42
+shunt artifact get work/ops/42 proof --version 2 --out proof
+```
+
+The issue view shows up to 32 direct links in each blocker direction within the project, with truncation flags, and the direct duplicate target if present. Seeing a related ID gives no access to that issue or its evidence. Each request checks access again, including later pages and individual folder members.
+
+You can add or remove a same-project blocker or duplicate link when either endpoint is routed to you. Moving a duplicate changes two links, so you need the alias or both the old and new targets routed to you. Shunt checks the direct endpoints in the write transaction, even for a repeat. A newly blocked dependent or duplicate alias can lose its route immediately. In that case a retry or undo needs another qualifying endpoint or an explicit relation capability.
+
 ### Available capabilities
 
 | Capability | What it allows within granted projects |
@@ -81,7 +95,7 @@ shunt --instance work integration grant revoke ci --base-version "$grant_version
 | `read-activity` | Follow coarse issue changes in granted projects. |
 | `read-issues` | List and inspect shared issues, labels, comments, and retained comment revisions. Relations omit endpoints or resolution paths outside the grant. |
 | `read-artifacts` | List attachments, inspect retained versions, and retrieve their exact stored contents. |
-| `attach-artifacts` | Attach a new artifact version to an issue currently routed to the integration. |
+| `attach-artifacts` | Also attach folder snapshots to issues currently routed to the integration. |
 | `read-context` | List and read context in granted projects, including project-state context and retained revisions. Excludes shared context. |
 | `read-journals` | Read the current and retained journal versions in granted projects. |
 | `read-runs` | Read shared run metadata and claim outcomes in granted projects. |
@@ -118,7 +132,7 @@ shunt issue park work/ops/42 --base-version 5
 shunt issue resume work/ops/42 --base-version 6
 ```
 
-Blockers may cross granted projects within one instance. Duplicate links stay within one project. Shunt updates existing dependent issues as their blockers change, but this does not grant access to those issues. Resuming an issue does not bypass blockers, routing rules, project pause, or archiving.
+With `edit-issue` or `edit-issue-relations`, blockers may cross granted projects within one instance. Duplicate links stay within one project. Shunt updates existing dependent issues as their blockers change, but this does not grant access to those issues. Resuming an issue does not bypass blockers, routing rules, project pause, or archiving.
 
 ### Read shared work
 
@@ -132,7 +146,7 @@ shunt issue comments work/ops/42
 shunt artifact get work/ops/42 proof --version 2 --out proof
 ```
 
-The shared issue view does not include execution details, private activity, or artifact evidence. Use the routed actions endpoint for the existing action and evidence preflight. Artifact downloads read stored contents only and do not fetch external URLs. Every request, including each folder member download, checks the current credential and grant. Reads remain available for archived projects while the grant remains active. None of the read capabilities authorizes a change.
+The shared issue view does not include execution details, private activity, or artifact evidence. Use the routed actions endpoint for the existing action and evidence preflight. Artifact downloads read stored contents only and do not fetch external URLs. Every request, including each folder member download, checks the current credential and grant. Explicit read capabilities continue to cover archived projects while the grant remains active. None of the read capabilities authorizes a change.
 
 ### Read issue changes
 
@@ -219,7 +233,7 @@ shunt --project work/default issue transition 1 accept \
   --workflow-revision "$(printf '%s' "$actions" | jq -er .workflow_revision)"
 ```
 
-`attach-artifacts` permits `shunt artifact attach ISSUE NAME` with any supported input, including files and folder snapshots. Supply the observed issue version. The route and grant must still permit the upload when it finishes. An attachment keeps the issue in its current state; inspect the action again to see its current evidence. This capability does not grant artifact reads or reaffirmation.
+On a routed issue, use `shunt artifact attach ISSUE NAME` for a file, text, link or pull request. Folder uploads also require `attach-artifacts`. Supply the observed issue version. The route and grant must still permit the upload when it finishes. An attachment keeps the issue in its current state; inspect the action again to see its current evidence. The folder capability does not authorize off-route reads or reaffirmation.
 
 If the transition requires evidence, read `artifact_gates` from `issue actions` and pass one `--evidence-version UUID` per satisfied gate in definition order. If Shunt returns HTTP 409, inspect the issue again before retrying.
 
@@ -231,7 +245,7 @@ shunt issue comment work/default/1 --base-version 7 --body 'CI is running.'
 
 Get the current version from `issue actions`. Omit `--base-version` if the comment does not depend on what you read. A successful comment advances the issue version, so check the new version before taking a workflow action.
 
-The project grant and current route are sufficient to append a comment. With `edit-issue`, the issue does not need to be routed to the integration, even if it is terminal. Append access alone does not allow listing comments, reading their history, or editing them. The separate `read-issues` capability allows listing comments and reading retained revisions. Integrations cannot edit comments. To retry a lost response, reuse the same `--request-id`, issue, text, and base version (or omit it again). The actor must still have a valid key, project grant, and either `edit-issue` or the current route. After restoring a backup, old comments remain in history but integrations cannot replay their old receipts.
+The project grant and current route are sufficient to append a comment. With `edit-issue`, the issue does not need to be routed to the integration, even if it is terminal. You can list current comments on routed issues. Reading retained revisions or listing comments off route requires `read-issues`. Integrations cannot edit comments. To retry a lost response, reuse the same `--request-id`, issue, text, and base version (or omit it again). The actor must still have a valid key, project grant, and either `edit-issue` or the current route. After restoring a backup, old comments remain in history but integrations cannot replay their old receipts.
 
 With the corresponding capability granted, integrations can also:
 - Create issues (`shunt --project work/default issue create ...`)

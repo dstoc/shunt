@@ -125,7 +125,7 @@ fn routed_integration_comments_require_current_authority_even_on_retry() {
     ]));
     assert_eq!(receipt["issue_version"], base + 1);
     let retry = |key| post(&path, key, draft.clone());
-    let read = |key| http().get(&path).bearer_auth(key).send().unwrap();
+    let read = |key: &str| http().get(&path).bearer_auth(key).send().unwrap();
     assert_eq!(retry(&ci).json::<Value>().unwrap(), receipt);
     assert_eq!(
         post(
@@ -164,7 +164,15 @@ fn routed_integration_comments_require_current_authority_even_on_retry() {
     );
     let nonbase = |body| json!({"request_id":Uuid::new_v4(),"blind":true,"body":body});
     assert_eq!(post(&path, &ci, nonbase("   ")).status(), 422);
-    assert_eq!(read(&ci).status(), 403);
+    let current =
+        success(
+            instance
+                .cli()
+                .env("SHUNT_API_KEY", &ci)
+                .args(["issue", "comments", "work/ops/1"]),
+        );
+    assert_eq!(current["items"][0]["body"], note);
+    assert!(current["items"][0].get("sequence").is_none());
     let edit = format!("{path}/{}", base + 1);
     assert_eq!(
         http()
@@ -203,6 +211,7 @@ fn routed_integration_comments_require_current_authority_even_on_retry() {
     // determines whether a retry can succeed.
     instance.set_policy(2, QA);
     assert_eq!(observation(&instance, &qa, "ops")["version"], base + 1);
+    assert_eq!(read(new_ci).status(), 403);
     assert_eq!(retry(new_ci).status(), 403);
     assert_eq!(retry(&qa).status(), 409);
 
@@ -217,6 +226,7 @@ fn routed_integration_comments_require_current_authority_even_on_retry() {
         base + 2
     );
     grant_actor_projects_with(&instance.url, &instance.owner, "ci", &["peer"]);
+    assert_eq!(read(new_ci).status(), 403);
     assert_eq!(retry(new_ci).status(), 403);
     assert_eq!(
         instance.issue(&["comments", "work/peer/1"])["items"],

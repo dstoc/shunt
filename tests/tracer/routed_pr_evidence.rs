@@ -213,13 +213,17 @@ fn routed_integration_reads_only_current_pr_pins_before_transition() {
         json!([{"version_id":current_pin,"url":new}])
     );
     assert!(!current.to_string().contains(old));
-    denied(
-        &format!(
-            "/v1/projects/ops/issues/1/artifacts/{current_pin_id}",
-            current_pin_id = current_pin.as_str().unwrap()
-        ),
-        integration.as_str(),
-        403,
+    let pin_path = format!(
+        "/v1/projects/ops/issues/1/artifacts/{}",
+        current_pin.as_str().unwrap()
+    );
+    assert_eq!(
+        inspect(&pin_path, &integration)
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap(),
+        new
     );
     let legacy = inspect(
         &format!("/v1/issues/{issue_id}/workflow"),
@@ -228,6 +232,7 @@ fn routed_integration_reads_only_current_pr_pins_before_transition() {
     assert!(!legacy.status().is_success());
     assert!(!legacy.text().unwrap().contains(new));
     install(json!({"kind":"agent","pairs":[{"model":"local-command","effort":"fixed"}]}));
+    denied(&pin_path, &integration, 403);
     assert_eq!(
         denied(&workflow_path, integration.as_str(), 403),
         unauthorized
@@ -236,6 +241,7 @@ fn routed_integration_reads_only_current_pr_pins_before_transition() {
     install(json!({"kind":"external_actor","actor":"tracer"}));
     let _ = view(&workflow_path);
     grant(json!({"scope":"revoked"}));
+    denied(&pin_path, &integration, 403);
     assert_eq!(
         denied(&workflow_path, integration.as_str(), 403),
         unauthorized

@@ -757,13 +757,18 @@ impl Store {
         let (dependent, prerequisite) = resolve(&tx).map_err(|e| actor.conceal_missing(e))?;
         // Authorize both direct operands, including no-op replays, without
         // treating any canonical root or affected dependent as an operand.
-        for id in [dependent, prerequisite] {
-            actor.require_issue(&tx, &id.to_string())?;
+        let dependent = dependent.to_string();
+        let prerequisite = prerequisite.to_string();
+        let project = actor.issue_project(&tx, &dependent)?;
+        let peer = actor.issue_project(&tx, &prerequisite)?;
+        if project != peer && actor.requires_route() {
+            return Err(Error::Unauthorized);
         }
+        actor.require_edges(&tx, &project, &dependent, [prerequisite.as_str()])?;
         let expired = edit_blocker(
             &tx,
-            &dependent.to_string(),
-            &prerequisite.to_string(),
+            &dependent,
+            &prerequisite,
             add,
             None,
             Some(&actor),
@@ -968,6 +973,14 @@ fn edit_duplicate(
     };
     for endpoint in endpoints() {
         issues::require_project_issue(tx, project, endpoint)?;
+    }
+    if let Some(editor) = editor {
+        editor.require_edges(
+            tx,
+            project,
+            &alias,
+            expected.iter().chain(&target).map(String::as_str),
+        )?;
     }
     let witness = author
         .map(|run| duplicate_claim(tx, run, &alias, expected.as_deref(), target.as_deref()))

@@ -41,7 +41,7 @@ pub(crate) enum Capability {
     ReadActivity,
     /// Read attachment versions and contents.
     ReadArtifacts,
-    /// Attach artifact versions to currently routed issues.
+    /// Also attach folder snapshots to currently routed issues.
     AttachArtifacts,
     /// Read context in granted projects.
     ReadContext,

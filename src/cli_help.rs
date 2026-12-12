@@ -502,7 +502,7 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
         ),
         ("show", Integration) => typed_help::<crate::store::integration_reads::IntegrationIssueView>(
             command,
-            "JSON Output\nRelations include only issues visible in the granted projects.",
+            "JSON Output\nA current route shows same-project relations. With read-issues, relations can span granted projects.",
             None,
         ),
         ("comments", Integration) => typed_help::<crate::server::IntegrationCommentPage>(
@@ -682,7 +682,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
         })
         .mut_subcommand("artifact", |sub| {
             if kind == Integration {
-                return sub.mut_subcommands(|verb| {
+                return sub.about("Read and attach artifacts on routed issues. Folder uploads need attach-artifacts. Off-route reads need read-artifacts.").mut_subcommands(|verb| {
                     let visible = matches!(verb.get_name(), "list" | "show" | "get" | "current" | "attach");
                     verb.hide(!visible)
                 });

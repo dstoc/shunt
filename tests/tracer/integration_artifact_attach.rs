@@ -163,7 +163,7 @@ fn routed_attachments_replay_only_authorized_intent_and_pin_exact_folder_evidenc
     let peer = issue(&instance, "peer", "Do not publish here");
     let (ci_view, ci) = actor(&instance, "ci", &root.path().join("ci.key"));
     let (_, qa) = actor(&instance, "qa", &root.path().join("qa.key"));
-    grant(&instance, "ci", "default", &["read-artifacts"]);
+    grant(&instance, "ci", "default", &[]);
     grant(&instance, "qa", "default", &["attach-artifacts"]);
     instance.set_policy(1, CI);
     let before = observation(&instance, "default", &ci);
@@ -173,8 +173,9 @@ fn routed_attachments_replay_only_authorized_intent_and_pin_exact_folder_evidenc
     let query = blob_query(&first_id, 1, "proof", FILE);
     let blob = format!("{issue_path}/artifacts?{query}");
     assert_eq!(before["version"], 1);
-    assert_eq!(upload(&instance, &ci, &blob, FILE).status(), 403);
-    grant(&instance, "ci", "default", &["attach-artifacts"]);
+    let folder_path = format!("{issue_path}/folders?{}", folder_query(&folder_id, 1));
+    let (_, status) = staged_request(&instance, &ci, &folder_path, FILE.len())?;
+    assert!(status.starts_with("HTTP/1.1 403"), "{status}");
     for (key, path) in [
         (&qa, blob.clone()),
         (&ci, format!("/v1/projects/peer/issues/1/artifacts?{query}")),
@@ -228,6 +229,7 @@ fn routed_attachments_replay_only_authorized_intent_and_pin_exact_folder_evidenc
     assert_eq!(upload(&instance, &ci, &blob, FILE).status(), 403);
     assert_eq!(ok(upload(&instance, replacement, &blob, FILE)), first);
 
+    grant(&instance, "ci", "default", &["attach-artifacts"]);
     let dir = root.path().join("folder");
     fs::create_dir(&dir)?;
     fs::write(dir.join("receipt.txt"), b"folder evidence")?;
@@ -270,17 +272,43 @@ fn routed_attachments_replay_only_authorized_intent_and_pin_exact_folder_evidenc
         first["version_id"].as_str().unwrap(),
         second["version_id"].as_str().unwrap(),
     ];
-    for path in [
+    let reads = [
         format!("{issue_path}/artifacts/names"),
         format!("{issue_path}/artifacts/{}", ids[0]),
         format!("{issue_path}/folders/{}", ids[1]),
         format!("{issue_path}/folders/{}/member?path=receipt.txt", ids[1]),
-    ] {
+    ];
+    grant(&instance, "ci", "default", &[]);
+    for path in &reads {
         assert_eq!(
-            send(&instance, replacement, Method::GET, &path, None).status(),
-            403
+            send(&instance, replacement, Method::GET, path, None).status(),
+            200
         );
+        assert_eq!(send(&instance, &qa, Method::GET, path, None).status(), 403);
     }
+    let saved = root.path().join("download");
+    assert!(
+        instance
+            .cli()
+            .env("SHUNT_API_KEY", replacement)
+            .args([
+                "artifact",
+                "get",
+                "work/default/1",
+                "proof",
+                "--version",
+                "1",
+                "--out"
+            ])
+            .arg(&saved)
+            .status()?
+            .success()
+    );
+    assert_eq!(fs::read(saved)?, FILE);
+    assert_eq!(
+        upload(&instance, replacement, &folder, &payload).status(),
+        403
+    );
     assert_eq!(
         send(
             &instance,
@@ -295,6 +323,15 @@ fn routed_attachments_replay_only_authorized_intent_and_pin_exact_folder_evidenc
         403
     );
 
+    replace_grant(&instance, "ci", json!({"scope":"revoked"}));
+    for path in &reads {
+        assert_eq!(
+            send(&instance, replacement, Method::GET, path, None).status(),
+            403
+        );
+    }
+    assert_eq!(upload(&instance, replacement, &blob, FILE).status(), 403);
+    grant(&instance, "ci", "default", &[]);
     instance.set_policy(2, ANY);
     observation(&instance, "default", &qa);
     observation(&instance, "default", replacement);
@@ -473,11 +510,14 @@ fn attachment_preflight_runs_before_body_and_commit_rechecks_route_and_grant() -
         RoutedAway,
     }
     for (path, body, change) in [
-        (&blob, FILE, Change::CapabilityRemoved),
+        (&folder, payload.as_slice(), Change::CapabilityRemoved),
         (&folder, payload.as_slice(), Change::GrantReplaced),
         (&blob, FILE, Change::RouteReplaced),
         (&folder, payload.as_slice(), Change::RoutedAway),
     ] {
+        if matches!(change, Change::RouteReplaced) {
+            grant(&instance, "ci", "default", &[]);
+        }
         let (mut staged, status) = staged_request(&instance, &ci, path, body.len())?;
         assert!(status.starts_with("HTTP/1.1 100"), "{change:?}: {status}");
         let mut sep = String::new();
@@ -520,7 +560,7 @@ fn attachment_preflight_runs_before_body_and_commit_rechecks_route_and_grant() -
             1,
             "{change:?} advanced the issue version"
         );
-        if matches!(change, Change::CapabilityRemoved) {
+        if matches!(change, Change::CapabilityRemoved | Change::RouteReplaced) {
             grant(&instance, "ci", "default", &["attach-artifacts"]);
             observation(&instance, "default", &ci);
         }

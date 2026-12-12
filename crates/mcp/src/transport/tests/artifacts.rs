@@ -182,6 +182,8 @@ async fn attach_inline_uses_one_raw_scoped_request_or_zero_for_invalid_inputs() 
         json!({"kind":"text","text":"a".repeat(65537)}),
         json!({"kind":"text","text":"a","content_type":"foo/*"}),
         json!({"kind":"file","path":"/none"}),
+        json!({"kind":"file","content_base64":"!!"}),
+        json!({"kind":"file","content_base64":"AAAA".repeat(21846)}),
         json!({"kind":"folder","files":[]}),
         json!({"kind":"link","url":"https://u@example.test/"}),
         json!({"kind":"link","url":"https:/example.test/"}),
@@ -210,6 +212,12 @@ async fn attach_inline_uses_one_raw_scoped_request_or_zero_for_invalid_inputs() 
             "text",
             max.as_str(),
             Some("text/markdown"),
+        ),
+        (
+            json!({"kind":"file","content_base64":"YWJj","content_type":"application/octet-stream"}),
+            "file",
+            "abc",
+            Some("application/octet-stream"),
         ),
         (json!({"kind":"text","text":""}), "text", "", None),
         (
@@ -257,7 +265,7 @@ async fn attach_inline_uses_one_raw_scoped_request_or_zero_for_invalid_inputs() 
         );
         assert!(!v.to_string().contains("PRIVATE"));
     }
-    assert_eq!(hits.lock().unwrap().len(), 7); // Never preflight, fetch submitted URLs or retry.
+    assert_eq!(hits.lock().unwrap().len(), 8); // Never preflight, fetch submitted URLs or retry.
     server.abort();
 }
 
