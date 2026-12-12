@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.10](https://github.com/dstoc/shunt/compare/v0.4.9...v0.4.10) (2026-12-12)
+
+
+### Features
+
+* **integrations:** authorize issue work on current routes ([723b5a4](https://github.com/dstoc/shunt/commit/723b5a45dc0d55aafa069b3c51339e2c4e0cfb25))
+
 ## [0.4.9](https://github.com/dstoc/shunt/compare/v0.4.8...v0.4.9) (2026-12-11)
 
 
