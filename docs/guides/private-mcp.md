@@ -34,7 +34,7 @@ not stdout.
 | --- | --- |
 | `server_info` | Valid integration key; no grant required. Reports `adapter_version` and `server_version`. An upstream with no version endpoint returns `null` for `server_version`. |
 | `list_issues` | `read-issues` in the named project. Optional limit and cursor paginate results. |
-| `show_issue` | A current route or `read-issues` in the named project. A route alone shows same-project relations without granting access to the related issues. Identify the issue by number (as a string) or UUID. |
+| `show_issue` | A current route or `read-issues` in the named project. Returns the parent, children and [typed blockers](issues-and-workflows.md#group-work-under-a-parent). A route alone shows same-project relations without granting access to the related issues. Identify the issue by number (as a string) or UUID. |
 | `list_projects`, `show_project` | Require `read-projects`. Continue listing with `next_after`. |
 | `list_issue_comments`, `list_comment_revisions` | A current route permits listing current comments. Reading revisions or listing comments off route requires `read-issues`. Use a comment's `issue_version` as `comment_version` when reading revisions, and pass `next_after` to resume either listing. |
 | `list_routed_issues` | Requires a project grant. Returns one complete snapshot of this integration's current queue, with issue titles and without a live watch or resume token. If titles exceed the snapshot limit, returns all rows without titles. An oversized or incomplete metadata-only snapshot fails. |
@@ -42,7 +42,7 @@ not stdout.
 | `take_routed_issue_action` | Uses the same grant and routing checks. Pass the observed issue version, workflow revision, action ID, and evidence version IDs required by that action. |
 | `list_runs`, `show_run` | Require `read-runs` in the named project. List up to 32 runs per page or show one run and up to 32 claim outcomes. |
 | `list_run_usage`, `show_run_usage` | Require `read-usage` in the named project. List up to 32 settled runs per page or show usage for one settled run. |
-| `create_issue` | Requires `create-issue`. Supply a nonblank title, and an optional description (each at most 8192 UTF-8 bytes). Optional `workflow_id` selects an active workflow in the instance. Otherwise uses the project default. Always starts in the current initial state, without initial relations. Retry an uncertain creation only with the same project, request UUID, workflow selector, and content. |
+| `create_issue` | Requires `create-issue`. Supply a nonblank title, and an optional description (each at most 8192 UTF-8 bytes). Optional `workflow_id` selects an active workflow in the instance. Otherwise uses the project default. Optional `parent` names an issue in the same project by number or UUID. The new issue starts in the current initial state. Retry an uncertain creation only with the same project, request UUID, workflow selector, and content. |
 | `edit_issue` | Requires `edit-issue`. Set a title, a description, or both in one write. Use an empty description to clear it. Omit `base_version` to use the current issue. |
 | `edit_issue_title` | Requires `edit-issue`. Replaces the title; omit `base_version` to use the current issue. Even an unchanged title advances the version. |
 | `change_issue_label` | Requires `edit-issue` or legacy `edit-labels`. Add or remove one exact, case-sensitive label at the observed issue version. The receipt reports the resulting version and whether the label changed. |
@@ -50,6 +50,7 @@ not stdout.
 | `park_issue` / `resume_issue` | Requires `park-issue`. Park an established issue (withdraws any claim) or resume eligible work. Supply the observed issue version. Resume does not guarantee a run. |
 | `direct_move_issue` | Requires `direct-move`. Move a known approved issue directly to a different state by UUID, optionally in a different workflow. Supply the observed issue version. This does not run a named transition and can revoke an active claim. |
 | `review_issue_proposal` | Requires `review-proposals`. Approve or reject a known pending proposal using its observed version. This tool cannot discover proposals. |
+| `change_issue_parent` | Supply `project`, `child`, and `edit`. Use `{"action":"add","target":"12"}`, `{"action":"move","from":"12","to":"13"}`, or `{"action":"remove","target":"13"}`. All issues must be in one project. Each changed edge needs a routed endpoint unless the integration has `edit-issue` or `edit-issue-relations`. |
 | `change_issue_duplicate` | Without `edit-issue` or legacy `edit-issue-relations`, each changed link needs a routed endpoint. A move requires the alias or both targets routed to the integration. Add, conditionally move or remove a duplicate target in one project. |
 | `append_issue_comment` | Requires a project grant and either `edit-issue` or a current route to the integration. `read-issues` alone is not enough. |
 

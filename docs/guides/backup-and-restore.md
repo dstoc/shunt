@@ -2,6 +2,12 @@
 
 An offline backup includes the deployment registry and every named instance. It includes all database-stored artifact versions and their bytes. It does not include the server seed, key files, or Git repositories. Back those up separately. Restrict access to the bundle: databases can contain task text, comments, logs, policy, and execution history.
 
+## Upgrade from v0.4.9
+
+Before upgrading, stop the server and make and verify a backup with v0.4.9. Keep that binary and backup together. Normal startup upgrades each supported v0.4.9 instance database from schema 91 to 92 in an exclusive transaction. A failed transaction rolls back that instance. This migration leaves the deployment registry schema unchanged. Older releases and development schemas are unsupported.
+
+There is no automatic downgrade or backup format migration. Offline backup, verification and restore require the current format. To use a v0.4.9 backup, restore it with v0.4.9 in isolation, then start the new server on the restored deployment. Make a new backup after the upgrade. To return to v0.4.9, restore the pre-upgrade backup with v0.4.9. That backup excludes later changes.
+
 ## Create and verify a backup
 
 Stop the server and wait for it to exit. Use private operator-controlled directories for the deployment, the backup's parent, and temporary files. Keep those paths stable during maintenance. Use an unused destination for each backup or restore.

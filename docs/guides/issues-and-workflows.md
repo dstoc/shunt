@@ -62,6 +62,32 @@ Labels are exact, case-sensitive names. Use the version from `issue label list` 
 
 A duplicate keeps its own history and links, but does not enter the agent queue. Use `issue duplicate move ALIAS OLD_TARGET NEW_TARGET` to retarget it or `issue duplicate remove ALIAS TARGET` to remove the link. Duplicate links stay within one project. A run can add or remove one if it claims either endpoint. Retargeting requires a live claim on the alias or on both direct targets.
 
+### Group work under a parent
+
+A child can have one parent in its project. It can have children of its own. To create a child of issue 12 and later change its parent, use the new issue number in the following commands. This example assumes the new number is 15.
+
+```sh
+shunt issue create "Test the import" --parent 12
+shunt issue parent move 15 12 13
+shunt issue parent remove 15 13
+shunt issue parent add 15 12
+shunt issue show 15
+```
+
+A move names the current parent and the new parent. Remove only detaches the specified parent. Retry creation with the original parent and request ID, even after a move. A run can propose a child with `--parent`. It stays quarantined until approval. To edit an existing link, a run needs a live claim on the child or on each parent in the edit.
+
+Each issue keeps its own workflow, route and claims. An unfinished child blocks new pickup of its parent. Completing the child leaves the parent in its current state. A terminal parent stays terminal when it gains a child. If it reopens, unfinished children block pickup again. Adding a child or a blocker preserves admitted claims.
+
+The `blockers` array in issue detail gives the declared issue, its canonical issue, completion, and the relation's `kind` and `origin`.
+
+- `explicit` identifies a prerequisite declared on this issue.
+- `inherited` identifies a prerequisite declared on the ancestor in `origin`. It applies to all descendants.
+- `child` identifies a direct child of this issue. This wait applies only to the parent. A child's own prerequisites do not pass to its siblings or ancestors.
+
+Parking, retry limits and other pickup restrictions apply separately to each issue. A duplicate child stays under its declared parent. Its canonical issue determines completion but acquires no parent or inherited prerequisites. A duplicate parent keeps its own children. Shunt rejects cycles and dependencies that resolve to the same canonical issue.
+
+`parent` gives the direct parent ID or null. `children` lists up to 32 direct child IDs in UUID order. Check `children_truncated` for more children. Run and integration views filter prerequisites by access before returning up to 32 typed blockers. Check `blockers_truncated` for more visible rows. Their `blocked_by` and `blocks` fields continue to describe explicit links.
+
 ## Inspect and take a workflow action
 
 For this example, select an issue routed to a member and a workflow action

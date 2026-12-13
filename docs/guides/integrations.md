@@ -85,8 +85,8 @@ You can add or remove a same-project blocker or duplicate link when either endpo
 | --- | --- |
 | `create-issue` | Create issues in the default or a selected workflow’s initial state (`issue create TITLE --workflow-id UUID`). |
 | `direct-move` | Move an approved issue between different backlog, active, or terminal states without taking a configured transition (`issue move`). |
-| `edit-issue` | Edit titles, descriptions, labels, blockers, and duplicate links, and append new comments, without requiring a route. Every relation endpoint must be in a granted project. |
-| `edit-issue-relations` (legacy) | Add or remove blockers, and add, move, or remove duplicate links only. Every supplied endpoint must be in a granted project. |
+| `edit-issue` | Edit titles, descriptions, labels, blockers, parent links, and duplicate links, and append new comments, without requiring a route. Every relation endpoint must be in a granted project. |
+| `edit-issue-relations` (legacy) | Add or remove blockers, and add, move, or remove parent or duplicate links only. Every supplied endpoint must be in a granted project. |
 | `park-issue` | Park and resume issues. Parking ends any live claim on that issue without adding a strike. This does not allow standalone claim revocation. |
 | `edit-labels` (legacy) | Add or remove issue labels only (`issue label add`, `issue label remove`). |
 | `manage-context` | Read and write project-scoped launch context items (`context`). Excludes instance-wide shared items. |
@@ -127,12 +127,13 @@ These capabilities use the ordinary issue commands without requiring the issue t
 
 ```sh
 shunt issue block work/ops/42 work/docs/8
+shunt issue parent add work/ops/42 work/ops/20
 shunt issue duplicate move work/ops/42 work/ops/12 work/ops/19
 shunt issue park work/ops/42 --base-version 5
 shunt issue resume work/ops/42 --base-version 6
 ```
 
-With `edit-issue` or `edit-issue-relations`, blockers may cross granted projects within one instance. Duplicate links stay within one project. Shunt updates existing dependent issues as their blockers change, but this does not grant access to those issues. Resuming an issue does not bypass blockers, routing rules, project pause, or archiving.
+With `edit-issue` or `edit-issue-relations`, blockers may cross granted projects within one instance. Parent and duplicate links stay within one project. Send `POST /v1/projects/{project}/issues/{child}/parent` with `{"action":"add","target":"20"}`, `{"action":"move","from":"20","to":"21"}`, or `{"action":"remove","target":"21"}`. To create a child, include `"parent":"20"` in the create request. Shunt updates existing dependent issues as their blockers change, but this does not grant access to those issues. Resuming an issue does not bypass blockers, routing rules, project pause, or archiving.
 
 ### Read shared work
 
