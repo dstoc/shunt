@@ -12,7 +12,7 @@ pub(super) struct Editor {
 
 pub(super) enum Operands<'a> {
     Blocker(&'a str),
-    Duplicate {
+    Target {
         old: Option<&'a str>,
         new: Option<&'a str>,
     },
@@ -113,7 +113,7 @@ impl Editor {
     }
 
     // Check the actual direct operands before even returning a no-op. A
-    // retarget changes two edges, so either the alias or both targets must
+    // retarget changes two edges, so either the source or both targets must
     // be routed here. A write can withdraw these routes in this transaction.
     pub(super) fn require_edges<'a>(
         &self,
@@ -160,7 +160,7 @@ impl Editor {
         };
         let (blocker, old, new, revoked) = match operands {
             Operands::Blocker(peer) => (Some(peer), None, None, None),
-            Operands::Duplicate { old, new } => (None, old, new, None),
+            Operands::Target { old, new } => (None, old, new, None),
             Operands::Park(revoked) => (None, None, None, revoked),
         };
         tx.execute(

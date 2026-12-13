@@ -93,13 +93,17 @@ pub(super) fn blocker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Blocker> {
 pub(super) fn family(db: &Connection, issue: &str) -> Result<(Option<String>, Vec<String>, bool)> {
     let parent = db
         .query_row(
-            "SELECT parent FROM issue_parents WHERE child=?",
+            "SELECT link.parent FROM issue_parents link
+             JOIN issues child ON child.id=link.child JOIN issues parent ON parent.id=link.parent
+             WHERE link.child=? AND child.project_id=parent.project_id",
             [issue],
             |r| r.get(0),
         )
         .optional()?;
     let mut children = db
-        .prepare("SELECT child FROM issue_parents WHERE parent=? ORDER BY child LIMIT ?")?
+        .prepare("SELECT link.child FROM issue_parents link
+                  JOIN issues child ON child.id=link.child JOIN issues parent ON parent.id=link.parent
+                  WHERE link.parent=? AND child.project_id=parent.project_id ORDER BY link.child LIMIT ?")?
         .query_map(params![issue, DIRECT_DEPENDENT_LIMIT + 1], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let truncated = children.len() > DIRECT_DEPENDENT_LIMIT;
@@ -178,7 +182,7 @@ fn validate(tx: &Connection) -> Result<()> {
 }
 
 fn verify_hierarchy(db: &Connection) -> anyhow::Result<()> {
-    let valid:bool=db.query_row(
+    let valid: bool = db.query_row(
         "WITH history AS (
            SELECT h.*,lag(new_parent) OVER(PARTITION BY child ORDER BY sequence) AS previous,
              row_number() OVER(PARTITION BY child ORDER BY sequence DESC) AS newest
@@ -189,7 +193,9 @@ fn verify_hierarchy(db: &Connection) -> anyhow::Result<()> {
            LEFT JOIN issues c ON c.id=h.child LEFT JOIN issues p ON p.id=h.new_parent
            LEFT JOIN issue_parents live ON live.child=h.child
            LEFT JOIN external_issue_graph_audit g USING(sequence)
-           WHERE a.issue_id IS NOT h.child OR h.old_parent IS NOT h.previous
+           WHERE a.issue_id IS NOT h.child OR c.id IS NULL OR h.old_parent IS NOT h.previous
+             OR a.issue_version NOT BETWEEN 1 AND c.version
+             OR (a.kind='parent_changed' AND a.issue_version<=1)
              OR (h.new_parent IS NOT NULL AND p.project_id IS NOT c.project_id)
              OR (h.newest=1 AND live.parent IS NOT h.new_parent)
              OR (a.kind NOT IN ('issue_created','issue_proposed','parent_changed'))
@@ -200,11 +206,18 @@ fn verify_hierarchy(db: &Connection) -> anyhow::Result<()> {
                  AND r.issue_id=peer.id AND (r.kind='parent_changed' OR
                    (a.kind<>'parent_changed' AND r.kind IN ('blocking_relations_added','duplicate_changed')))))
          ) AND NOT EXISTS (
+           SELECT 1 FROM activity_related r LEFT JOIN history h USING(sequence)
+           WHERE r.kind='parent_changed' AND
+             (h.child IS NULL OR (r.issue_id IS NOT h.old_parent AND r.issue_id IS NOT h.new_parent))
+         ) AND NOT EXISTS (
            SELECT 1 FROM issue_parents p WHERE NOT EXISTS(SELECT 1 FROM history h WHERE h.child=p.child)
          ) AND NOT EXISTS (
            SELECT 1 FROM activity a LEFT JOIN history h USING(sequence)
            WHERE a.kind='parent_changed' AND h.child IS NULL
-         )",[],|r|r.get(0))?;
+         )",
+        [],
+        |r| r.get(0),
+    )?;
     anyhow::ensure!(valid, "invalid issue parent history");
     validate(db)?;
     Ok(())
@@ -214,7 +227,7 @@ pub(super) fn birth_parent(tx: &Connection, issue: &str) -> Result<Option<String
     Ok(tx
         .query_row(
             "SELECT h.new_parent FROM issue_parent_history h JOIN activity a USING(sequence)
- WHERE h.child=? AND a.kind IN ('issue_created','issue_proposed')",
+             WHERE h.child=? AND a.kind IN ('issue_created','issue_proposed')",
             [issue],
             |r| r.get(0),
         )
@@ -1010,7 +1023,7 @@ impl Store {
         requested_project: Option<&str>,
         reference: &str,
         kind: RelationKind,
-        edit: ChangeDuplicate<String>,
+        edit: ChangeRelation<String>,
     ) -> Result<()> {
         self.change_relation_resolving(user, requested_project, kind, |tx, project| {
             let resolve = |reference: &str| match requested_project {
@@ -1030,7 +1043,7 @@ impl Store {
         user: &str,
         requested_project: Option<&str>,
         kind: RelationKind,
-        resolve: impl FnOnce(&Transaction<'_>, &str) -> Result<(Uuid, ChangeDuplicate)>,
+        resolve: impl FnOnce(&Transaction<'_>, &str) -> Result<(Uuid, ChangeRelation)>,
     ) -> Result<()> {
         let tx = self
             .db
@@ -1065,7 +1078,7 @@ impl Store {
         selected: Option<&str>,
         reference: &str,
         kind: RelationKind,
-        edit: ChangeDuplicate<String>,
+        edit: ChangeRelation<String>,
     ) -> Result<()> {
         let now = (self.clock)();
         self.agent_transaction(run, key, execution, |tx, run| {
@@ -1100,21 +1113,21 @@ fn edit_relation(
     tx: &Transaction<'_>,
     project: &str,
     id: Uuid,
-    (kind, edit): (RelationKind, ChangeDuplicate),
+    (kind, edit): (RelationKind, ChangeRelation),
     author: Option<&str>,
     editor: Option<&project_graph::Editor>,
     now: i64,
 ) -> Result<bool> {
     let (expected, target) = match edit {
-        ChangeDuplicate::Add { target } => (None, Some(target)),
-        ChangeDuplicate::Move { from, to } => (Some(from), Some(to)),
-        ChangeDuplicate::Remove { target } => (Some(target), None),
+        ChangeRelation::Add { target } => (None, Some(target)),
+        ChangeRelation::Move { from, to } => (Some(from), Some(to)),
+        ChangeRelation::Remove { target } => (Some(target), None),
     };
-    let alias = id.to_string();
+    let source = id.to_string();
     let expected = expected.map(|id| id.to_string());
     let target = target.map(|id| id.to_string());
     let endpoints = || {
-        std::iter::once(&alias)
+        std::iter::once(&source)
             .chain(expected.iter())
             .chain(target.iter())
     };
@@ -1125,12 +1138,12 @@ fn edit_relation(
         editor.require_edges(
             tx,
             project,
-            &alias,
+            &source,
             expected.iter().chain(&target).map(String::as_str),
         )?;
     }
     let witness = author
-        .map(|run| duplicate_claim(tx, run, &alias, expected.as_deref(), target.as_deref()))
+        .map(|run| relation_claim(tx, run, &source, expected.as_deref(), target.as_deref()))
         .transpose()?;
     let parent = kind == RelationKind::Parent;
     let current: Option<String> = tx
@@ -1140,7 +1153,7 @@ fn edit_relation(
             } else {
                 "SELECT duplicate_of FROM issues WHERE id=?"
             },
-            [&alias],
+            [&source],
             |r| r.get(0),
         )
         .optional()?
@@ -1158,7 +1171,7 @@ fn edit_relation(
     for endpoint in endpoints() {
         project_archive::allow_issue_write(tx, endpoint)?;
     }
-    if !parent && target.as_ref() == Some(&alias) {
+    if !parent && target.as_ref() == Some(&source) {
         return Err(Error::Invalid("an issue cannot duplicate itself"));
     }
     let expired = author.is_none() && recovery::expire(tx, now)?;
@@ -1169,22 +1182,22 @@ fn edit_relation(
         "duplicate_changed"
     };
     if parent {
-        let before = descendants(tx, &alias)?
+        let before = descendants(tx, &source)?
             .into_iter()
             .map(|id| Ok((direct(tx, &id)?, id)))
             .collect::<Result<Vec<_>>>()?;
-        stage_parent(tx, &alias, target.as_deref())?;
-        tx.execute("UPDATE issues SET version=version+1 WHERE id=?", [&alias])?;
+        stage_parent(tx, &source, target.as_deref())?;
+        tx.execute("UPDATE issues SET version=version+1 WHERE id=?", [&source])?;
         for (rows, id) in before {
             if direct(tx, &id)? != rows {
                 changes.insert(id, "blocker_resolution_changed");
             }
         }
     } else {
-        let before = affected_rows(tx, &alias)?;
+        let before = affected_rows(tx, &source)?;
         tx.execute(
             "UPDATE issues SET duplicate_of=?,version=version+1 WHERE id=?",
-            params![target, alias],
+            params![target, source],
         )?;
         validate(tx)?;
         for (dependent, rows) in before {
@@ -1197,7 +1210,7 @@ fn edit_relation(
         changes.insert(peer, event_kind);
     }
     let reservation = if !parent && author.is_none() {
-        fence_unstarted(tx, &alias)?
+        fence_unstarted(tx, &source)?
     } else {
         None
     };
@@ -1208,12 +1221,18 @@ fn edit_relation(
         tx,
         event_kind,
         actor,
-        &alias,
+        &source,
         author.or(reservation.as_deref()),
     )?;
     let sequence = tx.last_insert_rowid();
     if parent {
-        history(tx, sequence, &alias, expected.as_deref(), target.as_deref())?;
+        history(
+            tx,
+            sequence,
+            &source,
+            expected.as_deref(),
+            target.as_deref(),
+        )?;
     }
     if let Some((_, claim)) = &witness {
         tx.execute(
@@ -1225,7 +1244,7 @@ fn edit_relation(
         editor.record(
             tx,
             sequence,
-            project_graph::Operands::Duplicate {
+            project_graph::Operands::Target {
                 old: expected.as_deref(),
                 new: target.as_deref(),
             },
@@ -1254,24 +1273,24 @@ fn edit_relation(
         }
     }
     if parent || author.is_some() {
-        for id in changes.keys().chain(std::iter::once(&alias)) {
+        for id in changes.keys().chain(std::iter::once(&source)) {
             record_blocked_reservation(tx, id, "server")?;
         }
     }
     Ok(expired)
 }
 
-// Prefer the alias claim. When both targets are required, attribute the edit
+// Prefer the source claim. When both targets are required, attribute the edit
 // to the claim on the target of the removed edge.
-fn duplicate_claim<'a>(
+fn relation_claim<'a>(
     tx: &Transaction<'_>,
     run: &str,
-    alias: &'a str,
+    source: &'a str,
     from: Option<&'a str>,
     to: Option<&'a str>,
 ) -> Result<(&'a str, String)> {
-    match agents::live_claim_for_issue(tx, run, alias) {
-        Ok(claim) => return Ok((alias, claim)),
+    match agents::live_claim_for_issue(tx, run, source) {
+        Ok(claim) => return Ok((source, claim)),
         Err(Error::Unauthorized) => {}
         Err(error) => return Err(error),
     }

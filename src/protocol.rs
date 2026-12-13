@@ -22,7 +22,7 @@ pub use shunt_api::config::{Policy, ReplacePolicy};
 
 pub use shunt_api::issues::{CreateIssue, Created, ISSUE_DESCRIPTION_LIMIT};
 
-pub use shunt_api::issues::ChangeDuplicate;
+pub use shunt_api::issues::{ChangeDuplicate, ChangeRelation};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RelationKind {
     Duplicate,

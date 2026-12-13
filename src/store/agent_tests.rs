@@ -4142,3 +4142,66 @@ fn admitted_launch_pins_briefing_and_older_records_do_not_acquire_it_retroactive
     crate::backup::verify(&bundle, &reference)?;
     Ok(())
 }
+
+#[test]
+fn hierarchy_keeps_claims_and_attributes_parent_edits_to_the_claimed_endpoint() -> anyhow::Result<()>
+{
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let parent = issue(&mut store);
+    let child = issue(&mut store);
+    let other = issue(&mut store);
+    let (run, key, execution) = launch(&mut store);
+    let claim = store.claim_issue(run, &key, execution, request(parent), |_, _| Ok(None))?;
+    let edit = |store: &mut Store, edit| {
+        store.change_agent_relation_references(
+            &key,
+            (run, execution),
+            Some("default"),
+            &child.to_string(),
+            RelationKind::Parent,
+            edit,
+        )
+    };
+    let add = |target: Uuid| ChangeRelation::Add {
+        target: target.to_string(),
+    };
+    assert!(matches!(
+        edit(&mut store, add(other)),
+        Err(Error::Unauthorized)
+    ));
+    edit(&mut store, add(parent))?;
+    assert!(matches!(
+        edit(
+            &mut store,
+            ChangeRelation::Move {
+                from: parent.to_string(),
+                to: other.to_string()
+            }
+        ),
+        Err(Error::Unauthorized)
+    ));
+    let view = serde_json::to_value(store.show_for_agent(&key, (run, execution), parent)?)?;
+    assert_eq!(view["children"], json!([child]));
+    assert_eq!(view["blockers"][0]["kind"], "child");
+    assert_eq!(view["claimed"], true);
+    let witness: String = store.db.query_row(
+        "SELECT claim_id FROM activity WHERE kind='parent_changed'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(witness, claim.to_string());
+    crate::backup::verify_persisted_runs(&store.db)?;
+    let tx = store.db.transaction()?;
+    tx.execute("UPDATE issue_parents SET parent=?", [other.to_string()])?;
+    assert!(blockers::verify_project_endpoints(&tx).is_err());
+    assert!(crate::backup::validate(&tx, &schema_reference()?).is_err());
+    tx.rollback()?;
+    drop(store);
+    let reopened = fixture.open();
+    assert_eq!(
+        blockers::family(&reopened.db, &child.to_string())?.0,
+        Some(parent.to_string())
+    );
+    Ok(())
+}

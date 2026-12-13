@@ -1,6 +1,6 @@
 //! Direct, grant-scoped issue relation edits in the configured instance.
 use super::*;
-use shunt_api::issues::ChangeDuplicate;
+use shunt_api::issues::ChangeRelation;
 
 const BLOCKER: &str = "change_issue_blocker";
 const PARENT: &str = "change_issue_parent";
@@ -33,7 +33,7 @@ struct Blocker {
 struct Duplicate {
     project: String,
     alias: String,
-    edit: ChangeDuplicate<String>,
+    edit: ChangeRelation<String>,
 }
 
 #[derive(Deserialize)]
@@ -41,7 +41,7 @@ struct Duplicate {
 struct Parent {
     project: String,
     child: String,
-    edit: ChangeDuplicate<String>,
+    edit: ChangeRelation<String>,
 }
 
 impl Api {

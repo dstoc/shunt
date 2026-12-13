@@ -342,15 +342,21 @@ fn routes(app: App) -> Router {
             "/v1/issues/{id}/blockers/{prerequisite}",
             put(set_blocker).delete(set_blocker),
         )
-        .route("/v1/issues/{id}/parent", post(change_parent))
+        .route(
+            "/v1/issues/{id}/parent",
+            post(change_relation).layer(axum::Extension(RelationKind::Parent)),
+        )
         .route(
             "/v1/projects/{project}/issues/{id}/parent",
-            post(change_parent),
+            post(change_relation).layer(axum::Extension(RelationKind::Parent)),
         )
-        .route("/v1/issues/{id}/duplicate", post(change_duplicate))
+        .route(
+            "/v1/issues/{id}/duplicate",
+            post(change_relation).layer(axum::Extension(RelationKind::Duplicate)),
+        )
         .route(
             "/v1/projects/{project}/issues/{id}/duplicate",
-            post(change_duplicate),
+            post(change_relation).layer(axum::Extension(RelationKind::Duplicate)),
         )
         .route("/v1/issues/{id}/review", post(review_proposal))
         .route("/v1/agents/{id}/issues", post(propose_issue))
@@ -781,58 +787,26 @@ async fn set_blocker(
 }
 
 #[derive(serde::Deserialize)]
-struct DuplicateIssuePath {
+struct RelationPath {
     project: Option<String>,
     id: String,
 }
 
-async fn change_duplicate(
+async fn change_relation(
+    axum::Extension(kind): axum::Extension<RelationKind>,
     State(app): State<App>,
-    Path(DuplicateIssuePath { project, id }): Path<DuplicateIssuePath>,
+    Path(RelationPath { project, id }): Path<RelationPath>,
     headers: HeaderMap,
     actor: Result<Query<IssueActor>, axum::extract::rejection::QueryRejection>,
-    Json(edit): Json<ChangeDuplicate<String>>,
+    Json(edit): Json<ChangeRelation<String>>,
 ) -> Result<StatusCode, ApiError> {
     let key = bearer(&headers)?;
     let actor = issue_actor(actor)?;
     app.change(move |db| match (project.as_deref(), actor) {
-        (project, Some(scope)) => db.change_agent_relation_references(
-            &key,
-            scope,
-            project,
-            &id,
-            RelationKind::Duplicate,
-            edit,
-        ),
-        (project, None) => {
-            db.change_relation_references(&key, project, &id, RelationKind::Duplicate, edit)
+        (project, Some(scope)) => {
+            db.change_agent_relation_references(&key, scope, project, &id, kind, edit)
         }
-    })
-    .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn change_parent(
-    State(app): State<App>,
-    Path(DuplicateIssuePath { project, id }): Path<DuplicateIssuePath>,
-    headers: HeaderMap,
-    actor: Result<Query<IssueActor>, axum::extract::rejection::QueryRejection>,
-    Json(edit): Json<ChangeDuplicate<String>>,
-) -> Result<StatusCode, ApiError> {
-    let key = bearer(&headers)?;
-    let actor = issue_actor(actor)?;
-    app.change(move |db| match (project.as_deref(), actor) {
-        (project, Some(scope)) => db.change_agent_relation_references(
-            &key,
-            scope,
-            project,
-            &id,
-            RelationKind::Parent,
-            edit,
-        ),
-        (project, None) => {
-            db.change_relation_references(&key, project, &id, RelationKind::Parent, edit)
-        }
+        (project, None) => db.change_relation_references(&key, project, &id, kind, edit),
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)

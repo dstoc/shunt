@@ -118,7 +118,8 @@ pub(super) fn direct_relations(
         .prepare(&format!(
             "SELECT b.prerequisite,b.canonical,b.complete,b.withdrawn,b.kind,b.origin,i.project_id
         FROM direct_blockers b JOIN issues i ON i.id=b.prerequisite
-        WHERE b.dependent=?1 AND {predicate} ORDER BY b.prerequisite,b.kind,b.origin LIMIT ?3"
+        JOIN issues origin ON origin.id=b.origin JOIN issues subject ON subject.id=b.dependent
+        WHERE b.dependent=?1 AND origin.project_id=subject.project_id AND {predicate} ORDER BY b.prerequisite,b.kind,b.origin LIMIT ?3"
         ))?
         .query_map(params![issue, binding, RELATION_PAGE + 1], |r| {
             Ok((blockers::blocker_row(r)?, r.get::<_, String>(6)?))

@@ -1995,3 +1995,37 @@ fn issue_handoff_refuses_ambiguous_history_without_appending_evidence() {
     );
     assert_eq!(startup.err().unwrap().to_string(), message);
 }
+
+#[test]
+fn hierarchy_child_fences_only_a_pending_parent_reservation() -> anyhow::Result<()> {
+    for admitted in [false, true] {
+        let f = Fixture::new();
+        let mut store = f.open();
+        let parent = issue(&mut store);
+        let pending = claim(&mut store);
+        if admitted {
+            start(&mut store, &pending);
+        }
+        let child = issue(&mut store);
+        store.change_relation_references(
+            USER,
+            Some("default"),
+            &child.to_string(),
+            RelationKind::Parent,
+            ChangeRelation::Add {
+                target: parent.to_string(),
+            },
+        )?;
+        let recovery: Option<String> = store.db.query_row(
+            "SELECT recovery FROM runs WHERE id=?",
+            [pending.run_id.to_string()],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            recovery.as_deref(),
+            (!admitted).then_some("blocked_before_start")
+        );
+        crate::backup::verify_persisted_runs(&store.db)?;
+    }
+    Ok(())
+}

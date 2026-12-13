@@ -716,7 +716,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                     "comment" => matches!(kind, Owner | Run | Integration),
                     "list" | "show" | "comments" => matches!(kind, Owner | Run | Integration),
                     "label" | "comment-history" => matches!(kind, Owner | Integration),
-                    "block" | "unblock" | "duplicate" => matches!(kind, Owner | Run | Integration),
+                    "block" | "unblock" | "duplicate" | "parent" => matches!(kind, Owner | Run | Integration),
                     "park" | "resume" => matches!(kind, Owner | Integration),
                     "queue" => matches!(kind, Run | Integration),
                     "handoff" | "claim" => kind == Run,

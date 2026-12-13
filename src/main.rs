@@ -40,8 +40,8 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use issue_reference::{ConfiguredProject, IssueReference, RunIssueScope};
 use shunt::protocol::{
-    ChangeDuplicate, ConfirmHandoff, CreateIssue, DirectMove, LifecycleAction, ProposeIssue,
-    Review, ReviewDecision, TakeClaimAction,
+    ChangeRelation, ConfirmHandoff, CreateIssue, DirectMove, LifecycleAction, ProposeIssue, Review,
+    ReviewDecision, TakeClaimAction,
 };
 use uuid::Uuid;
 
@@ -464,12 +464,12 @@ enum Issue {
     /// Manage the parent of an issue.
     Parent {
         #[command(subcommand)]
-        command: Duplicate,
+        command: RelationEdit,
     },
     /// Manage declared duplicate relations.
     Duplicate {
         #[command(subcommand)]
-        command: Duplicate,
+        command: RelationEdit,
     },
     /// Show usage for a run that claimed the issue.
     Usage {
@@ -497,7 +497,7 @@ struct BlockerArgs {
 }
 
 #[derive(Subcommand)]
-enum Duplicate {
+enum RelationEdit {
     /// Add the relation.
     Add {
         /// Source issue.
@@ -1447,14 +1447,14 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
                         _ => unreachable!(),
                     };
                     let (issue, edit) = match command {
-                        Duplicate::Add { issue, target } => {
-                            (issue, ChangeDuplicate::Add { target })
+                        RelationEdit::Add { issue, target } => {
+                            (issue, ChangeRelation::Add { target })
                         }
-                        Duplicate::Move { issue, from, to } => {
-                            (issue, ChangeDuplicate::Move { from, to })
+                        RelationEdit::Move { issue, from, to } => {
+                            (issue, ChangeRelation::Move { from, to })
                         }
-                        Duplicate::Remove { issue, target } => {
-                            (issue, ChangeDuplicate::Remove { target })
+                        RelationEdit::Remove { issue, target } => {
+                            (issue, ChangeRelation::Remove { target })
                         }
                     };
                     let request = if agent_issue_selected() {

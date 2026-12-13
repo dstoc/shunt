@@ -521,13 +521,14 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                         let body: Value = serde_json::from_slice(&body).unwrap();
                         let forbidden = ["blocked_by", "blocks"].into_iter().any(|field|
                             body[field].as_array().is_some_and(|refs| refs.iter().any(|item| item == "default/42" || item == FOREIGN))
-                        ) || body["duplicate_of"] == "default/42";
+                        ) || body["duplicate_of"] == "default/42" || body["parent"] == "default/42";
                         if forbidden {
                             (StatusCode::NOT_FOUND, Json(json!({})))
                         } else if body["title"] == "single request" {
                             assert_eq!(body["blocked_by"], json!(["42"]));
                             assert_eq!(body["blocks"], json!(["ops-7/43"]));
-                            assert_eq!(body["duplicate_of"], ISSUE);assert_eq!(body["parent"],"44");
+                            assert_eq!(body["duplicate_of"], ISSUE);
+                            assert_eq!(body["parent"],"44");
                             assert!(body.get("workflow_id").is_none());
                             (StatusCode::OK, Json(json!({"issue_id": ISSUE})))
                         } else if body["title"] == "alternate workflow" {
@@ -550,7 +551,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                         assert_eq!(body, json!({"action":"add","target":"42"}));
                         (StatusCode::NO_CONTENT, Json(json!(null)))
                     }
-                    "/v1/projects/auto/issues/42/duplicate" => {
+                    "/v1/projects/auto/issues/42/duplicate" | "/v1/projects/auto/issues/42/parent" => {
                         let body: Value = serde_json::from_slice(&body).unwrap();
                         assert_eq!(body, json!({"action":"move","from":"ops-7/43","to":FOREIGN}));
                         (StatusCode::NO_CONTENT, Json(json!(null)))
@@ -1357,6 +1358,13 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         Method::POST,
         &format!("/v1/projects/auto/issues/42/duplicate?{actor}"),
     )]);
+    let mut parent = run();
+    parent.args(["issue", "parent", "move", "42", "lab/ops-7/43", FOREIGN]);
+    assert!(bounded_output(parent).await.status.success());
+    expect(&[(
+        Method::POST,
+        &format!("/v1/projects/auto/issues/42/parent?{actor}"),
+    )]);
 
     let mut edit = owner();
     edit.args([
@@ -1401,7 +1409,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         )]);
     }
 
-    for flag in ["--blocked-by", "--blocks", "--duplicate-of"] {
+    for flag in ["--blocked-by", "--blocks", "--duplicate-of", "--parent"] {
         let mut create = owner();
         create.args([
             "--project",
@@ -1439,6 +1447,8 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         "issue",
         "create",
         "single request",
+        "--parent",
+        "44",
         "--blocked-by",
         "42",
         "--blocks",
@@ -5237,7 +5247,7 @@ async fn delegated_graph_commands_use_one_qualified_request() {
         .output()
         .unwrap();
     let help = String::from_utf8(help.stdout).unwrap();
-    for command in ["block", "unblock", "duplicate", "park", "resume"] {
+    for command in ["block", "unblock", "duplicate", "parent", "park", "resume"] {
         assert!(
             help.lines()
                 .any(|line| line.split_whitespace().next() == Some(command)),

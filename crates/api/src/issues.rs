@@ -249,31 +249,34 @@ pub struct EditIssue {
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ChangeDuplicate<T = Uuid> {
+pub enum ChangeRelation<T = Uuid> {
     Add { target: T },
     Move { from: T, to: T },
     Remove { target: T },
 }
 
-impl<T> ChangeDuplicate<T> {
+impl<T> ChangeRelation<T> {
     pub fn try_map<U, E>(
         self,
         mut resolve: impl FnMut(T) -> Result<U, E>,
-    ) -> Result<ChangeDuplicate<U>, E> {
+    ) -> Result<ChangeRelation<U>, E> {
         Ok(match self {
-            Self::Add { target } => ChangeDuplicate::Add {
+            Self::Add { target } => ChangeRelation::Add {
                 target: resolve(target)?,
             },
-            Self::Move { from, to } => ChangeDuplicate::Move {
+            Self::Move { from, to } => ChangeRelation::Move {
                 from: resolve(from)?,
                 to: resolve(to)?,
             },
-            Self::Remove { target } => ChangeDuplicate::Remove {
+            Self::Remove { target } => ChangeRelation::Remove {
                 target: resolve(target)?,
             },
         })
     }
 }
+
+/// Original public name for the duplicate endpoint.
+pub type ChangeDuplicate<T = Uuid> = ChangeRelation<T>;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

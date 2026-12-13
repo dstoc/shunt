@@ -588,7 +588,7 @@ async fn issue_detail_reads_both_blocker_directions() {
     assert_eq!(s1, StatusCode::OK);
     assert_eq!(
         dep_detail["blockers"],
-        json!([{"issue_id": prereq_id, "canonical_issue_id": prereq_id, "complete": false}])
+        json!([{"issue_id": prereq_id, "canonical_issue_id": prereq_id, "kind":"explicit","origin":dep_id,"complete": false}])
     );
 
     let (s2, prereq_detail) = srv
@@ -1458,4 +1458,64 @@ async fn named_integrations_isolate_grants_and_enforce_actor_transition_rules() 
         .await;
     assert_eq!(status, StatusCode::OK, "{done}");
     assert_eq!(done["workflow_state"], s2.to_string());
+}
+
+#[tokio::test]
+async fn hierarchy_rejects_cycles_below_an_edit_and_preserves_declared_duplicate_parents() {
+    let srv = TestRouter::new();
+    let parent = srv.create_issue("Parent").await;
+    let child = srv.create_issue("Child").await;
+    srv.create_issue("Gate").await;
+    srv.create_issue("Canonical").await;
+    let root = "/v1/projects/default/issues";
+    let link = |id, relation: &str, target| {
+        let path = format!("{root}/{id}/{relation}");
+        let s = &srv;
+        async move {
+            s.json(
+                Method::POST,
+                &path,
+                Some(OWNER),
+                Some(json!({"action":"add","target":target})),
+            )
+            .await
+            .0
+        }
+    };
+    let show = |id| {
+        let s = &srv;
+        async move {
+            s.json(Method::GET, &format!("{root}/{id}"), Some(OWNER), None)
+                .await
+                .1
+        }
+    };
+    assert_eq!(link(2, "parent", "1").await, StatusCode::NO_CONTENT);
+    assert_eq!(show(2).await["parent"], parent["issue_id"]);
+    let block = |dependent: &Value, prerequisite: &Value| {
+        let path = format!(
+            "/v1/issues/{}/blockers/{}",
+            dependent["issue_id"].as_str().unwrap(),
+            prerequisite["issue_id"].as_str().unwrap()
+        );
+        let s = &srv;
+        async move { s.json(Method::PUT, &path, Some(OWNER), None).await.0 }
+    };
+    let gate = show(3).await;
+    assert_eq!(block(&gate, &child).await, StatusCode::NO_CONTENT);
+    let before = show(2).await;
+    // Gate waits on Child. Child would inherit Gate from Parent.
+    assert_eq!(
+        block(&parent, &gate).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(show(2).await, before);
+    assert_eq!(link(1, "duplicate", "4").await, StatusCode::NO_CONTENT);
+    assert_eq!(show(1).await["children"], json!([child["issue_id"]]));
+    assert_eq!(show(4).await["blockers"], json!([]));
+    assert_eq!(
+        link(2, "duplicate", "4").await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(show(2).await, before);
 }
