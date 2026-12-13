@@ -11,7 +11,7 @@ fn mcp_entry_point_reads_artifact_metadata_without_content_or_other_grants() {
         "ci",
         &root.path().join("ci.key"),
     );
-    let id = instance.issue(&["create", "--title", "Read artifact metadata"]);
+    let id = instance.issue(&["create", "Read artifact metadata"]);
     let id = id["issue_id"].as_str().unwrap();
     let name = "Proof/notes & results";
     let directory = root.path().join("artifact-input");
@@ -128,7 +128,7 @@ fn mcp_attaches_inline_evidence_only_under_current_route_and_grant() {
         "ci",
         &root.path().join("ci.key"),
     );
-    let _issue = instance.issue(&["create", "--title", "Inline evidence"]);
+    let _issue = instance.issue(&["create", "Inline evidence"]);
     let (_mcp, url) = start(&instance, root.path(), &key);
     grant_artifacts(&instance, &[]);
     instance.set_policy(
@@ -207,8 +207,8 @@ fn mcp_entry_point_reads_exact_artifact_content_with_project_grant() {
         &root.path().join("ci.key"),
     );
     let target = "work/default/1";
-    let id = instance.issue(&["create", "--title", "Versioned artifacts"]);
-    let other = instance.issue(&["create", "--title", "Unrelated issue"]);
+    let id = instance.issue(&["create", "Versioned artifacts"]);
+    let other = instance.issue(&["create", "Unrelated issue"]);
     let attach_inline = |name, flag, content: &str, version| {
         use std::io::Write as _;
         let mut cli = instance.cli();

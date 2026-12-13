@@ -132,7 +132,7 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     let url = &instance.url;
     let actor = activation::named_actor(&instance, root.path());
     let project_name = "Ops / Láminas + Night & Day";
-    let default = instance.issue(&["create", "--title", "default issue"]);
+    let default = instance.issue(&["create", "default issue"]);
     let default = default["issue_id"].as_str().unwrap();
     let owner = instance
         .cli()
@@ -168,7 +168,6 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
         "work/ops",
         "issue",
         "create",
-        "--title",
         "first ops issue",
     ]));
     let second = deployment::success(instance.cli().args([
@@ -176,7 +175,6 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
         "work/ops",
         "issue",
         "create",
-        "--title",
         "unclaimed ops issue",
     ]));
     let first = first["issue_id"].as_str().unwrap();

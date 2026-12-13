@@ -22,7 +22,7 @@ fn assert_clean(db: &Path) {
 fn sigterm_after_cli_create_closes_sqlite_before_restart() {
     let root = tempfile::tempdir().unwrap();
     let (mut server, instance) = NamedInstance::start(root.path(), "work");
-    let created = instance.issue(&["create", "--title", "offline backup"]);
+    let created = instance.issue(&["create", "offline backup"]);
     signal(&server, Signal::TERM);
     assert!(server.wait_for_exit().success());
     assert_clean(&instance.database());
@@ -40,7 +40,7 @@ fn shutdown_ends_both_streams_and_preserves_the_admitted_owner() {
     let root = tempfile::tempdir().unwrap();
     let (mut server, instance) = NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
-    let created = instance.issue(&["create", "--title", "retain ownership"]);
+    let created = instance.issue(&["create", "retain ownership"]);
     let id = created["issue_id"].as_str().unwrap();
     let (mut runner, registered) = instance.launch_default_agent();
     let run = registered["run_id"].as_str().unwrap();

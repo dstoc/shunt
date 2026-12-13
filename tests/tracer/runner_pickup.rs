@@ -88,7 +88,7 @@ fn runner_pause_holds_fresh_work_but_preserves_exact_retries_and_completion() {
     }
 
     let create = |title| {
-        instance.issue(&["create", "--title", title])["issue_id"]
+        instance.issue(&["create", title])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -253,11 +253,7 @@ fn runner_pause_survives_restart_and_backup_without_releasing_restore_hold() {
     let root = tempfile::tempdir().unwrap();
     let (server, instance) = NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
-    instance.issue(&[
-        "create",
-        "--title",
-        "hold this work across restart and restore",
-    ]);
+    instance.issue(&["create", "hold this work across restart and restore"]);
     set(&instance, true, "1", 2);
 
     let (server, instance) = instance.restart(server);

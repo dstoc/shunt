@@ -126,7 +126,7 @@ exec /usr/bin/git "$@"
     let url = &instance.url;
     let origin = &instance.origin;
     let owner = &instance.owner;
-    instance.issue(&["create", "--title", "run with a blocked local lookup"]);
+    instance.issue(&["create", "run with a blocked local lookup"]);
     let (stream, offer) = instance.launch_default_agent();
     let run = offer["run_id"].as_str().unwrap();
     let key = offer["run_key"].as_str().unwrap();
@@ -240,7 +240,7 @@ fn zero_or_one_checkout_starts_from_the_same_workspace_root() {
                 }),
             ));
         }
-        instance.issue(&["create", "--title", "verify clean workspace root"]);
+        instance.issue(&["create", "verify clean workspace root"]);
         let (stream, offer) = instance.launch_default_agent();
         let run = offer["run_id"].as_str().unwrap();
         let script = if has_repository {
@@ -314,7 +314,7 @@ fn declared_local_repository_runs_at_frozen_commit_and_survives_held_restore() {
     let url = &instance.url;
     let origin = &instance.origin;
     let owner = &instance.owner;
-    instance.issue(&["create", "--title", "exercise declared repository checkout"]);
+    instance.issue(&["create", "exercise declared repository checkout"]);
     let (stream, offer) = instance.launch_default_agent();
     let run = offer["run_id"].as_str().unwrap();
     let key = offer["run_key"].as_str().unwrap();
@@ -658,7 +658,7 @@ fn owner_context_cli_controls_future_launches_and_preserves_history_under_restor
     )
     .unwrap();
     instance.write_prompt(Uuid::new_v4(), 0, "baseline");
-    instance.issue(&["create", "--title", "observe the scoped owner prompt"]);
+    instance.issue(&["create", "observe the scoped owner prompt"]);
     let (stream, agent) = instance.launch_default_agent();
     let first_run = agent["run_id"].as_str().unwrap().to_string();
     let run = first_run.as_str();

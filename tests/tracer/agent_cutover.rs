@@ -26,11 +26,11 @@ fn real_runner_selects_second_issue_and_releases_exact_claim() {
     fixture_repository(&repo);
     instance.declare_repo(&repo, "main", "source");
     instance.write_prompt(Uuid::new_v4(), 0, "state agent fixture");
-    let first = instance.issue(&["create", "--title", "first candidate"])["issue_id"]
+    let first = instance.issue(&["create", "first candidate"])["issue_id"]
         .as_str()
         .unwrap()
         .to_string();
-    let second = instance.issue(&["create", "--title", "second candidate"])["issue_id"]
+    let second = instance.issue(&["create", "second candidate"])["issue_id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -118,7 +118,7 @@ c = queue[1]
 signal("candidate-read", c["issue"])
 wait("rerouted")
 request = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-args = ("claim", "--candidate", json.dumps(c), "--request-id", request)
+args = ("claim", json.dumps(c), "--request-id", request)
 def denied_claim(*args):
     rejected = subprocess.run([os.environ["SHUNT_AGENT_CLI"], "issue", *args], capture_output=True, timeout=5)
     assert rejected.returncode and b"HTTP 409" in rejected.stderr and not rejected.stdout
@@ -128,10 +128,10 @@ signal("reroute-refused", "")
 wait("route-restored")
 assert c == agent("queue")[1]
 stale = dict(c, version=c["version"] + 1)
-denied_claim("claim", "--candidate", json.dumps(stale), "--request-id", request)
+denied_claim("claim", json.dumps(stale), "--request-id", request)
 claim = agent(*args)
 assert claim == agent(*args)
-denied_claim("claim", "--candidate", json.dumps(queue[0]), "--request-id", request)
+denied_claim("claim", json.dumps(queue[0]), "--request-id", request)
 help_text = subprocess.check_output([os.environ["SHUNT_AGENT_CLI"], "issue", "claim", "--help"], text=True, timeout=5)
 assert all(f"{field}:" in help_text or f"{field}?:" in help_text for field in c)
 assert isinstance(claim, str) and "type ClaimId = string;" in help_text
@@ -527,7 +527,7 @@ fn harness_exit_settles_three_live_claims_once() {
         test "$(printf '%s' "$queue" | jq 'length')" = 3
         candidates=$(printf '%s' "$queue" | jq -ce '.[]')
         while IFS= read -r candidate; do
-            "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+            "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
         done <<EOF
 $candidates
 EOF
@@ -644,7 +644,7 @@ fn repeated_executor_stalls_park_only_outstanding_claims_and_resume_one_issue() 
             test "$(printf '%s' "$queue" | jq 'length')" = "$3"
             candidates=$(printf '%s' "$queue" | jq -ce '.[]')
             while IFS= read -r candidate; do
-                "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+                "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
             done <<EOF
 $candidates
 EOF

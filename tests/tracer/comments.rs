@@ -25,7 +25,7 @@ fn named_comment_command(instance: &NamedInstance, id: &str) -> Command {
 }
 
 fn create(instance: &NamedInstance, title: &str) -> String {
-    instance.issue(&["create", "--title", title])["issue_id"]
+    instance.issue(&["create", title])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned()
@@ -390,11 +390,7 @@ fn owner_comments_select_the_exact_project_and_keep_existing_write_fences() {
     )
     .error_for_status()
     .unwrap();
-    let sibling = scoped_issue(
-        &instance,
-        "work/ops",
-        &["create", "--title", "sibling issue"],
-    );
+    let sibling = scoped_issue(&instance, "work/ops", &["create", "sibling issue"]);
     let sibling = sibling["issue_id"].as_str().unwrap();
     let reference = "work/ops/1";
     assert_eq!(instance.issue(&["show", reference])["issue_id"], sibling);

@@ -47,7 +47,7 @@ fn probes_report_api_availability_with_no_runner_or_resolvable_source() {
         );
         serde_json::from_slice(&output.stdout).unwrap()
     };
-    let created = issue(&["create", "--title", "disposable private task"]);
+    let created = issue(&["create", "disposable private task"]);
     let id = created["issue_id"].as_str().unwrap();
     let held = issue(&["show", id]);
     assert_eq!(held["status"], "ready");

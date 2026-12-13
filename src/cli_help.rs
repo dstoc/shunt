@@ -122,7 +122,7 @@ fn enrich(command: Command) -> Command {
                     with_json_help(
                         queue,
                         format!(
-                            "JSON Output\nPass one candidate to issue claim --candidate.\n\n{}",
+                            "JSON Output\nPass one row unchanged as the CANDIDATE argument to issue claim.\n\n{}",
                             json_types::<Vec<Candidate>>(Some("IssueQueue")),
                         ),
                     )
@@ -411,7 +411,7 @@ fn list_json_help() -> String {
 
 fn claim_json_help() -> String {
     format!(
-        "JSON Input (--candidate)\n\
+        "JSON Input (CANDIDATE)\n\
          Pass one item from issue queue unchanged.\n\n\
          {}\n\n\
          JSON Output\n\

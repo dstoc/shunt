@@ -157,7 +157,7 @@ fn old_cancel_replay_does_not_change_a_new_entry_or_claim() {
             "9999999999",
         ]))
     };
-    let issue = instance.issue(&["create", "--title", "re-entry fixture"]);
+    let issue = instance.issue(&["create", "re-entry fixture"]);
     let issue = issue["issue_id"].as_str().unwrap();
     let (stream, registered) = quarantine::register_scope(&instance, "default", workflow, BUILD);
     let old = Agent::registered(&registered);
@@ -285,7 +285,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     let origin = &instance.origin;
     let url = &instance.url;
     let owner = &instance.owner;
-    let issue = instance.issue(&["create", "--title", "re-entry fixture"]);
+    let issue = instance.issue(&["create", "re-entry fixture"]);
     let issue = issue["issue_id"].as_str().unwrap();
     let superseded = named_proof(&instance, issue);
     let (stream, assignment) =
@@ -856,11 +856,12 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
             named_reentry(temp.path(), serde_json::from_str(DEFINITION).unwrap());
         let workflow = graph["id"].as_str().unwrap();
         let revision = graph["revision"].as_u64().unwrap() as u32;
-        let create =
-            |instance: &deployment::NamedInstance, args: &[&str]| {
-                instance.issue(&[&["create", "--title", "re-entry fixture"], args].concat())
-                ["issue_id"].as_str().unwrap().to_owned()
-            };
+        let create = |instance: &deployment::NamedInstance, args: &[&str]| {
+            instance.issue(&[&["create", "re-entry fixture"], args].concat())["issue_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
         let issue = create(&instance, &[]);
         select_fixture_workflow_as(
             &instance.url,
@@ -1172,7 +1173,7 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
     let origin = &instance.origin;
     let owner = &instance.owner;
     let new_issue = |title: &str| {
-        instance.issue(&["create", "--title", title])["issue_id"]
+        instance.issue(&["create", title])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -1268,7 +1269,7 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
         .env("SHUNT_SERVER", origin)
         .env("SHUNT_PROJECT", "work/default")
         .args(["issue", "move", &before["number"].to_string()])
-        .args(["--state", CHECK, "--base-version", &base.to_string()])
+        .args([CHECK, "--base-version", &base.to_string()])
         .output()
         .unwrap();
     assert!(
@@ -1460,7 +1461,7 @@ fn scoped_external_move_preserves_source_claim_and_authorization_through_restore
     let origin = &instance.origin;
     let owner = &instance.owner;
     let new_issue = |title: &str| {
-        instance.issue(&["create", "--title", title])["issue_id"]
+        instance.issue(&["create", title])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -1600,7 +1601,6 @@ fn scoped_external_move_preserves_source_claim_and_authorization_through_restore
                 "issue",
                 "move",
                 "work/default/1",
-                "--state",
                 &state.to_string(),
                 "--workflow-id",
                 &target.to_string(),
@@ -1648,7 +1648,6 @@ fn scoped_external_move_preserves_source_claim_and_authorization_through_restore
             "issue",
             "move",
             "work/default/1",
-            "--state",
             &terminal.to_string(),
             "--base-version",
             &(base + 1).to_string(),
@@ -1757,7 +1756,7 @@ fn owner_reaffirms_current_file_and_folder_on_reentry_and_verifies_the_history()
     instance.set_policy(3, ACTOR);
     let url = &instance.url;
     let owner = &instance.owner;
-    let created = instance.issue(&["create", "--title", "re-entry fixture"]);
+    let created = instance.issue(&["create", "re-entry fixture"]);
     let issue = created["issue_id"].as_str().unwrap();
     let enter_check = || {
         let base = named_version(&instance, issue);
@@ -2051,7 +2050,7 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
     let create_default = |extra: &[&str]| {
         read_result(owner(
             &instance,
-            &[&["issue", "create", "--title", "re-entry fixture"], extra].concat(),
+            &[&["issue", "create", "re-entry fixture"], extra].concat(),
         ))["issue_id"]
             .as_str()
             .unwrap()
@@ -2066,7 +2065,6 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
             "work/ops",
             "issue",
             "create",
-            "--title",
             "sibling dependent",
         ],
     ));
@@ -2272,7 +2270,7 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
         test ! -e .git
         test "$(cat ops/fixture)" = "committed fixture"
         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)')
-        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+        "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
         observed=$("$SHUNT_AGENT_CLI" issue actions "$1")
         base=$(printf '%s' "$observed" | jq -er .version)
         revision=$(printf '%s' "$observed" | jq -er .workflow_revision)
@@ -2364,7 +2362,7 @@ fn typed_evidence_pins_the_latest_kind_and_survives_restore() {
     let workflow = graph["id"].as_str().unwrap();
     let origin = &instance.origin;
     let owner = &instance.owner;
-    let issue = instance.issue(&["create", "--title", "typed evidence"]);
+    let issue = instance.issue(&["create", "typed evidence"]);
     let issue = issue["issue_id"].as_str().unwrap();
     let note = "https://example.invalid/notes";
     let input_id = Uuid::new_v4().to_string();
@@ -2650,7 +2648,7 @@ fn state_agents_check_review_and_merge_after_rework() {
     let workflow = graph["id"].as_str().unwrap();
     let origin = &instance.origin;
     let states = [BUILD, CHECK, REVIEW];
-    let issue = instance.issue(&["create", "--title", "delivery fixture"]);
+    let issue = instance.issue(&["create", "delivery fixture"]);
     let issue = issue["issue_id"].as_str().unwrap();
     let declaration = serde_json::to_value(
         shunt::runner_declaration::Declaration::local_command().with_enabled_agents(Some(
@@ -2782,7 +2780,7 @@ fn direct_member_reopens_a_sibling_terminal_issue_with_exact_evidence() {
     let url = &instance.url;
     let origin = &instance.origin;
     let owner = &instance.owner;
-    let local = instance.issue(&["create", "--title", "unchanged issue"]);
+    let local = instance.issue(&["create", "unchanged issue"]);
     let local = local["issue_id"].as_str().unwrap();
     post(
         &format!("{url}/v1/projects"),
@@ -2800,17 +2798,11 @@ fn direct_member_reopens_a_sibling_terminal_issue_with_exact_evidence() {
                 .args(args),
         )
     };
-    let issue = issue_cli(&instance, &["create", "--title", "sibling work"]);
+    let issue = issue_cli(&instance, &["create", "sibling work"]);
     let issue_id = issue["issue_id"].as_str().unwrap();
     let dependent = issue_cli(
         &instance,
-        &[
-            "create",
-            "--title",
-            "dependent",
-            "--blocked-by",
-            "work/ops/1",
-        ],
+        &["create", "dependent", "--blocked-by", "work/ops/1"],
     );
     let dependent = dependent["issue_id"].as_str().unwrap();
     let control = |url: &str, owner: &str, command, body: Value| {

@@ -39,7 +39,7 @@ fn disconnected_ci_accepts_only_the_current_pull_request_version() {
 destination := {"kind":"external_actor","actor":"tracer"}"#,
     );
 
-    let issue = instance.issue(&["create", "--title", "Check the pull request"]);
+    let issue = instance.issue(&["create", "Check the pull request"]);
     let id = issue["issue_id"].as_str().unwrap();
     let attach = |base: &Value, reference: &str| {
         success(instance.cli().env("SHUNT_PROJECT", "work/default").args([

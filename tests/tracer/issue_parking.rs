@@ -41,7 +41,7 @@ fn version(instance: &NamedInstance, issue: &str) -> i64 {
 }
 
 fn issue_id(instance: &NamedInstance, title: &str) -> String {
-    instance.issue(&["create", "--title", title])["issue_id"]
+    instance.issue(&["create", title])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned()

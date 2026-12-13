@@ -190,7 +190,6 @@ fn integration_create_selects_an_active_workflow_by_cli_and_mcp() {
         "work/default",
         "issue",
         "create",
-        "--title",
         "Selected",
         "--workflow-id",
         &workflow.to_string(),

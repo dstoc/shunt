@@ -156,7 +156,6 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
             "work/default",
             "issue",
             "create",
-            "--title",
             "Notify from the integration",
             "--request-id",
             original_request,
@@ -419,7 +418,7 @@ fn integration_creation_requires_ordinary_issue_provenance_in_backup() {
     let issue = created["issue_id"].as_str().unwrap();
     // A local fixture run provides the typed attribution for a proposal history.
     instance.configure_fixed_runner();
-    instance.issue(&["create", "--title", "Synthetic runner work"]);
+    instance.issue(&["create", "Synthetic runner work"]);
     let agent = super::blockers::Agent::admit(&instance.origin, instance.launch_default_agent());
     let run = agent.id();
     let database = instance.database();

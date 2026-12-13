@@ -18,7 +18,7 @@ def agent(*args):
     return json.loads(subprocess.check_output([os.environ["SHUNT_AGENT_CLI"], "issue", *args], timeout=5))
 queue = agent("queue")
 assert queue and [item["number"] for item in queue] == sorted(item["number"] for item in queue)
-claim = agent("claim", "--candidate", json.dumps(queue[0]))
+claim = agent("claim", json.dumps(queue[0]))
 observed = agent("actions", queue[0]["issue"])
 task = observed["task"]
 record = root / task
@@ -139,10 +139,7 @@ fn one_local_slot_runs_two_explicit_projects_and_restores_exact_stop_hold() {
     )
     .unwrap();
     let create = |instance: &NamedInstance, project, task| {
-        named_owner(
-            instance,
-            &["--project", project, "issue", "create", "--title", task],
-        )["issue_id"]
+        named_owner(instance, &["--project", project, "issue", "create", task])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -469,26 +466,26 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
             }
         }
     }
-    for verb in ["show", "usage"] {
+    for (verb, run_args) in [
+        ("show", &["--run", sibling_run.as_str()][..]),
+        ("usage", &[sibling_run.as_str()][..]),
+    ] {
         let observe = |ambient: &str, reference: &str| {
             instance
                 .cli()
                 .env("SHUNT_PROJECT", ambient)
-                .args(["issue", verb, reference, "--run", &sibling_run])
+                .args(["issue", verb, reference])
+                .args(run_args)
                 .output()
                 .unwrap()
         };
         let expected = named_owner(
             &instance,
             &[
-                "--project",
-                "work/ops",
-                "issue",
-                verb,
-                &sibling,
-                "--run",
-                &sibling_run,
-            ],
+                &["--project", "work/ops", "issue", verb, &sibling][..],
+                run_args,
+            ]
+            .concat(),
         );
         assert_eq!(expected["issue_id"], sibling);
         if verb == "show" {
@@ -800,7 +797,7 @@ fn shared_workflow_edit_changes_claim_actions_in_both_projects() {
                 "payload":{"kind":"repository","source":repository,"reference":"HEAD","checkout_dir":checkout_dir}
             }}))
             .send().unwrap().error_for_status().unwrap();
-        let created = named_owner(&instance, &["--project", selector, "issue", "create", "--title", checkout_dir],
+        let created = named_owner(&instance, &["--project", selector, "issue", "create", checkout_dir],
         );
         let issue = show(selector);
         assert_eq!(issue["issue_id"], created["issue_id"]);

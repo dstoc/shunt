@@ -84,7 +84,6 @@ fn routed_integration_comments_require_current_authority_even_on_retry() {
             &format!("work/{project}"),
             "issue",
             "create",
-            "--title",
             "Sibling issue",
         ]));
         if project == "peer" {
@@ -281,7 +280,7 @@ fn offline_commands_verify_routed_integration_comments_and_fence_prior_receipts(
     let (key_view, ci) = register(&instance, "ci", &root.path().join("ci.key"));
     grant_actor_projects_with(&instance.url, &instance.owner, "ci", &["default"]);
     instance.install_default_workflow(queue_definition());
-    instance.issue(&["create", "--title", "Verify comment attribution"]);
+    instance.issue(&["create", "Verify comment attribution"]);
     instance.set_policy(1, CI);
     observation(&instance, &ci, "default");
     let request = Uuid::new_v4().to_string();
@@ -404,7 +403,7 @@ fn edit_issue_grant_allows_unrouted_and_terminal_appends_but_not_revisions() -> 
         .as_str()
         .unwrap();
     for title in ["Unrouted", "Terminal"] {
-        instance.issue(&["create", "--title", title]);
+        instance.issue(&["create", title]);
     }
     let moved = instance
         .cli()
@@ -412,7 +411,6 @@ fn edit_issue_grant_allows_unrouted_and_terminal_appends_but_not_revisions() -> 
             "issue",
             "move",
             "work/default/2",
-            "--state",
             terminal,
             "--base-version",
             "1",

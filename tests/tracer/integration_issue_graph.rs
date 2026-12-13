@@ -42,7 +42,6 @@ fn issue_graph_delegation_limits_operands_not_derived_dependents() {
             &format!("work/{project}"),
             "issue",
             "create",
-            "--title",
             title,
         ]))
     };
@@ -132,7 +131,6 @@ fn issue_graph_delegation_limits_operands_not_derived_dependents() {
         "issue",
         "move",
         "work/default/1",
-        "--state",
         WorkflowStateId::IMPLEMENT.as_str(),
         "--base-version",
         "2",
@@ -252,17 +250,15 @@ fn routed_relations_require_a_current_endpoint_for_each_edge() -> anyhow::Result
         &["default", "ops"],
     );
     assert_eq!(grant["capabilities"], json!([]));
-    let a = instance.issue(&["create", "--title", "Alias"]);
-    let b = instance.issue(&["create", "--title", "Old"]);
-    let c = instance.issue(&["create", "--title", "New"]);
-    let other = success(instance.cli().args([
-        "--project",
-        "work/ops",
-        "issue",
-        "create",
-        "--title",
-        "Private",
-    ]));
+    let a = instance.issue(&["create", "Alias"]);
+    let b = instance.issue(&["create", "Old"]);
+    let c = instance.issue(&["create", "New"]);
+    let other =
+        success(
+            instance
+                .cli()
+                .args(["--project", "work/ops", "issue", "create", "Private"]),
+        );
     assert!(
         instance
             .cli()

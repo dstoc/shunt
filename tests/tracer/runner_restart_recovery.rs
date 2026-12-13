@@ -38,7 +38,7 @@ fn restart_at(checkpoint: RestartAt) {
                         cat >/dev/null
                         printf '%s\n' "$SHUNT_AGENT_RUN" >> "$1"
                         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
-                        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+                        "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
                         printf '%s\n' "$SHUNT_AGENT_RUN" >> "$2"
                         issue=$(printf '%s' "$candidate" | jq -er .issue)
                         version=$(printf '%s' "$candidate" | jq -er .version)
@@ -72,7 +72,7 @@ fn restart_at(checkpoint: RestartAt) {
         .connected
         .recv_timeout(WAIT)
         .expect("initial runner connection");
-    let issue = instance.issue(&["create", "--title", "recover this issue"]);
+    let issue = instance.issue(&["create", "recover this issue"]);
     let issue = issue["issue_id"].as_str().unwrap();
     let committed = control
         .committed

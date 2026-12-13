@@ -291,7 +291,6 @@ enum Issue {
     #[command(hide = true)]
     Claim {
         /// One item from issue queue as JSON.
-        #[arg(long)]
         candidate: String,
         /// Reuse this ID when retrying the same candidate.
         #[arg(long, default_value_t = Uuid::new_v4(), hide_default_value = true)]
@@ -376,7 +375,6 @@ enum Issue {
         /// Issue UUID, instance/project/number, or number in the selected project.
         id: IssueReference,
         /// Destination state UUID or exact name in the destination workflow.
-        #[arg(long)]
         state: String,
         /// Observed issue version.
         #[arg(long)]
@@ -439,7 +437,6 @@ enum Issue {
         #[arg(long = "workflow", visible_alias = "workflow-id")]
         workflow_id: Option<String>,
         /// Issue title.
-        #[arg(long)]
         title: String,
         /// Markdown description (up to 8,192 bytes). Use "-" to read from stdin.
         #[arg(long)]
@@ -471,7 +468,6 @@ enum Issue {
         /// Issue UUID, instance/project/number, or number in scope.
         id: IssueReference,
         /// Run UUID.
-        #[arg(long)]
         run: Uuid,
     },
     #[command(about = "Show an issue.")]

@@ -435,7 +435,6 @@ async fn scoped_move_uses_one_request_for_owner_and_integration() {
             "issue",
             "move",
             reference,
-            "--state",
             STATE,
             "--base-version",
             "2",
@@ -463,7 +462,6 @@ async fn scoped_move_uses_one_request_for_owner_and_integration() {
             "issue",
             "move",
             "lab/ops/42",
-            "--state",
             STATE,
             "--base-version",
             "2",
@@ -640,7 +638,6 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
             "lab/ops-7",
             "issue",
             "create",
-            "--title",
             "single request",
             "--blocked-by",
             "42",
@@ -661,7 +658,6 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         "lab/ops-7",
         "issue",
         "create",
-        "--title",
         "alternate workflow",
         "--workflow-id",
         WORKFLOW,
@@ -674,7 +670,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     for (explicit, environment) in [(None, "lab/ops-7"), (Some("lab/ops-7"), "lab/default")] {
         for (operation, method) in [
             (&["issue", "list", "--json"][..], Method::GET),
-            (&["issue", "create", "--title", "fixture"][..], Method::POST),
+            (&["issue", "create", "fixture"][..], Method::POST),
         ] {
             let mut request = owner();
             if let Some(selector) = explicit {
@@ -891,12 +887,16 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     assert!(!bounded_output(actions).await.status.success());
     expect(&[]);
 
-    for (verb, suffix) in [("show", ""), ("usage", "/usage")] {
+    for (verb, run_args, suffix) in [
+        ("show", &["--run", FOREIGN][..], ""),
+        ("usage", &[FOREIGN][..], "/usage"),
+    ] {
         for (ambient, issue) in [("lab/default", reference), ("lab/ops-7", "42")] {
             let mut detail = owner();
             detail
                 .env("SHUNT_PROJECT", ambient)
-                .args(["issue", verb, issue, "--run", FOREIGN]);
+                .args(["issue", verb, issue])
+                .args(run_args);
             parse_report(bounded_output(detail).await);
             expect(&[(
                 Method::GET,
@@ -906,7 +906,8 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         let mut detail = owner();
         detail
             .env("SHUNT_PROJECT", "lab/ops-7")
-            .args(["issue", verb, ISSUE, "--run", FOREIGN]);
+            .args(["issue", verb, ISSUE])
+            .args(run_args);
         parse_report(bounded_output(detail).await);
         expect(&[(
             Method::GET,
@@ -1357,15 +1358,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
             "resume",
         ),
         (
-            &[
-                "issue",
-                "move",
-                "42",
-                "--state",
-                FOREIGN,
-                "--base-version",
-                "2",
-            ][..],
+            &["issue", "move", "42", FOREIGN, "--base-version", "2"][..],
             "move",
         ),
         (
@@ -1393,7 +1386,6 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
             "lab/ops-7",
             "issue",
             "create",
-            "--title",
             "fixture",
             flag,
             "lab/default/42",
@@ -1410,7 +1402,6 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         "lab/ops-7",
         "issue",
         "create",
-        "--title",
         "fixture",
         "--blocked-by",
         FOREIGN,
@@ -1425,7 +1416,6 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         "lab/ops-7",
         "issue",
         "create",
-        "--title",
         "single request",
         "--blocked-by",
         "42",
@@ -1763,6 +1753,25 @@ async fn local_cli_validation_and_offline_commands_make_zero_requests() {
         cmd
     };
 
+    // The removed flag forms, missing operands and split titles are syntax errors.
+    for args in [
+        &["create", "--title", "example"][..],
+        &["claim", "--candidate", "{}"],
+        &["move", "42", "--state", "Review", "--base-version", "1"],
+        &["usage", "42", "--run", id],
+        &["create"],
+        &["claim"],
+        &["move", "42", "--base-version", "1"],
+        &["usage", "42"],
+        &["create", "two", "arguments"],
+    ] {
+        let mut cmd = make(None, &["issue"]);
+        cmd.args(args);
+        let output = bounded_output(cmd).await;
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+    }
+
     for (key, run_env, exec_env, args, expected) in [
         (
             Some(run),
@@ -1770,6 +1779,13 @@ async fn local_cli_validation_and_offline_commands_make_zero_requests() {
             None,
             &["issue", "show", id, "--run", id][..],
             "agent issue show does not support --run",
+        ),
+        (
+            Some(run),
+            Some(id),
+            Some(id),
+            &["issue", "claim", "42"],
+            "expected struct Candidate",
         ),
         (
             Some(owner),
@@ -1798,42 +1814,28 @@ async fn local_cli_validation_and_offline_commands_make_zero_requests() {
             Some(run),
             None,
             None,
-            &["issue", "create", "--title", "fixture"],
+            &["issue", "create", "fixture"],
             "configure SHUNT_AGENT_RUN",
         ),
         (
             Some(run),
             Some(id),
             Some(id),
-            &[
-                "issue",
-                "create",
-                "--title",
-                "fixture",
-                "--duplicate-of",
-                id,
-            ],
+            &["issue", "create", "fixture", "--duplicate-of", id],
             "does not accept",
         ),
         (
             Some(run),
             Some(id),
             Some(id),
-            &["issue", "create", "--title", "fixture", "--workflow-id", id],
+            &["issue", "create", "fixture", "--workflow-id", id],
             "does not accept --workflow-id",
         ),
         (
             Some(run),
             Some(id),
             Some(id),
-            &[
-                "--project",
-                "default",
-                "issue",
-                "create",
-                "--title",
-                "fixture",
-            ],
+            &["--project", "default", "issue", "create", "fixture"],
             "does not accept --project",
         ),
         (
@@ -4697,7 +4699,7 @@ async fn deployment_project_commands_route_locally_without_lookup() {
             "work/ops/42",
         ]);
         if verb == "move" {
-            cmd.args(["--state", ID]);
+            cmd.arg(ID);
         }
         cmd.args(["--base-version", "1"]);
         let output = bounded_output(cmd).await;
@@ -4858,7 +4860,6 @@ async fn qualified_run_issue_operands_use_one_request_with_an_instance_assertion
     create.args([
         "issue",
         "create",
-        "--title",
         "Relation",
         "--blocked-by",
         "work/ops/42",
@@ -4959,7 +4960,6 @@ async fn qualified_run_issue_operands_use_one_request_with_an_instance_assertion
     mixed.args([
         "issue",
         "create",
-        "--title",
         "Wrong scope",
         "--blocked-by",
         "work/ops/42",
@@ -5565,7 +5565,7 @@ async fn remaining_online_commands_make_one_request() {
             RUN,
             None,
             None,
-            vec!["issue", "claim", "--candidate", &candidate],
+            vec!["issue", "claim", &candidate],
             Method::POST,
             format!("/v1/agents/{ID}/claims"),
         ),
@@ -5573,14 +5573,7 @@ async fn remaining_online_commands_make_one_request() {
             OWNER,
             None,
             Some("work/ops"),
-            vec![
-                "issue",
-                "create",
-                "--title",
-                "Fixture",
-                "--workflow",
-                "Build workflow",
-            ],
+            vec!["issue", "create", "Fixture", "--workflow", "Build workflow"],
             Method::POST,
             "/instances/work/v1/projects/ops/issues".into(),
         ),
@@ -5592,7 +5585,6 @@ async fn remaining_online_commands_make_one_request() {
                 "issue",
                 "move",
                 "42",
-                "--state",
                 "Ready for review",
                 "--workflow",
                 "Build workflow",
@@ -5681,7 +5673,7 @@ async fn remaining_online_commands_make_one_request() {
             INTEGRATION,
             None,
             Some("work/ops"),
-            vec!["issue", "create", "--title", "Fixture", "--workflow-id", ID],
+            vec!["issue", "create", "Fixture", "--workflow-id", ID],
             Method::POST,
             "/instances/work/v1/projects/ops/issues".into(),
         ),
@@ -5801,7 +5793,7 @@ fn every_cli_request_id_is_optional_and_reported_on_error() {
             "--base-version",
             "1",
         ],
-        &["issue", "create", "--title", "Example"],
+        &["issue", "create", "Example"],
         &["issue", "comment", ID, "--body", "Example"],
         &[
             "issue",
@@ -5813,7 +5805,7 @@ fn every_cli_request_id_is_optional_and_reported_on_error() {
             "--base-revision",
             "1",
         ],
-        &["issue", "claim", "--candidate", "{}"],
+        &["issue", "claim", "{}"],
     ];
     for args in commands {
         // With no credentials, fail locally after parsing, never touching the network.

@@ -75,7 +75,7 @@ fn named_routing(instance: &deployment::NamedInstance, state: &str) {
 }
 
 fn create_named(instance: &deployment::NamedInstance, title: &str) -> String {
-    instance.issue(&["create", "--title", title])["issue_id"]
+    instance.issue(&["create", title])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned()
@@ -214,7 +214,7 @@ fn local_command_decomposes_then_owner_activates_and_actor_accepts() {
             destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id != "{BUILD}""#
         ),
     );
-    let parent = instance.issue(&["create", "--title", "decompose"]);
+    let parent = instance.issue(&["create", "decompose"]);
     let parent = parent["issue_id"].as_str().unwrap();
     super::quarantine::post(
         &format!("{url}/v1/projects/default/issues/{parent}/transition/start-parent"),
@@ -231,8 +231,8 @@ fn local_command_decomposes_then_owner_activates_and_actor_accepts() {
         r#"
         cat >/dev/null
         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg issue "$2" '.[] | select(.issue == $issue)')
-        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
-        child=$("$SHUNT_AGENT_CLI" issue create --blocks "$2" --title 'Assess prerequisite' | jq -er .issue_id)
+        "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
+        child=$("$SHUNT_AGENT_CLI" issue create 'Assess prerequisite' --blocks "$2" | jq -er .issue_id)
         version=$("$SHUNT_AGENT_CLI" issue actions "$2" | jq -er .version)
         "$SHUNT_AGENT_CLI" issue handoff "$2" --base-version "$version" >/dev/null
         printf '%s\n%s\n' "$SHUNT_AGENT_RUN" "$child" > "$1.tmp"
@@ -389,18 +389,12 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
         destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fixed"}}]}} if input.state.id != "{INTAKE}""#
         ),
     );
-    let issue = instance.issue(&["create", "--title", "wait for assessment"])["issue_id"]
+    let issue = instance.issue(&["create", "wait for assessment"])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();
     select_fixture_workflow_as(url, owner, "default", &starter.workflow);
-    let dependent = instance.issue(&[
-        "create",
-        "--title",
-        "after completion",
-        "--blocked-by",
-        &issue,
-    ]);
+    let dependent = instance.issue(&["create", "after completion", "--blocked-by", &issue]);
     let dependent = dependent["issue_id"].as_str().unwrap();
     let before = instance.issue(&["show", dependent]);
     let marker = root.path().join("agent-run");
@@ -412,7 +406,7 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
         r#"
         cat >/dev/null
         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
-        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+        "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
         version=$(printf '%s' "$candidate" | jq -er .version)
         id=$(printf '%s' "$candidate" | jq -er .issue)
         if test "$id" = "$3"; then
@@ -432,7 +426,7 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
         .args([marker.as_path(), gate.as_path(), Path::new(&issue)])
         .spawn().unwrap());
     // A younger eligible issue traverses the runner while intake is still routed to the actor.
-    let control = instance.issue(&["create", "--title", "prove runner capacity"]);
+    let control = instance.issue(&["create", "prove runner capacity"]);
     select_fixture_workflow_as(url, owner, "default", workflow);
     let recorded = |suffix| {
         let path = marker.with_extension(suffix);
@@ -542,7 +536,7 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
     settled["pickup_hold_reason"] = json!("restore_hold");
     assert_eq!(instance.issue(&["show", &issue]), settled);
     assert_eq!(instance.history(&imported_run), history);
-    let fresh = instance.issue(&["create", "--title", "use restored revision"]);
+    let fresh = instance.issue(&["create", "use restored revision"]);
     let fresh = fresh["issue_id"].as_str().unwrap();
     assert_eq!(instance.issue(&["show", fresh])["workflow_state"], INTAKE);
 }
@@ -566,11 +560,11 @@ fn only_an_admitted_run_completes_imported_work_and_releases_its_dependents() {
         destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fixed"}}]}} if input.state.id != "{INTAKE}""#
         ),
     );
-    let issue = instance.issue(&["create", "--title", "wait"])["issue_id"]
+    let issue = instance.issue(&["create", "wait"])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let dep = instance.issue(&["create", "--title", "dependent", "--blocked-by", &issue]);
+    let dep = instance.issue(&["create", "dependent", "--blocked-by", &issue]);
     let dep = dep["issue_id"].as_str().unwrap();
     let path = format!("{url}/v1/integration/projects/default/issues/{issue}/transition");
     let base = instance.issue(&["show", &issue])["version"]
@@ -712,7 +706,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
         ),
     );
     let create = |title: &str| {
-        instance.issue(&["create", "--title", title])["issue_id"]
+        instance.issue(&["create", title])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -752,7 +746,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     let claim = claim_fixture(origin, run, key, Uuid::parse_str(&owner).unwrap());
     assert_eq!(instance.issue(&["show", &parent])["claim"]["id"], claim);
     let output = proposal_command(origin, key, run, &owner)
-        .args(["--title", "proposed", "--blocks", &parent])
+        .args(["proposed", "--blocks", &parent])
         .output()
         .unwrap();
     assert!(
@@ -964,7 +958,7 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
     "#
         ),
     );
-    let id = instance.issue(&["create", "--title", "retained entry"]);
+    let id = instance.issue(&["create", "retained entry"]);
     let id = id["issue_id"].as_str().unwrap();
     activate(&instance, id).error_for_status().unwrap();
     let (availability, registration) =
@@ -1065,7 +1059,7 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
         transition["id"] = json!(Uuid::new_v4());
     }
     instance.install_default_workflow(next);
-    let fresh = instance.issue(&["create", "--title", "new revision"]);
+    let fresh = instance.issue(&["create", "new revision"]);
     let response: Value = activate(&instance, fresh["issue_id"].as_str().unwrap())
         .error_for_status()
         .unwrap()

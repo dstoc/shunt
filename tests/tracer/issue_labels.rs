@@ -19,7 +19,7 @@ fn member_edits_labels_without_disturbing_a_live_claim() {
         &root.path().join("actor.key"),
     );
     grant_actor_projects_with(url, owner, "tracer", &["default"]);
-    let created = instance.issue(&["create", "--title", "labelled fixture"]);
+    let created = instance.issue(&["create", "labelled fixture"]);
     let issue = created["issue_id"].as_str().unwrap();
     instance.configure_fixed_runner();
     let (_stream, offer) = instance.launch_default_agent();

@@ -201,7 +201,7 @@ command = ["/usr/bin/python3", {}, {}, {}, "regular profile argument"]
     )
     .unwrap();
 
-    primary(&["issue", "create", "--title", "Wrapped work"]);
+    primary(&["issue", "create", "Wrapped work"]);
     let stdout = root.path().join("runner.stdout");
     let daemon = Daemon(Process(
         command()
@@ -221,7 +221,7 @@ command = ["/usr/bin/python3", {}, {}, {}, "regular profile argument"]
             .unwrap(),
     ));
     wait_until_named("wrapped profile's launch record", || wrapped.is_file());
-    secondary(&["issue", "create", "--title", "Regular work"]);
+    secondary(&["issue", "create", "Regular work"]);
     wait_until_named("both profiles' launch records", || {
         wrapped.is_file() && regular.is_file()
     });

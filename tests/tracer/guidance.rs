@@ -676,7 +676,7 @@ destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id ==
 destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fixed"}}]}} if input.state.id != "{intake}""#
         ),
     );
-    let created = instance.issue(&["create", "--title", "imported"]);
+    let created = instance.issue(&["create", "imported"]);
     let issue = created["issue_id"].as_str().unwrap();
     let ready = super::activation::named_observation(&instance, &actor, issue);
     assert_eq!(
@@ -724,7 +724,7 @@ destination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fix
         1
     );
     let output = proposal_command(url, key, run, &execution_text)
-        .args(["--title", "proposed prerequisite", "--blocks", issue])
+        .args(["proposed prerequisite", "--blocks", issue])
         .output()
         .unwrap();
     assert!(

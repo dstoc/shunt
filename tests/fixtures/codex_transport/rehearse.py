@@ -100,8 +100,7 @@ class Deployment:
 
 def attempt(case, code, root, revision, deployment, policy_revision):
     ready = root / (case + ".ready")
-    issue = deployment.owner_cli("--project", PROJECT_REF, "issue", "create", "--title",
-                                 "No-op protocol rehearsal.")["issue_id"]
+    issue = deployment.owner_cli("--project", PROJECT_REF, "issue", "create", "No-op protocol rehearsal.")["issue_id"]
     source = f'package shunt.routing\ndestination := {{"kind":"agent","pairs":[{{"model":"local-command","effort":"fixed"}}]}} if {{ input.issue.id == "{issue}" }}'
     deployment.policy(policy_revision, source)
     args = ["runner", "--enable-agent", PROJECT_REF, "--", DRIVER, "--fixture-command", case, ready, issue]

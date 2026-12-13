@@ -83,7 +83,7 @@ You can add or remove a same-project blocker or duplicate link when either endpo
 
 | Capability | What it allows within granted projects |
 | --- | --- |
-| `create-issue` | Create issues in the default or a selected workflow’s initial state (`issue create --workflow-id UUID`). |
+| `create-issue` | Create issues in the default or a selected workflow’s initial state (`issue create TITLE --workflow-id UUID`). |
 | `direct-move` | Move an approved issue between different backlog, active, or terminal states without taking a configured transition (`issue move`). |
 | `edit-issue` | Edit titles, descriptions, labels, blockers, and duplicate links, and append new comments, without requiring a route. Every relation endpoint must be in a granted project. |
 | `edit-issue-relations` (legacy) | Add or remove blockers, and add, move, or remove duplicate links only. Every supplied endpoint must be in a granted project. |
@@ -250,7 +250,7 @@ The project grant and current route are sufficient to append a comment. With `ed
 With the corresponding capability granted, integrations can also:
 - Create issues (`shunt --project work/default issue create ...`)
 - Approve or reject quarantined agent issues (`shunt issue approve work/default/2 --base-version "$v"`)
-- Directly move issues (`shunt issue move work/default/2 --state "$state_id" --base-version "$v"`)
+- Directly move issues (`shunt issue move work/default/2 "$state_id" --base-version "$v"`)
 - Manage project-scoped [context and journals](context-and-journals.md)
 
 ### Change issue metadata

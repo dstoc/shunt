@@ -147,7 +147,6 @@ fn mcp_entry_point_uses_current_integration_reads_and_routed_comments() {
         "work/default",
         "issue",
         "create",
-        "--title",
         "MCP rehearsal",
     ]));
     let (_mcp, url) = start(&instance, root.path(), &key);

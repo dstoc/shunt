@@ -84,7 +84,7 @@ fn admitted_run_watches_one_issue_and_reconnects_until_execution_ends() {
     let url = instance.origin.as_str();
     instance.configure_fixed_runner();
     let create = |title| {
-        instance.issue(&["create", "--title", title])["issue_id"]
+        instance.issue(&["create", title])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()

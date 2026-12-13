@@ -91,7 +91,7 @@ fn distinct_runner_streams_and_stop_holds_survive_restore() {
     );
 
     for n in 0..2 {
-        instance.issue(&["create", "--title", &format!("independent runner work {n}")]);
+        instance.issue(&["create", &format!("independent runner work {n}")]);
     }
     peer_work(&instance, "independent runner work 2");
     let declaration = instance.default_declaration();
@@ -291,14 +291,14 @@ fn two_local_daemons_hold_and_finish_work_at_the_same_time() {
         json!({"name":"independent fixture","bearer":b_key}),
     ))["id"]
         .clone();
-    instance.issue(&["create", "--title", "first daemon"]);
+    instance.issue(&["create", "first daemon"]);
     peer_work(&instance, "second daemon");
 
     let launch = |key: &str, project: &str, marker: &Path, release: &Path| {
         let script = r#"
             cat >/dev/null
             candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
-            "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+            "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
             printf '%s\n' "$SHUNT_AGENT_RUN" > "$1.tmp"
             mv "$1.tmp" "$1"
             while test ! -e "$2"; do sleep 0.02; done

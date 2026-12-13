@@ -21,7 +21,7 @@ fn run_key_lists_only_its_current_claims_with_a_bounded_cursor() {
         &root.path().join("integration.key"),
     );
     let create = |title: &str| {
-        instance.issue(&["create", "--title", title])["issue_id"]
+        instance.issue(&["create", title])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()

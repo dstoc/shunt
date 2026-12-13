@@ -28,7 +28,7 @@ fn owner_edits_compete_at_one_version_and_invalidate_stale_claim_candidates() {
         &root.path().join("actor.key"),
     );
     grant_actor_projects_with(url, owner, "tracer", &["default"]);
-    let created = instance.issue(&["create", "--title", "original task"]);
+    let created = instance.issue(&["create", "original task"]);
     let issue = created["issue_id"].as_str().unwrap();
     instance.configure_fixed_runner();
     let (mut stream, offer) = instance.launch_default_agent();
@@ -196,7 +196,7 @@ fn owner_edits_compete_at_one_version_and_invalidate_stale_claim_candidates() {
         .status(),
         403
     );
-    let queued = instance.issue(&["create", "--title", "wait for the previous stop"]);
+    let queued = instance.issue(&["create", "wait for the previous stop"]);
     let queued = queued["issue_id"].as_str().unwrap();
     post(
         &format!("{route}/finish"), key,
@@ -222,7 +222,7 @@ fn cli_issue_edit_patches_selected_fields_in_one_version() {
     use std::process::Stdio;
     let root = tempfile::tempdir().unwrap();
     let (_server, instance) = NamedInstance::start(root.path(), "work");
-    let id = instance.issue(&["create", "--title", "Old", "--description", "Original"]);
+    let id = instance.issue(&["create", "Old", "--description", "Original"]);
     let issue = id["issue_id"].as_str().unwrap();
     let command = || {
         let mut cmd = instance.cli();

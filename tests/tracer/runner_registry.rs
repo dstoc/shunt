@@ -83,7 +83,7 @@ fn registered_runner_survives_lost_ack_and_held_restore_with_exact_stop() {
         1,
         "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}",
     );
-    let issue = instance.issue(&["create", "--title", "Original run"])["issue_id"]
+    let issue = instance.issue(&["create", "Original run"])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -204,7 +204,7 @@ fn registered_runner_survives_lost_ack_and_held_restore_with_exact_stop() {
     stop(key, execution).error_for_status().unwrap();
     assert_eq!(instance.history(run)["stop_pending"], false);
 
-    let next = instance.issue(&["create", "--title", "Fresh run after restore"])["issue_id"]
+    let next = instance.issue(&["create", "Fresh run after restore"])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -316,7 +316,7 @@ fn rotation_retires_runner_authority_without_losing_stop_proof_on_restore() {
         1,
         "package shunt.routing\ndestination := {\"kind\":\"agent\",\"pairs\":[{\"model\":\"local-command\",\"effort\":\"fixed\"}]}",
     );
-    let issue = instance.issue(&["create", "--title", "Settle without a strike"])["issue_id"]
+    let issue = instance.issue(&["create", "Settle without a strike"])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();

@@ -78,7 +78,7 @@ pub(super) fn stop(url: &str, run: &str, execution: &str) {
 }
 
 fn create_named(instance: &NamedInstance, title: &str) -> String {
-    instance.issue(&["create", "--title", title])["issue_id"]
+    instance.issue(&["create", title])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned()
@@ -272,7 +272,6 @@ fn quarantine_guards_creation_and_accepts_both_link_directions_without_a_claim()
     let submit = || {
         ok(proposal_command(origin, key, run, &execution.to_string())
             .args([
-                "--title",
                 "new issue",
                 "--description",
                 description,
@@ -408,7 +407,6 @@ fn rejecting_a_proposal_withdraws_only_affected_duplicate_routes() {
     direct(&["issue", "duplicate", "add", &alias, &child]);
     let peer = instance.issue(&[
         "create",
-        "--title",
         "observer",
         "--blocked-by",
         &alias,

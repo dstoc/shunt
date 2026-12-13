@@ -279,7 +279,7 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
         let history: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(history["project_id"], "default");
         assert_eq!(history, instance.history(run));
-        let usage = instance.issue(&["usage", issue, "--run", run]);
+        let usage = instance.issue(&["usage", issue, run]);
         assert_eq!(usage["usage_scope"], "agent_run");
         assert_eq!(usage["phase"], "settled");
         assert_eq!(usage["usage"], receipt["usage"]);
@@ -288,7 +288,7 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
         let issue_number = instance.issue(&["show", issue])["number"].to_string();
         let numbered = format!("work/default/{issue_number}");
         assert_eq!(instance.issue(&["show", &numbered, "--run", run]), detail);
-        assert_eq!(instance.issue(&["usage", &numbered, "--run", run]), usage);
+        assert_eq!(instance.issue(&["usage", &numbered, run]), usage);
         assert_eq!(
             issue_history(instance, issue)
                 .error_for_status()

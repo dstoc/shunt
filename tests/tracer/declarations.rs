@@ -81,7 +81,7 @@ fn registration_replays_frozen_profile_and_assignment_names_after_rename() {
     let root = tempfile::tempdir().unwrap();
     let (_server, instance) = NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
-    instance.issue(&["create", "--title", "freeze runner launch metadata"]);
+    instance.issue(&["create", "freeze runner launch metadata"]);
     let declared = json!({
         "version": 1, "sequence": 1, "total_slots": 1,
         "groups": [{
@@ -178,7 +178,7 @@ fn replacement_stream_fences_old_close_and_replays_only_the_frozen_capability() 
     let mut oversized = full.clone();
     oversized["groups"][0]["id"] = json!("x".repeat(4096));
     assert_eq!(connect_work(origin, RUNNER, &oversized, WAIT).status(), 413);
-    let created = instance.issue(&["create", "--title", "frozen group"]);
+    let created = instance.issue(&["create", "frozen group"]);
     let mut first = BufReader::new(
         connect_work(origin, RUNNER, &full, WAIT)
             .error_for_status()
@@ -362,7 +362,7 @@ fn withdrawing_an_enabled_agent_fences_new_work_and_preserves_replay() {
     instance.configure_fixed_runner();
     let url = &instance.origin;
     let create = |title: &str| {
-        instance.issue(&["create", "--title", title])["issue_id"]
+        instance.issue(&["create", title])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -489,7 +489,7 @@ fn withdrawing_an_enabled_agent_fences_new_work_and_preserves_replay() {
 pub(super) const COMPLETE_FIRST: &str = r#"
     cat >/dev/null
     candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
-    "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+    "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
     issue=$(printf '%s' "$candidate" | jq -er .issue)
     version=$(printf '%s' "$candidate" | jq -er .version)
     "$SHUNT_AGENT_CLI" issue transition "$issue" complete --base-version "$version" --workflow-revision 2 >/dev/null
@@ -542,7 +542,7 @@ fn restored_executor_permission_runs_the_original_assignment_once() {
     });
     // The runner is already executing this private copy. Only a new exec fails.
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o600)).unwrap();
-    let created = instance.issue(&["create", "--title", "retry executor spawn"]);
+    let created = instance.issue(&["create", "retry executor spawn"]);
     let issue = created["issue_id"].as_str().unwrap();
     let failure = rx.recv_timeout(WAIT).expect("executor spawn did not fail");
     assert!(failure.contains("Permission denied"), "{failure}");

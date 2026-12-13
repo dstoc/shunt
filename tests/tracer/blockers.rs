@@ -202,7 +202,7 @@ pub(super) fn run_executor(
 }
 
 pub(super) fn named_new_issue(instance: &deployment::NamedInstance, title: &str) -> String {
-    instance.issue(&["create", "--title", title])["issue_id"]
+    instance.issue(&["create", title])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned()
@@ -359,16 +359,11 @@ fn blocker_invalidates_observed_candidate_and_allows_fresh_pickup_after_completi
     let candidate = agent.candidate(origin, &dependent);
     let request = agent.request(candidate.clone());
     let dependent_entry = named.issue(&["show", &dependent])["state_entry_version"].clone();
-    let prerequisite = named.issue(&[
-        "create",
-        "--title",
-        "new prerequisite",
-        "--blocks",
-        &dependent,
-    ])["issue_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let prerequisite =
+        named.issue(&["create", "new prerequisite", "--blocks", &dependent])["issue_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
 
     assert_eq!(agent.pickup(origin, request.clone()).status(), 409);
     let blocked = named.issue(&["show", &dependent]);
@@ -531,7 +526,6 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
     let request = Uuid::new_v4().to_string();
     let d = named.issue(&[
         "create",
-        "--title",
         "D",
         "--request-id",
         &request,
@@ -545,7 +539,7 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
         .as_str()
         .unwrap()
         .to_owned();
-    let upper = named.issue(&["create", "--title", "above D", "--blocked-by", &d])["issue_id"]
+    let upper = named.issue(&["create", "above D", "--blocked-by", &d])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -632,7 +626,6 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
     }
     let replay = named.issue(&[
         "create",
-        "--title",
         "D",
         "--request-id",
         &request,
@@ -843,7 +836,7 @@ fn live_claim_edits_declared_endpoints_and_keeps_activity_scoped() {
             .status(),
         422
     );
-    let alias = named.issue(&["create", "--title", "alias", "--duplicate-of", &source]);
+    let alias = named.issue(&["create", "alias", "--duplicate-of", &source]);
     assert_eq!(
         edit(Method::PUT, alias["issue_id"].as_str().unwrap(), &peer),
         403

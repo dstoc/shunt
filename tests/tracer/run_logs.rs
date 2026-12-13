@@ -15,7 +15,7 @@ fn legacy_log_resume(truncated: bool, expected_status: &str) {
     let root = TempDir::new().unwrap();
     let (_server, instance) = NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
-    instance.issue(&["create", "--title", "log fixture"]);
+    instance.issue(&["create", "log fixture"]);
     let (_availability, assignment) = instance.launch_default_agent();
     let run = assignment["run_id"].as_str().unwrap();
     let key = assignment["run_key"].as_str().unwrap();

@@ -13,7 +13,7 @@ fn usage_capture_belongs_to_one_real_agent_run() {
     instance.declare_repo(&repo, "main", "source");
     register_fixture_runner_as(&instance.origin, &instance.owner, RUNNER).unwrap();
     let create = |title: &str| {
-        instance.issue(&["create", "--title", title])["issue_id"]
+        instance.issue(&["create", title])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -62,7 +62,7 @@ test ! -e "$SHUNT_USAGE_FILE"
 printf '%s\n%s\n' "$PWD" "$SHUNT_USAGE_FILE" >> "$2"
 cat >/dev/null
 candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
-"$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+"$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
 issue=$(printf '%s' "$candidate" | jq -er .issue)
 version=$(printf '%s' "$candidate" | jq -er .version)
 "$SHUNT_AGENT_CLI" issue transition "$issue" complete --base-version "$version" --workflow-revision 2 >/dev/null
@@ -126,7 +126,7 @@ echo success-marker
         });
         let view = instance.history(&id);
         assert_eq!(instance.issue(&["show", &issue, "--run", &id])["run"], view);
-        let usage = instance.issue(&["usage", &issue, "--run", &id]);
+        let usage = instance.issue(&["usage", &issue, &id]);
         let endpoint = |issue: &str, key: &str| {
             http()
                 .get(format!(

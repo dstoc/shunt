@@ -41,10 +41,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
     let (server, instance) = NamedInstance::start(root.path(), "work");
     let db = instance.database();
     let url = &instance.url;
-    let created = run(
-        &instance,
-        &["issue", "create", "--title", "publish evidence"],
-    )?;
+    let created = run(&instance, &["issue", "create", "publish evidence"])?;
     let issue = created["issue_id"].as_str().unwrap();
     let path = root.path().join("input");
     let file = path.to_str().unwrap();
@@ -123,7 +120,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
             .as_u16(),
         403
     );
-    let other = run(&instance, &["issue", "create", "--title", "other issue"])?;
+    let other = run(&instance, &["issue", "create", "other issue"])?;
     assert_eq!(
         web.get(format!(
             "{url}/v1/projects/default/issues/{}/artifacts/{id1}",
@@ -290,9 +287,9 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
 fn admitted_run_reads_artifacts_before_claim_only_in_its_project() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (_server, instance) = NamedInstance::start(root.path(), "work");
-    let issue = instance.issue(&["create", "--title", "Evidence"]);
+    let issue = instance.issue(&["create", "Evidence"]);
     let id = issue["issue_id"].as_str().unwrap();
-    let peer = instance.issue(&["create", "--title", "Peer"]);
+    let peer = instance.issue(&["create", "Peer"]);
     let peer = peer["issue_id"].as_str().unwrap();
     let configured: Value = http()
         .get(format!("{}/v1/projects/default/pickup", instance.url))
@@ -311,7 +308,7 @@ fn admitted_run_reads_artifacts_before_claim_only_in_its_project() -> Result<()>
         instance
             .cli()
             .env("SHUNT_PROJECT", "work/ops")
-            .args(["issue", "create", "--title", "Sibling"]),
+            .args(["issue", "create", "Sibling"]),
     );
     let sibling = sibling["issue_id"].as_str().unwrap();
 
