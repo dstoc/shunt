@@ -1,5 +1,7 @@
 //! Declared relations, create receipts, and issue projections for graph edits.
+mod graph;
 use super::*;
+use graph::validate;
 use std::collections::BTreeMap;
 
 const ADDED: &str = "blocking_relations_added";
@@ -21,16 +23,10 @@ pub(super) fn verify_project_endpoints(db: &Connection) -> anyhow::Result<()> {
     // Owner set edits record one related endpoint. A latest remove leaves
     // history without an edge; a latest add must still have its exact edge.
     let consistent: bool = db.query_row(
-        "WITH RECURSIVE crossing(dependent,prerequisite) AS MATERIALIZED (
+        "WITH crossing(dependent,prerequisite) AS MATERIALIZED (
              SELECT b.dependent,b.prerequisite FROM issue_blockers b
              JOIN issues d ON d.id=b.dependent JOIN issues p ON p.id=b.prerequisite
              WHERE d.project_id<>p.project_id
-         ), edges(source,target) AS NOT MATERIALIZED (
-             SELECT dependent,prerequisite FROM issue_blockers UNION ALL
-             SELECT id,duplicate_of FROM issues WHERE duplicate_of IS NOT NULL
-         ), reach(origin,id) AS (
-             SELECT dependent,prerequisite FROM crossing UNION
-             SELECT reach.origin,edges.target FROM reach JOIN edges ON edges.source=reach.id
          ), history AS MATERIALIZED (
              SELECT a.issue_id AS dependent,r.issue_id AS prerequisite,a.sequence,
                     a.kind,r.kind AS related_kind,a.actor,a.run_id,a.claim_id,r.run_id AS related_run
@@ -43,8 +39,7 @@ pub(super) fn verify_project_endpoints(db: &Connection) -> anyhow::Result<()> {
              SELECT dependent,prerequisite,max(sequence) AS sequence FROM history
              GROUP BY dependent,prerequisite
          )
-         SELECT NOT EXISTS(SELECT 1 FROM reach WHERE id=origin)
-         AND NOT EXISTS (
+         SELECT NOT EXISTS (
              SELECT 1 FROM history h
              WHERE h.kind<>h.related_kind OR h.run_id IS NOT NULL
                 OR (NOT EXISTS(SELECT 1 FROM instance_users u WHERE u.id=h.actor
@@ -143,40 +138,6 @@ pub(super) fn validate_title(title: &str) -> Result<()> {
 pub(super) fn validate_description(description: Option<&str>) -> Result<()> {
     if description.is_some_and(|text| text.len() > ISSUE_DESCRIPTION_LIMIT) {
         return Err(Error::Invalid("issue description exceeds 8,192 bytes"));
-    }
-    Ok(())
-}
-
-// The caller holds the serialized writer. Walk the graph including the staged edits.
-// A cycle introduced by a set edit or a new issue's initial links must contain origin.
-// A new edge can close a cycle entirely below the edited issue. Check
-// the staged graph, including duplicate hops, before committing any edit.
-fn validate(tx: &Connection) -> Result<()> {
-    let cycle: bool = tx.query_row(
-        "WITH RECURSIVE edges(src,dst) AS (
-            SELECT dependent,prerequisite FROM issue_dependencies UNION ALL
-            SELECT id,duplicate_of FROM issues WHERE duplicate_of IS NOT NULL
-        ), reach(src,dst) AS (
-            SELECT src,dst FROM edges UNION
-            SELECT r.src,e.dst FROM reach r JOIN edges e ON e.src=r.dst
-        ) SELECT EXISTS(SELECT 1 FROM reach WHERE src=dst)",
-        [],
-        |r| r.get(0),
-    )?;
-    if cycle {
-        return Err(Error::Invalid("relation would create a cycle"));
-    }
-    let collapsed: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM issue_dependencies b
-         JOIN issue_roots d ON d.id=b.dependent JOIN issue_roots p ON p.id=b.prerequisite
-         WHERE d.canonical=p.canonical)",
-        [],
-        |r| r.get(0),
-    )?;
-    if collapsed {
-        return Err(Error::Invalid(
-            "a blocker resolves to its own canonical issue",
-        ));
     }
     Ok(())
 }
