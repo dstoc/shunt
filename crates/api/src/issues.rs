@@ -81,6 +81,26 @@ pub struct BlockerRef {
     pub canonical_issue_id: String,
 }
 
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+pub struct Blocker {
+    pub kind: String,
+    pub origin: String,
+    pub issue_id: String,
+    pub canonical_issue_id: String,
+    pub complete: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
+    #[cfg_attr(feature="typescript",ts(optional = nullable, type = "true"))]
+    pub withdrawn: bool,
+}
+
+impl Blocker {
+    pub fn holds(&self) -> bool {
+        !self.complete && !self.withdrawn
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub struct IntegrationIssueView {
@@ -102,6 +122,15 @@ pub struct IntegrationIssueView {
     pub manually_parked: bool,
     pub labels: Vec<String>,
     pub duplicate_of: Option<String>,
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub children: Vec<String>,
+    #[serde(default)]
+    pub children_truncated: bool,
+    #[serde(default)]
+    pub blockers: Vec<Blocker>,
+    #[serde(default)]
+    pub blockers_truncated: bool,
     pub blocked_by: Vec<BlockerRef>,
     pub blocked_by_truncated: bool,
     pub blocks: Vec<String>,
@@ -160,6 +189,8 @@ pub struct CreateIssue<T: Ord = Uuid, W = Uuid> {
     pub blocked_by: BTreeSet<T>,
     #[serde(default)]
     pub blocks: BTreeSet<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<T>,
     pub duplicate_of: Option<T>,
 }
 

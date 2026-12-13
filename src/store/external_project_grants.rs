@@ -1039,6 +1039,7 @@ mod tests {
                     description: None,
                     blocked_by: Default::default(),
                     blocks: Default::default(),
+                    parent: None,
                     duplicate_of: None,
                 },
             )?
@@ -1202,6 +1203,7 @@ mod tests {
 
                 blocked_by: Default::default(),
                 blocks: Default::default(),
+                parent: None,
                 duplicate_of: None,
             },
         )?;
@@ -1321,6 +1323,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
                     request_id: Uuid::new_v4(),
                     blocked_by: Default::default(),
                     blocks: Default::default(),
+                    parent: None,
                     duplicate_of: None,
                 },
             )

@@ -31,6 +31,7 @@ struct Create {
     project: String,
     request_id: Uuid,
     workflow_id: Option<Uuid>,
+    parent: Option<String>,
     title: String,
     description: Option<String>,
 }
@@ -113,6 +114,7 @@ impl Api {
                     project,
                     request_id,
                     workflow_id,
+                    parent,
                     title,
                     description,
                 } = parse(args)?;
@@ -126,6 +128,10 @@ impl Api {
                         .is_none_or(|d| d.len() <= ISSUE_DESCRIPTION_LIMIT),
                     "description exceeds 8192 UTF-8 bytes"
                 );
+                ensure!(
+                    parent.as_deref().is_none_or(valid_issue),
+                    "expected parent issue number or UUID"
+                );
                 let request = self.request(Method::POST, self.issues(&project)?).json(
                     &CreateIssue::<String> {
                         request_id,
@@ -134,6 +140,7 @@ impl Api {
                         workflow_id,
                         blocked_by: Default::default(),
                         blocks: Default::default(),
+                        parent,
                         duplicate_of: None,
                     },
                 );
@@ -235,7 +242,7 @@ pub(super) fn tools() -> [Value; 4] {
         CREATE,
         "Create an issue in the selected workflow's initial state. If omitted, use the project's default workflow. Requires create-issue. To retry an uncertain result, use the same request UUID, project, workflow selector and content.",
         schema(
-            json!({"project":project,"request_id":request_id_schema(),"workflow_id":{"type":"string","format":"uuid","description":"Optional active workflow UUID within this instance. Defaults to the project's workflow."},"title":title,"description":{"type":"string","maxLength":ISSUE_DESCRIPTION_LIMIT,"description":"Optional description up to 8192 UTF-8 bytes."}}),
+            json!({"project":project,"request_id":request_id_schema(),"parent":{"type":"string","description":"Optional parent issue number or UUID in the same project."},"workflow_id":{"type":"string","format":"uuid","description":"Optional active workflow UUID within this instance. Defaults to the project's workflow."},"title":title,"description":{"type":"string","maxLength":ISSUE_DESCRIPTION_LIMIT,"description":"Optional description up to 8192 UTF-8 bytes."}}),
             &["project", "title"],
         ),
         false,

@@ -136,6 +136,7 @@ pub(super) fn issue(s: &mut Store) -> Uuid {
             description: None,
             blocked_by: Default::default(),
             blocks: Default::default(),
+            parent: None,
             duplicate_of: None,
         },
     )
@@ -171,6 +172,7 @@ pub(crate) fn project_backup_source(path: &Path) -> anyhow::Result<(Uuid, Uuid, 
                 description: None,
                 blocked_by: Default::default(),
                 blocks: Default::default(),
+                parent: None,
                 duplicate_of: None,
             },
         )?
@@ -936,10 +938,11 @@ fn delegated_duplicate_settlements_bind_each_optional_run_to_its_subject() -> an
             })?;
         assert_eq!(reserved, reserved_issue.to_string());
 
-        store.change_duplicate_references(
+        store.change_relation_references(
             &actor.bearer,
             Some("default"),
             &alias.to_string(),
+            RelationKind::Duplicate,
             write,
         )?;
         let (sequence, primary, related): (i64, Option<String>, Option<String>) =
@@ -1000,6 +1003,7 @@ fn replayed_duplicate_and_create_leave_expiry_to_the_next_real_write_or_tick() {
         request_id,
         title: "alias".into(),
         description: None,
+        parent: None,
         duplicate_of: Some(target.to_string()),
         blocked_by: Default::default(),
         blocks: [dependent.to_string()].into(),
@@ -1070,6 +1074,7 @@ fn handoff_remains_progress_through_unstarted_timeout_and_later_claim_stall() {
             run,
             &key,
             ProposeIssue {
+                parent: None,
                 execution_id: execution,
                 request_id: Uuid::new_v4(),
                 title: "child".into(),
@@ -1173,6 +1178,7 @@ fn proposal_and_handoff_recheck_admission_ownership_and_deadline_before_replay()
     let (run, key) = register_proposal_agent(&mut s);
     let request = Uuid::new_v4();
     let body = |execution_id| ProposeIssue {
+        parent: None,
         execution_id,
         request_id: request,
         title: "propose".into(),
@@ -1249,6 +1255,7 @@ fn proposal_replay_retains_original_intent_after_default_change_and_revocation()
     let (execution_id, _) = admit_and_claim(&mut store, parent, run, &key);
     let request_id = Uuid::new_v4();
     let request = || ProposeIssue {
+        parent: None,
         execution_id,
         request_id,
         title: "exact original proposal".into(),
@@ -1345,6 +1352,7 @@ fn failed_proposal_or_review_projection_rolls_back_the_receipt_and_blocker_chang
     let (owner, _) = admit_and_claim(&mut s, parent, run, &key);
     let request_id = Uuid::new_v4();
     let body = || ProposeIssue {
+        parent: None,
         execution_id: owner,
         request_id,
         blocked_by: Default::default(),
@@ -1409,6 +1417,7 @@ fn replayed_and_failed_blocker_writes_leave_recovery_to_the_next_real_write() {
         request_id,
         title: "prerequisite".into(),
         description: None,
+        parent: None,
         duplicate_of: None,
         blocked_by: Default::default(),
         blocks: [dependent.to_string()].into(),
@@ -1599,6 +1608,7 @@ fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
         description: None,
         blocks: Default::default(),
         blocked_by: Default::default(),
+        parent: None,
         duplicate_of: None,
     };
     let id = store.create(USER, None, create()).unwrap().issue_id;
@@ -1921,6 +1931,7 @@ fn issue_handoff_refuses_ambiguous_history_without_appending_evidence() {
             run,
             &key,
             ProposeIssue {
+                parent: None,
                 execution_id: execution,
                 request_id: Uuid::new_v4(),
                 title: "fixture blocker".into(),

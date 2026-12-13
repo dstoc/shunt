@@ -1128,6 +1128,7 @@ mod tests {
                     description: None,
                     blocked_by: [prerequisite.to_string()].into(),
                     blocks: Default::default(),
+                    parent: None,
                     duplicate_of: None,
                 },
             )?
@@ -1249,6 +1250,7 @@ mod tests {
 
                     blocked_by: Default::default(),
                     blocks: Default::default(),
+                    parent: None,
                     duplicate_of: None,
                 },
             )?

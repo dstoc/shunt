@@ -73,13 +73,48 @@ fn mcp_entry_point_requires_both_blocker_grants_and_keeps_duplicate_scope() {
         "change_issue_duplicate",
         duplicate(json!({"action":"add","target":prerequisite["issue_id"]})),
     );
-    grant_to(json!(["default", "ops"]), graph);
+    let parent =
+        |target| json!({"project":"default","child":"2","edit":{"action":"add","target":target}});
+    refused(
+        "change_issue_parent",
+        parent(prerequisite["issue_id"].clone()),
+    );
+    ok("change_issue_parent", parent(json!("1")));
+    grant_to(json!(["default", "ops"]), graph.clone());
     ok("change_issue_blocker", blocker("add"));
     let version = instance.issue(&["show", "1"])["version"].clone();
     ok("change_issue_blocker", blocker("add"));
     let shown = instance.issue(&["show", "1"]);
     assert_eq!(shown["version"], version);
-    assert_eq!(shown["blockers"][0]["issue_id"], prerequisite["issue_id"]);
+    assert!(
+        shown["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["issue_id"] == prerequisite["issue_id"])
+    );
+    let child = || {
+        call(&url, "show_issue", json!({"project":"default","issue":"2"}))["structuredContent"]
+            .clone()
+    };
+    grant_to(json!(["default"]), json!(["read-issues"]));
+    let hidden = child();
+    assert_eq!(hidden["parent"], a["issue_id"]);
+    assert_eq!(hidden["blockers"], json!([]));
+    assert!(
+        !hidden
+            .to_string()
+            .contains(prerequisite["issue_id"].as_str().unwrap())
+    );
+    grant_to(
+        json!(["default", "ops"]),
+        json!(["read-issues", "edit-issue-relations"]),
+    );
+    assert_eq!(child()["blockers"][0]["kind"], "inherited");
+    ok(
+        "change_issue_parent",
+        json!({"project":"default","child":"2","edit":{"action":"remove","target":"1"}}),
+    );
     ok("change_issue_blocker", blocker("remove"));
     assert_eq!(instance.issue(&["show", "1"])["blockers"], json!([]));
     ok(

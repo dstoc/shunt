@@ -3,11 +3,12 @@ use super::*;
 use shunt_api::issues::ChangeDuplicate;
 
 const BLOCKER: &str = "change_issue_blocker";
+const PARENT: &str = "change_issue_parent";
 const DUPLICATE: &str = "change_issue_duplicate";
 const UNKNOWN: &str = "Issue relation edit outcome unknown. Inspect the current relation before deciding whether to make another edit.";
 
 pub(crate) fn recognized(name: &str) -> bool {
-    matches!(name, BLOCKER | DUPLICATE)
+    matches!(name, BLOCKER | DUPLICATE | PARENT)
 }
 
 #[derive(Deserialize)]
@@ -32,6 +33,14 @@ struct Blocker {
 struct Duplicate {
     project: String,
     alias: String,
+    edit: ChangeDuplicate<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Parent {
+    project: String,
+    child: String,
     edit: ChangeDuplicate<String>,
 }
 
@@ -65,13 +74,23 @@ impl Api {
                     ("prerequisite_project", b.prerequisite_project),
                 ])
             }
-            DUPLICATE => {
-                let Duplicate {
-                    project,
-                    alias,
-                    edit,
-                } = parse(args)?;
-                let url = format!("{}/duplicate", self.issue(&project, &alias)?);
+            DUPLICATE | PARENT => {
+                let (project, source, edit, path) = if name == PARENT {
+                    let Parent {
+                        project,
+                        child,
+                        edit,
+                    } = parse(args)?;
+                    (project, child, edit, "parent")
+                } else {
+                    let Duplicate {
+                        project,
+                        alias,
+                        edit,
+                    } = parse(args)?;
+                    (project, alias, edit, "duplicate")
+                };
+                let url = format!("{}/{path}", self.issue(&project, &source)?);
                 let edit = edit.try_map(|issue| {
                     ensure!(valid_issue(&issue), "expected a bare issue number or UUID");
                     Ok::<_, anyhow::Error>(issue)
@@ -99,7 +118,7 @@ impl Api {
     }
 }
 
-pub(super) fn tools() -> [Value; 2] {
+pub(super) fn tools() -> [Value; 3] {
     let project =
         json!({"type":"string","description":"Project ID within this connection's instance."});
     let issue =
@@ -138,5 +157,18 @@ pub(super) fn tools() -> [Value; 2] {
         ),
         false,
     );
-    [blocker, duplicate]
+    let parent = tool(
+        PARENT,
+        "Set a parent on a child with add, conditionally change it from one target to another with move, or remove only the specified target. Without edit-issue or edit-issue-relations, each changed edge needs a routed endpoint. A move requires the child or both targets routed to you. All operands must be in the same project. Inspect the relation after a conflict or uncertain outcome.",
+        schema(
+            json!({"project":project,"child":issue,"edit":{"type":"object","oneOf":[
+                add_remove("add"),
+                schema(json!({"action":{"const":"move"},"from":issue,"to":issue}), &["action","from","to"]),
+                add_remove("remove")
+            ]}}),
+            &["project", "child", "edit"],
+        ),
+        false,
+    );
+    [blocker, duplicate, parent]
 }

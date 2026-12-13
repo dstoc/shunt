@@ -23,10 +23,17 @@ pub use shunt_api::config::{Policy, ReplacePolicy};
 pub use shunt_api::issues::{CreateIssue, Created, ISSUE_DESCRIPTION_LIMIT};
 
 pub use shunt_api::issues::ChangeDuplicate;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RelationKind {
+    Duplicate,
+    Parent,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProposeIssue {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     pub execution_id: Uuid,
     pub request_id: Uuid,
     pub title: String,

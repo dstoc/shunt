@@ -114,7 +114,7 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
             SELECT 1 FROM activity a LEFT JOIN claims c ON c.id=a.claim_id
             WHERE (a.kind IN ('issue_claimed','claim_revoked','claim_expired','claim_stalled',
                               'claim_handoff_confirmed') AND a.claim_id IS NULL)
-               OR (a.kind='duplicate_changed' AND NOT EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor AND
+               OR (a.kind IN ('duplicate_changed','parent_changed') AND NOT EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor AND
                         (u.id='user' OR (u.grant_sequence<a.sequence
                         AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence))))
                         AND NOT EXISTS(SELECT 1 FROM external_issue_graph_audit g
@@ -124,15 +124,15 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
                OR (a.claim_id IS NOT NULL AND (
                       c.id IS NULL OR a.run_id IS NOT c.run_id
                       OR (a.issue_id IS NOT c.issue_id AND a.kind NOT IN
-                          ('blocking_relations_added','blocking_relations_removed','duplicate_changed'))
-                      OR (a.kind='duplicate_changed' AND (
+                          ('blocking_relations_added','blocking_relations_removed','duplicate_changed','parent_changed'))
+                      OR (a.kind IN ('duplicate_changed','parent_changed') AND (
                           a.actor IS NOT c.run_id
                           OR (a.issue_id IS NOT c.issue_id AND NOT EXISTS (
                               SELECT 1 FROM activity_related ar
                               JOIN issues alias ON alias.id=a.issue_id
                               JOIN issues target ON target.id=ar.issue_id
                               WHERE ar.sequence=a.sequence AND ar.issue_id=c.issue_id
-                                AND ar.kind='duplicate_changed' AND ar.run_id=c.run_id
+                                AND ar.kind=a.kind AND ar.run_id=c.run_id
                                 AND alias.project_id=target.project_id))))
                       OR (a.kind='claim_revoked' AND (c.outcome IS NOT 'revoked'
                           OR (a.actor IS NOT c.run_id AND NOT EXISTS(
@@ -211,6 +211,8 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
                OR EXISTS (
                     SELECT 1 FROM activity origin JOIN activity_related ar ON ar.sequence=origin.sequence
                     WHERE origin.issue_id=p.child AND origin.kind='issue_proposed'
+                      AND NOT (ar.kind='parent_changed' AND EXISTS(SELECT 1 FROM issue_parent_history h WHERE h.sequence=origin.sequence AND h.new_parent=ar.issue_id))
+                      AND NOT (ar.kind='blocker_resolution_changed' AND EXISTS(SELECT 1 FROM issues d WHERE d.id=ar.issue_id AND d.project_id=child.project_id))
                       AND (ar.kind<>'blocking_relations_added' OR NOT EXISTS (
                           SELECT 1 FROM json_each(p.initial_links) direction
                           JOIN json_each(direction.value) peer WHERE peer.value=ar.issue_id)))
@@ -372,14 +374,14 @@ fn verify_duplicate_claims(db: &Connection) -> Result<()> {
         &format!("WITH edits AS MATERIALIZED (
              SELECT a.sequence,a.run_id,a.issue_id,a.issue_version,c.id AS claim_id,c.issue_id AS witness
              FROM activity a JOIN claims c ON c.id=a.claim_id
-             WHERE a.kind='duplicate_changed'
+             WHERE a.kind IN ('duplicate_changed','parent_changed')
          ), required AS (
              SELECT sequence,run_id,issue_id,issue_version,claim_id FROM edits WHERE witness=issue_id
              UNION ALL
              SELECT e.sequence,e.run_id,p.issue_id,p.issue_version,
                     CASE WHEN p.issue_id=e.witness THEN e.claim_id END
              FROM edits e JOIN activity_related p ON p.sequence=e.sequence
-             WHERE e.witness<>e.issue_id AND p.kind='duplicate_changed'
+             WHERE e.witness<>e.issue_id AND p.kind IN ('duplicate_changed','parent_changed')
          ), lifetimes AS MATERIALIZED ({CLAIM_LIFETIMES})
          SELECT NOT EXISTS (
              SELECT 1 FROM required e WHERE NOT EXISTS (

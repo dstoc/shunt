@@ -9,7 +9,7 @@ const ISSUE_CHANGES: &str = "'issue_created','issue_proposed','proposal_approved
     'issue_edited','issue_labels_added','issue_labels_removed','issue_transitioned','issue_directly_moved',
     'comment_added','comment_edited','artifact_published','artifact_reaffirmed',
     'blocking_relations_added','blocking_relations_removed','blocker_completed','blocker_reopened',
-    'blocker_resolution_changed','duplicate_changed','issue_manually_parked',
+    'blocker_resolution_changed','duplicate_changed','parent_changed','issue_manually_parked',
     'issue_manual_park_cleared','issue_retry_resumed'";
 
 #[derive(serde::Serialize, ts_rs::TS)]

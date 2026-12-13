@@ -239,8 +239,8 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                     AND EXISTS(SELECT 1 FROM activity_related r WHERE r.sequence=a.sequence
                         AND r.issue_id=a.blocker_issue AND r.kind=a.kind AND r.run_id IS NULL)
                     AND NOT EXISTS(SELECT 1 FROM activity_related r WHERE r.sequence=a.sequence
-                        AND r.issue_id<>a.blocker_issue)
-                 WHEN a.kind='duplicate_changed' THEN
+                        AND r.issue_id<>a.blocker_issue AND (r.kind<>'blocker_resolution_changed' OR r.run_id IS NOT NULL OR (SELECT project_id FROM issues WHERE id=r.issue_id)<>a.primary_project))
+                 WHEN a.kind IN ('duplicate_changed','parent_changed') THEN
                     a.blocker_issue IS NULL AND a.revoked_claim IS NULL
                     AND (a.old_target IS NOT NULL OR a.new_target IS NOT NULL)
                     AND a.old_target IS NOT a.issue_id AND a.new_target IS NOT a.issue_id
@@ -255,11 +255,11 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                         WHERE e.sequence=a.sequence AND peer.project_id<>a.primary_project)
                     AND NOT EXISTS(SELECT 1 FROM operands e WHERE e.sequence=a.sequence AND e.issue<>a.issue_id
                         AND NOT EXISTS(SELECT 1 FROM activity_related r WHERE r.sequence=a.sequence
-                            AND r.issue_id=e.issue AND r.kind='duplicate_changed'))
+                            AND r.issue_id=e.issue AND r.kind=a.kind))
                     AND NOT EXISTS(SELECT 1 FROM activity_related r WHERE r.sequence=a.sequence
-                        AND (r.kind NOT IN ('duplicate_changed','blocker_resolution_changed')
+                        AND (r.kind NOT IN (a.kind,'blocker_resolution_changed')
                             OR r.issue_id=a.issue_id
-                            OR (r.kind='duplicate_changed'
+                            OR (r.kind=a.kind
                                 AND r.issue_id IS NOT a.old_target AND r.issue_id IS NOT a.new_target)
                             OR (r.run_id IS NOT NULL AND NOT EXISTS(
                                 SELECT 1 FROM runs settled
@@ -291,7 +291,7 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                    WHERE m.grant_id=a.grant_id AND m.project_id=i.project_id))) IS NOT TRUE
          ) AND NOT EXISTS (
             SELECT 1 FROM activity a LEFT JOIN external_issue_graph_audit g USING(sequence)
-            WHERE a.kind IN ('blocking_relations_added','blocking_relations_removed','duplicate_changed',
+            WHERE a.kind IN ('blocking_relations_added','blocking_relations_removed','duplicate_changed','parent_changed',
                     'issue_manually_parked','issue_manual_park_cleared','issue_retry_resumed')
                AND a.actor GLOB 'external:*' AND g.sequence IS NULL
          )",

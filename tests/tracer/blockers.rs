@@ -415,7 +415,7 @@ fn blocker_invalidates_observed_candidate_and_allows_fresh_pickup_after_completi
     assert_eq!(view["claim"]["id"], claim);
     assert_eq!(
         view["blockers"],
-        json!([{"issue_id":prerequisite,"canonical_issue_id":prerequisite,"complete":true}])
+        json!([{"issue_id":prerequisite,"canonical_issue_id":prerequisite,"kind":"explicit","origin":dependent,"complete":true}])
     );
 }
 
@@ -449,7 +449,7 @@ fn admitted_blocked_run_keeps_its_result_and_slot_until_its_exact_stop() {
     assert_eq!(active["claim"]["id"], claim);
     assert_eq!(
         active["blockers"],
-        json!([{"issue_id":prerequisite,"canonical_issue_id":prerequisite,"complete":false}])
+        json!([{"issue_id":prerequisite,"canonical_issue_id":prerequisite,"kind":"explicit","origin":dependent,"complete":false}])
     );
 
     let receipt = agent.finish(origin, 7);
@@ -596,8 +596,12 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
     assert_eq!(view["status"], "blocked");
     assert_eq!(view["state_entry_version"], 1);
     let list = view["blockers"].as_array().unwrap();
-    assert!(list.contains(&json!({"issue_id":p,"canonical_issue_id":p,"complete":true})));
-    assert!(list.contains(&json!({"issue_id":q,"canonical_issue_id":q,"complete":false})));
+    assert!(list.contains(
+        &json!({"issue_id":p,"canonical_issue_id":p,"kind":"explicit","origin":d,"complete":true})
+    ));
+    assert!(list.contains(
+        &json!({"issue_id":q,"canonical_issue_id":q,"kind":"explicit","origin":d,"complete":false})
+    ));
     let cursor = related["sequence"].as_i64().unwrap();
     assert_eq!(set(url, Method::PUT, &d, &q, &named.owner), 204);
     assert_eq!(set(url, Method::DELETE, &q, &d, &named.owner), 204);
@@ -638,7 +642,7 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
     let final_view = named.issue(&["show", &d]);
     assert_eq!(
         final_view["blockers"],
-        json!([{"issue_id":p,"canonical_issue_id":p,"complete":true}])
+        json!([{"issue_id":p,"canonical_issue_id":p,"kind":"explicit","origin":d,"complete":true}])
     );
     assert_eq!(final_view["version"], 6);
     let mismatch = http()

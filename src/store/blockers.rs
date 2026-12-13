@@ -17,6 +17,7 @@ pub(super) fn verify_project_endpoints(db: &Connection) -> anyhow::Result<()> {
         |row| row.get(0),
     )?;
     anyhow::ensure!(consistent, "issue relation crosses projects");
+    verify_hierarchy(db)?;
     // Owner set edits record one related endpoint. A latest remove leaves
     // history without an edge; a latest add must still have its exact edge.
     let consistent: bool = db.query_row(
@@ -53,7 +54,7 @@ pub(super) fn verify_project_endpoints(db: &Connection) -> anyhow::Result<()> {
                         WHERE g.sequence=h.sequence AND g.blocker_issue=h.prerequisite))
                 OR h.claim_id IS NOT NULL OR h.related_run IS NOT NULL
                 OR EXISTS(SELECT 1 FROM activity_related other WHERE other.sequence=h.sequence
-                          AND other.issue_id<>h.prerequisite)
+                          AND other.issue_id<>h.prerequisite AND other.kind<>'blocker_resolution_changed')
          )
          AND NOT EXISTS (
              SELECT 1 FROM crossing b LEFT JOIN latest l USING(dependent,prerequisite)
@@ -76,35 +77,42 @@ pub(super) fn verify_project_endpoints(db: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[derive(serde::Serialize, PartialEq, Eq, ts_rs::TS)]
-pub(super) struct Blocker {
-    pub issue_id: String,
-    pub canonical_issue_id: String,
-    complete: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    #[ts(optional = nullable, type = "true")]
-    withdrawn: bool,
+pub(super) use shunt_api::issues::Blocker;
+
+pub(super) fn blocker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Blocker> {
+    Ok(Blocker {
+        issue_id: r.get(0)?,
+        canonical_issue_id: r.get(1)?,
+        complete: r.get(2)?,
+        withdrawn: r.get(3)?,
+        kind: r.get(4)?,
+        origin: r.get(5)?,
+    })
 }
 
-impl Blocker {
-    pub fn holds(&self) -> bool {
-        !self.complete && !self.withdrawn
-    }
+pub(super) fn family(db: &Connection, issue: &str) -> Result<(Option<String>, Vec<String>, bool)> {
+    let parent = db
+        .query_row(
+            "SELECT parent FROM issue_parents WHERE child=?",
+            [issue],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut children = db
+        .prepare("SELECT child FROM issue_parents WHERE parent=? ORDER BY child LIMIT ?")?
+        .query_map(params![issue, DIRECT_DEPENDENT_LIMIT + 1], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let truncated = children.len() > DIRECT_DEPENDENT_LIMIT;
+    children.truncate(DIRECT_DEPENDENT_LIMIT);
+    Ok((parent, children, truncated))
 }
 
 pub(super) fn direct(db: &Connection, issue: &str) -> Result<Vec<Blocker>> {
     let mut stmt = db.prepare(
-        "SELECT prerequisite,canonical,complete,withdrawn FROM direct_blockers WHERE dependent=? ORDER BY prerequisite",
+        "SELECT prerequisite,canonical,complete,withdrawn,kind,origin FROM direct_blockers WHERE dependent=? ORDER BY prerequisite,kind,origin",
     )?;
     Ok(stmt
-        .query_map([issue], |r| {
-            Ok(Blocker {
-                issue_id: r.get(0)?,
-                canonical_issue_id: r.get(1)?,
-                complete: r.get(2)?,
-                withdrawn: r.get(3)?,
-            })
-        })?
+        .query_map([issue], blocker_row)?
         .collect::<rusqlite::Result<_>>()?)
 }
 
@@ -137,35 +145,150 @@ pub(super) fn validate_description(description: Option<&str>) -> Result<()> {
 
 // The caller holds the serialized writer. Walk the graph including the staged edits.
 // A cycle introduced by a set edit or a new issue's initial links must contain origin.
-fn validate(tx: &Transaction<'_>, origin: &str) -> Result<()> {
+// A new edge can close a cycle entirely below the edited issue. Check
+// the staged graph, including duplicate hops, before committing any edit.
+fn validate(tx: &Connection) -> Result<()> {
     let cycle: bool = tx.query_row(
-        "WITH RECURSIVE reach(id) AS (
-            SELECT prerequisite FROM issue_blockers WHERE dependent=?1 UNION
-            SELECT duplicate_of FROM issues WHERE id=?1 AND duplicate_of IS NOT NULL UNION
-            SELECT b.prerequisite FROM reach JOIN issue_blockers b ON b.dependent=reach.id UNION
-            SELECT i.duplicate_of FROM reach JOIN issues i ON i.id=reach.id WHERE i.duplicate_of IS NOT NULL
-        ) SELECT EXISTS(SELECT 1 FROM reach WHERE id=?1)",
-        [origin],
+        "WITH RECURSIVE edges(src,dst) AS (
+            SELECT dependent,prerequisite FROM issue_dependencies UNION ALL
+            SELECT id,duplicate_of FROM issues WHERE duplicate_of IS NOT NULL
+        ), reach(src,dst) AS (
+            SELECT src,dst FROM edges UNION
+            SELECT r.src,e.dst FROM reach r JOIN edges e ON e.src=r.dst
+        ) SELECT EXISTS(SELECT 1 FROM reach WHERE src=dst)",
+        [],
         |r| r.get(0),
     )?;
     if cycle {
         return Err(Error::Invalid("relation would create a cycle"));
     }
-    // Changing an ancestor can collapse a blocking edge between two other issues.
-    let self_link: bool = tx.query_row(
-        "WITH RECURSIVE family(id) AS (
-            VALUES(?1) UNION ALL SELECT i.id FROM issues i JOIN family ON i.duplicate_of=family.id
-        ), neighbors(id) AS (
-            SELECT b.prerequisite FROM family JOIN issue_blockers b ON b.dependent=family.id
-            UNION ALL SELECT b.dependent FROM family JOIN issue_blockers b ON b.prerequisite=family.id
-        ) SELECT EXISTS(SELECT 1 FROM neighbors n JOIN issue_roots r ON r.id=n.id
-            WHERE r.canonical=(SELECT canonical FROM issue_roots WHERE id=?1))",
-        [origin], |r| r.get(0),
+    let collapsed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM issue_dependencies b
+         JOIN issue_roots d ON d.id=b.dependent JOIN issue_roots p ON p.id=b.prerequisite
+         WHERE d.canonical=p.canonical)",
+        [],
+        |r| r.get(0),
     )?;
-    if self_link {
+    if collapsed {
         return Err(Error::Invalid(
             "a blocker resolves to its own canonical issue",
         ));
+    }
+    Ok(())
+}
+
+fn verify_hierarchy(db: &Connection) -> anyhow::Result<()> {
+    let valid:bool=db.query_row(
+        "WITH history AS (
+           SELECT h.*,lag(new_parent) OVER(PARTITION BY child ORDER BY sequence) AS previous,
+             row_number() OVER(PARTITION BY child ORDER BY sequence DESC) AS newest
+           FROM issue_parent_history h
+         )
+         SELECT NOT EXISTS (
+           SELECT 1 FROM history h LEFT JOIN activity a USING(sequence)
+           LEFT JOIN issues c ON c.id=h.child LEFT JOIN issues p ON p.id=h.new_parent
+           LEFT JOIN issue_parents live ON live.child=h.child
+           LEFT JOIN external_issue_graph_audit g USING(sequence)
+           WHERE a.issue_id IS NOT h.child OR h.old_parent IS NOT h.previous
+             OR (h.new_parent IS NOT NULL AND p.project_id IS NOT c.project_id)
+             OR (h.newest=1 AND live.parent IS NOT h.new_parent)
+             OR (a.kind NOT IN ('issue_created','issue_proposed','parent_changed'))
+             OR (a.kind<>'parent_changed' AND h.old_parent IS NOT NULL)
+             OR (g.sequence IS NOT NULL AND (g.old_target IS NOT h.old_parent OR g.new_target IS NOT h.new_parent))
+             OR EXISTS(SELECT 1 FROM issues peer WHERE peer.id IN (h.old_parent,h.new_parent)
+               AND NOT EXISTS(SELECT 1 FROM activity_related r WHERE r.sequence=h.sequence
+                 AND r.issue_id=peer.id AND (r.kind='parent_changed' OR
+                   (a.kind<>'parent_changed' AND r.kind IN ('blocking_relations_added','duplicate_changed')))))
+         ) AND NOT EXISTS (
+           SELECT 1 FROM issue_parents p WHERE NOT EXISTS(SELECT 1 FROM history h WHERE h.child=p.child)
+         ) AND NOT EXISTS (
+           SELECT 1 FROM activity a LEFT JOIN history h USING(sequence)
+           WHERE a.kind='parent_changed' AND h.child IS NULL
+         )",[],|r|r.get(0))?;
+    anyhow::ensure!(valid, "invalid issue parent history");
+    validate(db)?;
+    Ok(())
+}
+
+pub(super) fn birth_parent(tx: &Connection, issue: &str) -> Result<Option<String>> {
+    Ok(tx
+        .query_row(
+            "SELECT h.new_parent FROM issue_parent_history h JOIN activity a USING(sequence)
+ WHERE h.child=? AND a.kind IN ('issue_created','issue_proposed')",
+            [issue],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn stage_parent(tx: &Transaction<'_>, child: &str, parent: Option<&str>) -> Result<()> {
+    if let Some(parent) = parent {
+        if child == parent {
+            return Err(Error::Invalid("an issue cannot parent itself"));
+        }
+        tx.execute("INSERT INTO issue_parents VALUES(?,?) ON CONFLICT(child) DO UPDATE SET parent=excluded.parent",params![child,parent])?;
+    } else {
+        tx.execute("DELETE FROM issue_parents WHERE child=?", [child])?;
+    }
+    validate(tx)
+}
+
+fn history(
+    tx: &Transaction<'_>,
+    sequence: i64,
+    child: &str,
+    old: Option<&str>,
+    new: Option<&str>,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO issue_parent_history VALUES(?,?,?,?)",
+        params![sequence, child, old, new],
+    )?;
+    Ok(())
+}
+
+pub(super) fn attach_at_birth(
+    tx: &Transaction<'_>,
+    sequence: i64,
+    child: &str,
+    parent: Option<&str>,
+) -> Result<()> {
+    if let Some(parent) = parent {
+        stage_parent(tx, child, Some(parent))?;
+        history(tx, sequence, child, None, Some(parent))?;
+        if !projected(tx, sequence, parent)? {
+            related(tx, sequence, parent, "parent_changed", None)?;
+        }
+        record_blocked_reservation(tx, parent, "server")?;
+    }
+    Ok(())
+}
+
+fn projected(tx: &Transaction<'_>, sequence: i64, id: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM activity_related WHERE sequence=? AND issue_id=?)",
+        params![sequence, id],
+        |r| r.get(0),
+    )?)
+}
+
+fn descendants(tx: &Transaction<'_>, root: &str) -> Result<Vec<String>> {
+    Ok(tx
+        .prepare(
+            "WITH RECURSIVE subtree(id) AS (SELECT child FROM issue_parents WHERE parent=? UNION
+ SELECT p.child FROM subtree s JOIN issue_parents p ON p.parent=s.id)
+ SELECT id FROM subtree ORDER BY id",
+        )?
+        .query_map([root], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn inherited_changed(tx: &Transaction<'_>, sequence: i64, root: &str) -> Result<()> {
+    for id in descendants(tx, root)? {
+        if !projected(tx, sequence, &id)? {
+            related(tx, sequence, &id, "blocker_resolution_changed", None)?;
+        }
+        record_blocked_reservation(tx, &id, "server")?;
     }
     Ok(())
 }
@@ -226,7 +349,7 @@ pub(super) fn related(
 const DEPENDENT_FAMILY: &str = "WITH RECURSIVE family(id) AS (
     VALUES(?1) UNION ALL SELECT i.id FROM issues i JOIN family ON i.duplicate_of=family.id
 ), affected(id) AS (
-    SELECT DISTINCT b.dependent FROM family JOIN issue_blockers b ON b.prerequisite=family.id
+    SELECT DISTINCT b.dependent FROM family JOIN issue_dependencies b ON b.prerequisite=family.id
 )";
 
 fn dependents(tx: &Transaction<'_>, issue: &str) -> Result<Vec<String>> {
@@ -245,7 +368,7 @@ pub(super) fn refresh_unarchived(tx: &Transaction<'_>, project: &str, sequence: 
     let issues: Vec<String> = tx
         .prepare(
             "SELECT i.id FROM issues i WHERE i.project_id=? AND EXISTS(
-             SELECT 1 FROM issue_blockers b JOIN issues p ON p.id=b.prerequisite
+             SELECT 1 FROM issue_dependencies b JOIN issues p ON p.id=b.prerequisite
              WHERE b.dependent=i.id AND p.project_id<>i.project_id
          ) ORDER BY i.number",
         )?
@@ -345,7 +468,7 @@ fn edit_blocker(
         return Ok(false);
     }
     if add {
-        validate(tx, dependent)?;
+        validate(tx)?;
     }
     // The run-authorized path already sweeps deadlines in agent_transaction.
     let expired = add && author.is_none() && recovery::expire(tx, now)?;
@@ -374,6 +497,7 @@ fn edit_blocker(
     if let Some(editor) = editor {
         editor.record(tx, sequence, project_graph::Operands::Blocker(prerequisite))?;
     }
+    inherited_changed(tx, sequence, dependent)?;
     if add {
         let actor = if author.is_some() || editor.is_some_and(project_graph::Editor::delegated) {
             "server"
@@ -403,7 +527,7 @@ pub(super) fn insert_create_blockers(
         insert(tx, &peer, issue)?;
     }
     if !blocked_by.is_empty() || !blocks.is_empty() {
-        validate(tx, issue)?;
+        validate(tx)?;
     }
     Ok(())
 }
@@ -618,6 +742,7 @@ impl Store {
                 .into_iter()
                 .map(|item| resolve(&tx, item))
                 .collect::<Result<_>>()?,
+            parent: request.parent.map(|x| resolve(&tx, x)).transpose()?,
             duplicate_of: request
                 .duplicate_of
                 .map(|item| resolve(&tx, item))
@@ -631,8 +756,9 @@ impl Store {
             Some(workflow) => serde_json::to_string(&(blocked_by, blocks, duplicate_of, workflow))?,
             None => serde_json::to_string(&(blocked_by, blocks, duplicate_of))?,
         };
+        let parent = request.parent.map(|id| id.to_string());
         if let Some((id, _, _, links, _, _)) = existing {
-            if intention != links {
+            if intention != links || birth_parent(&tx, &id)? != parent {
                 return Err(REPLAY_CONFLICT);
             }
             return Ok(Created {
@@ -654,7 +780,11 @@ impl Store {
                 Some(_) => Error::MissingWorkflow,
                 None => Error::Invalid("project has no active default workflow"),
             })?;
-        let expired = !request.blocks.is_empty() && recovery::expire(&tx, (self.clock)())?;
+        if let Some(id) = &parent {
+            issues::require_project_issue(&tx, project, id)?;
+        }
+        let expired = (parent.is_some() || !request.blocks.is_empty())
+            && recovery::expire(&tx, (self.clock)())?;
         let issue_id = Uuid::new_v4();
         let issue = issue_id.to_string();
         let duplicate = request.duplicate_of.map(|id| id.to_string());
@@ -701,7 +831,12 @@ impl Store {
         }
         if let Some(target) = duplicate {
             related(&tx, sequence, &target, "duplicate_changed", None)?;
-        } else {
+        }
+        attach_at_birth(&tx, sequence, &issue, parent.as_deref())?;
+        for peer in &request.blocks {
+            inherited_changed(&tx, sequence, &peer.to_string())?;
+        }
+        if request.duplicate_of.is_none() {
             for peer in request.blocks {
                 record_blocked_reservation(&tx, &peer.to_string(), actor)?;
             }
@@ -864,22 +999,24 @@ impl Store {
         id: Uuid,
         edit: ChangeDuplicate,
     ) -> Result<()> {
-        self.change_duplicate_resolving(user, requested_project, |_, _| Ok((id, edit)))
+        self.change_relation_resolving(user, requested_project, RelationKind::Duplicate, |_, _| {
+            Ok((id, edit))
+        })
     }
 
-    pub(crate) fn change_duplicate_references(
+    pub(crate) fn change_relation_references(
         &mut self,
         user: &str,
         requested_project: Option<&str>,
         reference: &str,
+        kind: RelationKind,
         edit: ChangeDuplicate<String>,
     ) -> Result<()> {
-        self.change_duplicate_resolving(user, requested_project, |tx, project| {
+        self.change_relation_resolving(user, requested_project, kind, |tx, project| {
             let resolve = |reference: &str| match requested_project {
                 Some(_) => issues::resolve_project_path_issue(tx, project, reference),
-                None => Uuid::parse_str(reference).map_err(|_| {
-                    Error::Invalid("numbered duplicate operands require a project ID")
-                }),
+                None => Uuid::parse_str(reference)
+                    .map_err(|_| Error::Invalid("numbered relation operands require a project ID")),
             };
             Ok((
                 resolve(reference)?,
@@ -888,10 +1025,11 @@ impl Store {
         })
     }
 
-    fn change_duplicate_resolving(
+    fn change_relation_resolving(
         &mut self,
         user: &str,
         requested_project: Option<&str>,
+        kind: RelationKind,
         resolve: impl FnOnce(&Transaction<'_>, &str) -> Result<(Uuid, ChangeDuplicate)>,
     ) -> Result<()> {
         let tx = self
@@ -905,19 +1043,28 @@ impl Store {
         )?;
         let project = actor.require_project(&tx, requested_project)?;
         let (id, edit) = resolve(&tx, project).map_err(|e| actor.conceal_missing(e))?;
-        let expired = edit_duplicate(&tx, project, id, edit, None, Some(&actor), (self.clock)())
-            .map_err(|e| actor.conceal_missing(e))?;
+        let expired = edit_relation(
+            &tx,
+            project,
+            id,
+            (kind, edit),
+            None,
+            Some(&actor),
+            (self.clock)(),
+        )
+        .map_err(|e| actor.conceal_missing(e))?;
         tx.commit()?;
         self.dispatch_changed |= expired;
         Ok(())
     }
 
-    pub(crate) fn change_agent_duplicate_references(
+    pub(crate) fn change_agent_relation_references(
         &mut self,
         key: &str,
         (run, execution): (Uuid, Uuid),
         selected: Option<&str>,
         reference: &str,
+        kind: RelationKind,
         edit: ChangeDuplicate<String>,
     ) -> Result<()> {
         let now = (self.clock)();
@@ -929,7 +1076,7 @@ impl Store {
             }
             let uuid = |reference: &str| {
                 Uuid::parse_str(reference)
-                    .map_err(|_| Error::Invalid("numbered duplicate operands require a project ID"))
+                    .map_err(|_| Error::Invalid("numbered relation operands require a project ID"))
             };
             let (id, edit) = match selected {
                 Some(_) => (
@@ -943,17 +1090,17 @@ impl Store {
                     edit.try_map(|reference| uuid(&reference))?,
                 ),
             };
-            edit_duplicate(tx, &project, id, edit, Some(run), None, now)?;
+            edit_relation(tx, &project, id, (kind, edit), Some(run), None, now)?;
             Ok(())
         })
     }
 }
 
-fn edit_duplicate(
+fn edit_relation(
     tx: &Transaction<'_>,
     project: &str,
     id: Uuid,
-    edit: ChangeDuplicate,
+    (kind, edit): (RelationKind, ChangeDuplicate),
     author: Option<&str>,
     editor: Option<&project_graph::Editor>,
     now: i64,
@@ -985,9 +1132,14 @@ fn edit_duplicate(
     let witness = author
         .map(|run| duplicate_claim(tx, run, &alias, expected.as_deref(), target.as_deref()))
         .transpose()?;
+    let parent = kind == RelationKind::Parent;
     let current: Option<String> = tx
         .query_row(
-            "SELECT duplicate_of FROM issues WHERE id=?",
+            if parent {
+                "SELECT (SELECT parent FROM issue_parents WHERE child=?)"
+            } else {
+                "SELECT duplicate_of FROM issues WHERE id=?"
+            },
             [&alias],
             |r| r.get(0),
         )
@@ -997,35 +1149,54 @@ fn edit_duplicate(
         return Ok(false);
     }
     if current != expected {
-        return Err(Error::Conflict(
-            "duplicate target changed; inspect the issue",
-        ));
+        return Err(Error::Conflict(if parent {
+            "parent changed; inspect the issue"
+        } else {
+            "duplicate target changed; inspect the issue"
+        }));
     }
     for endpoint in endpoints() {
         project_archive::allow_issue_write(tx, endpoint)?;
     }
-    if target.as_ref() == Some(&alias) {
+    if !parent && target.as_ref() == Some(&alias) {
         return Err(Error::Invalid("an issue cannot duplicate itself"));
     }
     let expired = author.is_none() && recovery::expire(tx, now)?;
-    let before = affected_rows(tx, &alias)?;
-    tx.execute(
-        "UPDATE issues SET duplicate_of=?,version=version+1 WHERE id=?",
-        params![target, alias],
-    )?;
-    if target.is_some() {
-        validate(tx, &alias)?;
-    }
     let mut changes = BTreeMap::new();
-    for (dependent, rows) in before {
-        if direct(tx, &dependent)? != rows {
-            changes.insert(dependent, "blocker_resolution_changed");
+    let event_kind = if parent {
+        "parent_changed"
+    } else {
+        "duplicate_changed"
+    };
+    if parent {
+        let before = descendants(tx, &alias)?
+            .into_iter()
+            .map(|id| Ok((direct(tx, &id)?, id)))
+            .collect::<Result<Vec<_>>>()?;
+        stage_parent(tx, &alias, target.as_deref())?;
+        tx.execute("UPDATE issues SET version=version+1 WHERE id=?", [&alias])?;
+        for (rows, id) in before {
+            if direct(tx, &id)? != rows {
+                changes.insert(id, "blocker_resolution_changed");
+            }
+        }
+    } else {
+        let before = affected_rows(tx, &alias)?;
+        tx.execute(
+            "UPDATE issues SET duplicate_of=?,version=version+1 WHERE id=?",
+            params![target, alias],
+        )?;
+        validate(tx)?;
+        for (dependent, rows) in before {
+            if direct(tx, &dependent)? != rows {
+                changes.insert(dependent, "blocker_resolution_changed");
+            }
         }
     }
     for peer in current.into_iter().chain(target.iter().cloned()) {
-        changes.insert(peer, "duplicate_changed");
+        changes.insert(peer, event_kind);
     }
-    let reservation = if author.is_none() {
+    let reservation = if !parent && author.is_none() {
         fence_unstarted(tx, &alias)?
     } else {
         None
@@ -1035,12 +1206,15 @@ fn edit_duplicate(
         .ok_or(Error::InvalidActivity)?;
     event(
         tx,
-        "duplicate_changed",
+        event_kind,
         actor,
         &alias,
         author.or(reservation.as_deref()),
     )?;
     let sequence = tx.last_insert_rowid();
+    if parent {
+        history(tx, sequence, &alias, expected.as_deref(), target.as_deref())?;
+    }
     if let Some((_, claim)) = &witness {
         tx.execute(
             "UPDATE activity SET claim_id=? WHERE sequence=?",
@@ -1061,7 +1235,7 @@ fn edit_duplicate(
         record_settlement(tx, &run, sequence)?;
     }
     for (peer, kind) in &changes {
-        let reservation = if author.is_none() {
+        let reservation = if !parent && author.is_none() {
             fence_unstarted(tx, peer)?
         } else {
             None
@@ -1077,6 +1251,11 @@ fn edit_duplicate(
         )?;
         if let Some(run) = reservation {
             record_settlement(tx, &run, sequence)?;
+        }
+    }
+    if parent || author.is_some() {
+        for id in changes.keys().chain(std::iter::once(&alias)) {
+            record_blocked_reservation(tx, id, "server")?;
         }
     }
     Ok(expired)
@@ -1134,6 +1313,7 @@ mod tests {
                         description: None,
                         blocked_by: Default::default(),
                         blocks: Default::default(),
+                        parent: None,
                         duplicate_of: None,
                     },
                 )

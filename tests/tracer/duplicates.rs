@@ -103,7 +103,7 @@ fn duplicate_chain_edits_commit_one_scoped_projection_per_changed_issue() {
             changed["blockers"]
                 .as_array()
                 .unwrap()
-                .contains(&json!({"issue_id":id,"canonical_issue_id":new_root,"complete":false}))
+                .contains(&json!({"issue_id":id,"canonical_issue_id":new_root,"kind":"explicit","origin":d,"complete":false}))
         );
     }
     assert_eq!(named_view(&named, &leaf), leaf_before);
@@ -390,7 +390,7 @@ fn retarget_and_unblock_orders_preserve_live_claims_and_fence_stale_pickup() {
         assert_eq!(view["claim"]["id"], claim);
         assert_eq!(
             view["blockers"],
-            json!([{"issue_id":alias,"canonical_issue_id":open,"complete":true}])
+            json!([{"issue_id":alias,"canonical_issue_id":open,"kind":"explicit","origin":d,"complete":true}])
         );
         assert_eq!(view["strikes"], 0);
     }
@@ -719,4 +719,87 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
         &[&old_claim, &replacement_sequence],
         "inconsistent duplicate claim lifetime",
     );
+}
+
+#[test]
+fn hierarchy_tracks_birth_inheritance_and_canonical_children() {
+    let root = TempDir::new().unwrap();
+    let (server, named) = deployment::NamedInstance::start(root.path(), "work");
+    named.configure_fixed_runner();
+    let actor = activation::named_actor(&named, root.path());
+    named_routing(&named, 2, &["gate", "canonical", "middle"]);
+    let top = named_new_issue(&named, "top");
+    let other = named_new_issue(&named, "other");
+    let request = Uuid::new_v4().to_string();
+    let create = [
+        "create",
+        "middle",
+        "--parent",
+        &top,
+        "--request-id",
+        &request,
+    ];
+    let middle = named.issue(&create)["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let leaf = named.issue(&["create", "leaf", "--parent", &middle])["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let gate = named_new_issue(&named, "gate");
+    let canonical = named_new_issue(&named, "canonical");
+    assert_eq!(named_view(&named, &leaf)["blockers"], json!([]));
+    assert_eq!(named_view(&named, &top)["children"], json!([middle]));
+    let parent = |args: &[&str]| {
+        named
+            .cli()
+            .env("SHUNT_PROJECT", "work/default")
+            .args(["issue", "parent"])
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(!parent(&["add", &top, &leaf]));
+    assert_eq!(set(&named.url, Method::PUT, &top, &gate, &named.owner), 204);
+    let inherited = named_view(&named, &leaf);
+    assert_eq!(inherited["blockers"][0]["kind"], "inherited");
+    assert_eq!(inherited["blockers"][0]["origin"], top);
+    assert_eq!(inherited["effective_status"], "blocked");
+    assert_eq!(
+        edit(
+            &named.url,
+            &leaf,
+            json!({"action":"add","target":gate}),
+            &named.owner
+        ),
+        422
+    );
+    named_duplicate(&named, &["add", &leaf, &canonical]);
+    assert!(named_view(&named, &canonical)["parent"].is_null());
+    assert_eq!(named_view(&named, &canonical)["blockers"], json!([]));
+    assert_eq!(named_view(&named, &leaf)["parent"], middle);
+    assert!(parent(&["move", &middle, &top, &other]));
+    assert_eq!(named.issue(&create)["issue_id"], middle);
+    assert_eq!(named_view(&named, &leaf)["blockers"], json!([]));
+    let child = named_view(&named, &middle);
+    assert_eq!(child["blockers"][0]["kind"], "child");
+    assert_eq!(child["blockers"][0]["canonical_issue_id"], canonical);
+    assert!(parent(&["remove", &middle, &other]));
+    assert!(parent(&["add", &middle, &top]));
+    named_complete(&named, &actor, &canonical);
+    assert_eq!(named_view(&named, &middle)["effective_status"], "blocked");
+    named_complete(&named, &actor, &gate);
+    named_complete(&named, &actor, &middle);
+    let ready = named_view(&named, &top);
+    assert_eq!(ready["effective_status"], "ready");
+    assert_eq!(ready["state_entry_version"], 1);
+    assert!(parent(&["add", &other, &middle]));
+    assert_eq!(named_view(&named, &middle)["effective_status"], "terminal");
+    super::activity::stop_activity_server(server);
+    let (_server, named) = named.reopen();
+    assert_eq!(named.issue(&create)["issue_id"], middle);
+    assert_eq!(named_view(&named, &other)["parent"], middle);
 }

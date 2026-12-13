@@ -527,7 +527,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                         } else if body["title"] == "single request" {
                             assert_eq!(body["blocked_by"], json!(["42"]));
                             assert_eq!(body["blocks"], json!(["ops-7/43"]));
-                            assert_eq!(body["duplicate_of"], ISSUE);
+                            assert_eq!(body["duplicate_of"], ISSUE);assert_eq!(body["parent"],"44");
                             assert!(body.get("workflow_id").is_none());
                             (StatusCode::OK, Json(json!({"issue_id": ISSUE})))
                         } else if body["title"] == "alternate workflow" {
@@ -556,6 +556,11 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                         (StatusCode::NO_CONTENT, Json(json!(null)))
                     }
                     "/instances/lab/v1/projects/ops-7/issues/42/duplicate" => {
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(body, json!({"action":"move","from":FOREIGN,"to":"43"}));
+                        (StatusCode::NO_CONTENT, Json(json!(null)))
+                    }
+                    "/instances/lab/v1/projects/ops-7/issues/42/parent" => {
                         let body: Value = serde_json::from_slice(&body).unwrap();
                         assert_eq!(body, json!({"action":"move","from":FOREIGN,"to":"43"}));
                         (StatusCode::NO_CONTENT, Json(json!(null)))
@@ -639,6 +644,8 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
             "issue",
             "create",
             "single request",
+            "--parent",
+            "44",
             "--blocked-by",
             "42",
             "--blocks",
@@ -1197,6 +1204,21 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     expect(&[(
         Method::POST,
         "/instances/lab/v1/projects/ops-7/issues/42/duplicate",
+    )]);
+
+    let mut parent = owner();
+    parent.env("SHUNT_PROJECT", "lab/ops-7").args([
+        "issue",
+        "parent",
+        "move",
+        "42",
+        FOREIGN,
+        "lab/ops-7/43",
+    ]);
+    assert!(bounded_output(parent).await.status.success());
+    expect(&[(
+        Method::POST,
+        "/instances/lab/v1/projects/ops-7/issues/42/parent",
     )]);
 
     let mut duplicate = owner();

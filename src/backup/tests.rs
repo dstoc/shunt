@@ -1006,6 +1006,7 @@ fn issue_labels_restore_exact_names_and_reject_inconsistent_history() -> Result<
                     description: None,
                     blocked_by: Default::default(),
                     blocks: Default::default(),
+                    parent: None,
                     duplicate_of: None,
                 },
             )?

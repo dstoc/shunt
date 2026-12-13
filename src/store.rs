@@ -142,6 +142,9 @@ pub struct Settlement {
 pub(crate) struct OwnerIssueDetail {
     proposal: Option<proposals::ProposalView>,
     duplicate_of: Option<String>,
+    parent: Option<String>,
+    children: Vec<String>,
+    children_truncated: bool,
     blockers: Vec<blockers::Blocker>,
     blocks: Vec<String>,
     blocks_truncated: bool,
@@ -1081,6 +1084,7 @@ impl Store {
             )
             .optional()?
             .ok_or(Error::Missing)?;
+        let (parent, children, children_truncated) = blockers::family(tx, &issue)?;
         let blockers = blockers::direct(tx, &issue)?;
         let (blocks, blocks_truncated) = blockers::direct_dependents(tx, &issue)?;
         let run = tx.query_row(
@@ -1306,6 +1310,9 @@ impl Store {
         Ok(OwnerIssueDetail {
             proposal,
             duplicate_of: duplicate,
+            parent,
+            children,
+            children_truncated,
             blockers,
             blocks,
             blocks_truncated,

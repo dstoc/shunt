@@ -107,6 +107,7 @@ fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Re
                     description: None,
                     blocked_by: Default::default(),
                     blocks: Default::default(),
+                    parent: None,
                     duplicate_of: None,
                 },
             )
@@ -577,6 +578,7 @@ fn owner_review_keeps_its_target_scope_and_updates_open_blocker_dependents() {
                 run,
                 &key,
                 ProposeIssue {
+                    parent: None,
                     execution_id: execution,
                     request_id: Uuid::new_v4(),
                     title: "review fixture".into(),
@@ -1956,6 +1958,7 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
         .claim_issue(run, &key, execution, request(sibling), |_, _| Ok(None))
         .unwrap();
     let requests = [false, true].map(|blocks_parent| ProposeIssue {
+        parent: None,
         execution_id: execution,
         request_id: Uuid::new_v4(),
 
@@ -2013,6 +2016,7 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
             run,
             &key,
             ProposeIssue {
+                parent: None,
                 execution_id: execution,
                 request_id: Uuid::new_v4(),
 
@@ -2543,6 +2547,7 @@ fn qualified_move_rolls_back_recovery_on_refusal_and_expires_before_success() ->
 
                 blocked_by: Default::default(),
                 blocks: Default::default(),
+                parent: None,
                 duplicate_of: None,
             },
         )?
@@ -2842,6 +2847,7 @@ fn pause_first_archive_is_read_only_after_restore_and_leaves_sibling_open() -> a
         description: None,
         blocked_by: Default::default(),
         blocks: Default::default(),
+        parent: None,
         duplicate_of: None,
     };
     store.install_destination(
@@ -3093,6 +3099,7 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
                 description: None,
                 blocked_by: Default::default(),
                 blocks: Default::default(),
+                parent: None,
                 duplicate_of: None,
             },
         )?
@@ -3533,6 +3540,7 @@ fn run_issue_watch_filters_peer_claim_and_consent_and_binds_cursor_to_execution(
                 description: None,
                 blocked_by: Default::default(),
                 blocks: Default::default(),
+                parent: None,
                 duplicate_of: None,
             },
         )?

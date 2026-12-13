@@ -878,6 +878,7 @@ mod tests {
                 description: None,
                 blocked_by: Default::default(),
                 blocks: Default::default(),
+                parent: None,
                 duplicate_of: None,
             };
             let id = store.create_in_project(project, body()).unwrap().issue_id;
@@ -1026,6 +1027,7 @@ mod tests {
             .unwrap();
         let request_id = Uuid::new_v4();
         let body = || ProposeIssue {
+            parent: None,
             execution_id: execution,
             request_id,
             title: "scoped child".into(),

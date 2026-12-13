@@ -51,6 +51,7 @@ fn seed(path: &Path) -> anyhow::Result<(Uuid, Uuid)> {
 
                     blocked_by: Default::default(),
                     blocks: Default::default(),
+                    parent: None,
                     duplicate_of: None,
                 },
             )?;
@@ -456,6 +457,7 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
 
                     blocked_by: Default::default(),
                     blocks: Default::default(),
+                    parent: None,
                     duplicate_of: None,
                 },
             )?

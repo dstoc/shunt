@@ -342,6 +342,11 @@ fn routes(app: App) -> Router {
             "/v1/issues/{id}/blockers/{prerequisite}",
             put(set_blocker).delete(set_blocker),
         )
+        .route("/v1/issues/{id}/parent", post(change_parent))
+        .route(
+            "/v1/projects/{project}/issues/{id}/parent",
+            post(change_parent),
+        )
         .route("/v1/issues/{id}/duplicate", post(change_duplicate))
         .route(
             "/v1/projects/{project}/issues/{id}/duplicate",
@@ -791,10 +796,43 @@ async fn change_duplicate(
     let key = bearer(&headers)?;
     let actor = issue_actor(actor)?;
     app.change(move |db| match (project.as_deref(), actor) {
-        (project, Some(scope)) => {
-            db.change_agent_duplicate_references(&key, scope, project, &id, edit)
+        (project, Some(scope)) => db.change_agent_relation_references(
+            &key,
+            scope,
+            project,
+            &id,
+            RelationKind::Duplicate,
+            edit,
+        ),
+        (project, None) => {
+            db.change_relation_references(&key, project, &id, RelationKind::Duplicate, edit)
         }
-        (project, None) => db.change_duplicate_references(&key, project, &id, edit),
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn change_parent(
+    State(app): State<App>,
+    Path(DuplicateIssuePath { project, id }): Path<DuplicateIssuePath>,
+    headers: HeaderMap,
+    actor: Result<Query<IssueActor>, axum::extract::rejection::QueryRejection>,
+    Json(edit): Json<ChangeDuplicate<String>>,
+) -> Result<StatusCode, ApiError> {
+    let key = bearer(&headers)?;
+    let actor = issue_actor(actor)?;
+    app.change(move |db| match (project.as_deref(), actor) {
+        (project, Some(scope)) => db.change_agent_relation_references(
+            &key,
+            scope,
+            project,
+            &id,
+            RelationKind::Parent,
+            edit,
+        ),
+        (project, None) => {
+            db.change_relation_references(&key, project, &id, RelationKind::Parent, edit)
+        }
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -1836,6 +1874,7 @@ mod tests {
 
                 blocked_by: Default::default(),
                 blocks: Default::default(),
+                parent: None,
                 duplicate_of: None,
             },
         )?;
@@ -1915,6 +1954,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
 
             blocked_by: Default::default(),
             blocks: Default::default(),
+            parent: None,
             duplicate_of: None,
         };
         for _ in 0..8 {
@@ -2025,6 +2065,7 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.project.id ==
 
                         blocked_by: Default::default(),
                         blocks: Default::default(),
+                        parent: None,
                         duplicate_of: None,
                     },
                 )
