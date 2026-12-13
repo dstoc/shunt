@@ -14,7 +14,7 @@ fn approve_or_reject(instance: &NamedInstance, child: &str, decision: &str) {
 
 fn propose_blocker(url: &str, key: &str, run: &str, parent: &str, execution: &str) -> Value {
     let output = proposal_command(url, key, run, execution)
-        .args(["--title", "proposed prerequisite", "--blocks", parent])
+        .args(["proposed prerequisite", "--blocks", parent])
         .output()
         .unwrap();
     assert!(
@@ -355,7 +355,6 @@ fn rejection_replays_one_parent_unblock_after_handoff() {
     let sibling_blocker = create_named(&instance, "unrelated prerequisite");
     let sibling = instance.issue(&[
         "create",
-        "--title",
         "still-blocked sibling",
         "--blocked-by",
         &sibling_blocker,

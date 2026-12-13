@@ -28,7 +28,6 @@ fn mcp_entry_point_requires_both_blocker_grants_and_keeps_duplicate_scope() {
             &format!("work/{project}"),
             "issue",
             "create",
-            "--title",
             title,
         ]))
     };

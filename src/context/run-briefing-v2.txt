@@ -9,7 +9,7 @@ Pickup and finish:
   shunt issue queue
   shunt issue show ISSUE
   shunt issue comments ISSUE
-  shunt issue claim --candidate "$CANDIDATE_JSON"
+  shunt issue claim "$CANDIDATE_JSON"
   shunt issue actions ISSUE
   shunt issue transition ISSUE ACTION --base-version VERSION --workflow-revision REVISION
 

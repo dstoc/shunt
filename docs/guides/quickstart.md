@@ -115,7 +115,7 @@ See [Routing policies](routing.md) to route by state, label, or project across a
 Create an issue in `work/default` and register a runner named `local` (its key is written to `$work/runner.key` with mode `0600`):
 
 ```bash
-issue_id=$(shunt issue create --title 'Try a local runner' | jq -er .issue_id)
+issue_id=$(shunt issue create 'Try a local runner' | jq -er .issue_id)
 shunt runner register local --key-file "$work/runner.key"
 ```
 
@@ -129,7 +129,7 @@ SHUNT_API_KEY="$(cat "$work/runner.key")" shunt runner \
     cat >/dev/null
     candidate=$("$SHUNT_AGENT_CLI" issue queue |
       jq -ce --arg id "$1" ".[] | select(.issue == \$id)")
-    "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+    "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
     actions=$("$SHUNT_AGENT_CLI" issue actions "$1")
     "$SHUNT_AGENT_CLI" issue transition "$1" complete \
       --base-version "$(printf "%s" "$actions" | jq -er .version)" \

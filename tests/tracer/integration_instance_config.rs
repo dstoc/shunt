@@ -163,7 +163,7 @@ fn instance_configuration_grants_are_independent_and_survive_backup_as_history_o
 
     // Installing a policy does not allow the integration to receive its resulting routes.
     grant(&["manage-routing-policy"]);
-    let issue = instance.issue(&["create", "--title", "Owned work"]);
+    let issue = instance.issue(&["create", "Owned work"]);
     let issue_id = issue["issue_id"].as_str().unwrap();
     let route_prefix = format!("/v1/integration/projects/default/issues/{issue_id}");
     let candidate = "package shunt.routing\ndestination := {\"kind\":\"external_actor\",\"actor\":\"configurator\"}\n";

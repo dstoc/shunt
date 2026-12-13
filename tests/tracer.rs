@@ -462,7 +462,7 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         case "$input" in *run_key*) exit 92;; esac
         case "$input" in *"verify the fixture"*) :;; *) exit 93;; esac
         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
-        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+        "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
         echo "$PWD" >> "$1"
         cp "$2" "$SHUNT_USAGE_FILE"
         echo tracer-log-marker
@@ -475,13 +475,7 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         .recv_timeout(WAIT)
         .expect("runner connected before create");
     let request_id = Uuid::new_v4().to_string();
-    let args = [
-        "create",
-        "--title",
-        "task from CLI",
-        "--request-id",
-        &request_id,
-    ];
+    let args = ["create", "task from CLI", "--request-id", &request_id];
     let created = instance.issue(&args);
     let issue = created["issue_id"].as_str().unwrap();
     assert_eq!(instance.issue(&args), created);
@@ -694,7 +688,7 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
     );
     assert_eq!(instance.issue(&["show", issue]), view);
     assert_eq!(instance.history(&run_id), run);
-    let projection = instance.issue(&["usage", issue, "--run", &run_id]);
+    let projection = instance.issue(&["usage", issue, &run_id]);
     assert_eq!(
         projection,
         json!({"issue_id":issue,"run_id":run_id,"phase":"settled","usage_scope":"agent_run","usage":usage})
@@ -729,7 +723,7 @@ fn unacknowledged_claim_survives_restart_and_only_one_start_owner_wins() {
     let prompt = Uuid::new_v4();
     instance.write_prompt(prompt, 0, "original guidance");
     let url = &instance.origin;
-    let created = instance.issue(&["create", "--title", "inspect snapshot"]);
+    let created = instance.issue(&["create", "inspect snapshot"]);
     let issue = created["issue_id"].as_str().unwrap();
     let request = Uuid::new_v4();
     let mut stream = BufReader::new(instance.default_availability());
@@ -920,7 +914,7 @@ fn failed_claim_commits_no_claim_or_activity() {
     let (server, instance) = deployment::NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
     let url = &instance.origin;
-    let created = instance.issue(&["create", "--title", "transactional claim"]);
+    let created = instance.issue(&["create", "transactional claim"]);
     let issue = created["issue_id"].as_str().unwrap();
     let (stream, offer) = instance.launch_default_agent();
     let id = offer["run_id"].as_str().unwrap();
@@ -995,7 +989,7 @@ fn failed_settlement_rolls_back_usage_receipt_and_issue_accounting() {
     let (server, instance) = deployment::NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
     let url = &instance.origin;
-    let created = instance.issue(&["create", "--title", "transactional finish"]);
+    let created = instance.issue(&["create", "transactional finish"]);
     let issue = created["issue_id"].as_str().unwrap();
     let (stream, a) = instance.launch_default_agent();
     let key = a["run_key"].as_str().unwrap();
@@ -1092,7 +1086,7 @@ fn checkout_failure_is_observable_without_executing_a_new_branch_tip() {
     let (_server, instance) = deployment::NamedInstance::start(root.path(), "work");
     instance.declare_repo(&repo, &revision, "source");
     instance.configure_fixed_runner();
-    let created = instance.issue(&["create", "--title", "keep the frozen commit"]);
+    let created = instance.issue(&["create", "keep the frozen commit"]);
     let issue = created["issue_id"].as_str().unwrap();
     let (_stream, registered) = instance.launch_default_agent();
     let run = registered["run_id"].as_str().unwrap();
@@ -1152,7 +1146,7 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
     instance.configure_fixed_runner();
     let url = &instance.origin;
     let create = |task| {
-        instance.issue(&["create", "--title", task])["issue_id"]
+        instance.issue(&["create", task])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -1323,7 +1317,7 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
             gate="$2"
         fi
         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --argjson index "$index" '.[$index]')
-        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+        "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
         echo "$PWD" >> "$1"
         printf '%s\n' "$SHUNT_AGENT_RUN" > "$1.$index.tmp"
         mv "$1.$index.tmp" "$1.$index"
@@ -1335,7 +1329,7 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
     "#,
         &[&invocations, &gate, &done, &usage, &next_gate],
     );
-    let first = instance.issue(&["create", "--title", "survive outage"]);
+    let first = instance.issue(&["create", "survive outage"]);
     let first_id = first["issue_id"].as_str().unwrap();
     let recorded = |index: &str, phase: &str| {
         let path = invocations.with_extension(index);
@@ -1353,7 +1347,7 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
     let running_agent = instance.history(&first_run);
     assert!(running_agent["settlement"].is_null());
     assert_eq!(running_agent["stop_pending"], true);
-    let second = instance.issue(&["create", "--title", "use released slot"]);
+    let second = instance.issue(&["create", "use released slot"]);
     let second_id = second["issue_id"].as_str().unwrap();
     assert!(instance.issue(&["show", second_id])["claim"].is_null());
     drop(server);
@@ -1421,7 +1415,7 @@ fn settled_history_reopens_when_declared_branch_repository_disappears() {
     let (server, instance) = deployment::NamedInstance::start(root.path(), "work");
     instance.declare_repo(&repo, "main", "source");
     instance.configure_fixed_runner();
-    let created = instance.issue(&["create", "--title", "retain history"]);
+    let created = instance.issue(&["create", "retain history"]);
     let id = created["issue_id"].as_str().unwrap();
     let (stream, registered) = instance.launch_default_agent();
     let run = registered["run_id"].as_str().unwrap();
@@ -1430,7 +1424,7 @@ fn settled_history_reopens_when_declared_branch_repository_disappears() {
         &registered,
         r#"cat >/dev/null
         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
-        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+        "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
         issue=$(printf '%s' "$candidate" | jq -er .issue)
         version=$(printf '%s' "$candidate" | jq -er .version)
         "$SHUNT_AGENT_CLI" issue transition "$issue" complete --base-version "$version" --workflow-revision 2 >/dev/null
@@ -1452,7 +1446,7 @@ fn settled_history_reopens_when_declared_branch_repository_disappears() {
     let (_restarted, instance) = instance.restart(server);
     assert_eq!(instance.issue(&["show", id]), before);
     assert_eq!(instance.history(run), history);
-    let waiting = instance.issue(&["create", "--title", "hold unresolved repository"]);
+    let waiting = instance.issue(&["create", "hold unresolved repository"]);
     let waiting_id = waiting["issue_id"].as_str().unwrap();
     let (_stream, pending) = instance.launch_default_agent();
     let pending_run = pending["run_id"].as_str().unwrap();
@@ -1498,7 +1492,7 @@ fn server_checks_typed_bearers_against_the_requested_role() {
         "tracer",
         &["default"],
     );
-    let issue = instance.issue(&["create", "--title", "typed bearer fixture"])["issue_id"]
+    let issue = instance.issue(&["create", "typed bearer fixture"])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();

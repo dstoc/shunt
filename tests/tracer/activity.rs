@@ -716,7 +716,6 @@ fn direct_member_follows_the_selected_issue_through_restart_and_revocation() {
                 "issue",
                 "move",
                 "work/ops/1",
-                "--state",
                 state,
                 "--base-version",
                 &view["version"].to_string(),

@@ -11,7 +11,7 @@ fn withdrawing_a_routed_pair_fences_pending_start_and_new_claims() {
     let url = &instance.url;
     let origin = &instance.origin;
     let create = |title: &str| {
-        instance.issue(&["create", "--title", title])["issue_id"]
+        instance.issue(&["create", title])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()

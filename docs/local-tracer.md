@@ -138,13 +138,13 @@ jq -n --arg source "$work/repo" '{
     --header @<(printf 'Authorization: Bearer %s\n' "$user_key") \
     --request PUT --header 'Content-Type: application/json' --data-binary @- \
     "$instance_url/v1/projects/default/context/items/$repo_item" > /dev/null
-id=$(issue create --title 'Verify the fixture checkout' | jq -er .issue_id)
+id=$(issue create 'Verify the fixture checkout' | jq -er .issue_id)
 SHUNT_API_KEY="$runner_key" SHUNT_SERVER="$url" "$bin" runner \
     --enable-agent work/default -- /bin/sh -ec '
     cat >/dev/null
     test "$(cat source/fixture.txt)" = shunt-fixture
     candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg id "$1" ".[] | select(.issue == \$id)")
-    "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+    "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
     observation=$("$SHUNT_AGENT_CLI" issue actions "$1")
     test "$(printf "%s" "$observation" | jq -er .task)" = "Verify the fixture checkout"
     version=$(printf "%s" "$observation" | jq -er .version)
@@ -169,7 +169,7 @@ jq -e --arg id "$id" --arg rev "$(git -C "$work/repo" rev-parse HEAD)" '
     .settlement.outcome == "progress" and .settlement.process.code == 0 and
     .settlement.process.checkouts == [{checkout_dir: "source", commit: $rev}] and .logs[0].text == "checkout-ok\n"
 ' "$work/result.json"
-issue usage "$id" --run "$run" | jq -e '.usage_scope == "agent_run" and .usage.raw == {scope: "fixture"}'
+issue usage "$id" "$run" | jq -e '.usage_scope == "agent_run" and .usage.raw == {scope: "fixture"}'
 ```
 
 Expect both checks to print `true`. The runner registers an agent for available work. The command selects the fixture issue from that agent's queue, claims it, and takes the configured `complete` action. The command runs in a fresh checkout and exits with code zero. The history records the claim, the run's `progress` settlement, and verified stop. The usage check reads back the fixture's raw report. The command measures no tokens.
@@ -221,13 +221,13 @@ A live run can use `GET /v1/projects/auto/issues/{issue}?run_id={run_id}&executi
 ## Create an issue
 
 ```sh
-SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project work/default issue create --title 'Review the checklist'
+SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project work/default issue create 'Review the checklist'
 ```
 
 Supply a title and, optionally, a Markdown description of at most 8,192 bytes. Pass literal text with `--description` or read exact UTF-8 text from standard input with `--description -`, for example:
 
 ```sh
-SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project work/default issue create --title 'Review the checklist' --description - < checklist.md
+SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project work/default issue create 'Review the checklist' --description - < checklist.md
 ```
 
 The same flags apply to issues created by runs. `issue show` exposes both fields; `issue list` shows the title only.
@@ -380,8 +380,8 @@ Workflow states use UUIDs. The fixture above uses the checked-in default workflo
 Direct members and explicitly authorized external actors can move an issue to a different backlog, active, or terminal state. A move may also change the issue's workflow. Read the issue's current version and choose the destination state UUID from the workflow definition.
 
 ```bash
-shunt issue move work/ops/42 --state "$destination" --base-version "$version"
-shunt issue move work/ops/42 --state "$destination" --base-version "$version" --workflow-id "$target_workflow"
+shunt issue move work/ops/42 "$destination" --base-version "$version"
+shunt issue move work/ops/42 "$destination" --base-version "$version" --workflow-id "$target_workflow"
 ```
 
 Use a project-qualified reference, or select the project with `--project` or `SHUNT_PROJECT`. An external actor must name an authorized project. For a UUID or bare number, select `instance/project`.
@@ -551,7 +551,7 @@ The internal runner protocol supports declaration replacement with `PUT /v1/runn
 1. Each availability frame identifies a generation and an instance, project, workflow, and state. An offer reserves no issue.
 2. The runner posts the observation as `available` with a request UUID in `request` to `POST /v1/agent-launches`. Registration uses a permitted model and effort pair with room in both the profile and the daemon, reserves one slot, and returns the run key, selected profile, and assignment metadata. An authorized retry on the active connection with the same request ID, project, workflow, and state returns the same live run.
 3. The executor admits the run at `POST /v1/runs/{id}/start` with its execution ID. It reads the frozen launch with `GET /v1/runs/{id}/launch?execution_id=UUID`. Start can return HTTP 503 if there is no longer eligible work for that state or capacity cannot support the registered pair. A run that has started retains its reservation until verified stop.
-4. The admitted command reads `issue queue`, chooses a candidate, and sends the complete candidate to `issue claim --candidate`. A candidate contains the issue UUID, issue number, version, and display title. The title does not affect claim validation. The server checks the observed version and current route and eligibility when committing the claim. It records the state entry itself. A route change alone leaves the candidate usable if the issue becomes eligible for that agent again at the same version. Re-entry advances the issue version, so an earlier candidate is stale. Use the same request ID and candidate to retry a claim after a lost response. An agent can hold multiple claims on its slot.
+4. The admitted command reads `issue queue`, chooses a candidate, and sends the complete candidate to `issue claim "$candidate"`. A candidate contains the issue UUID, issue number, version, and display title. The title does not affect claim validation. The server checks the observed version and current route and eligibility when committing the claim. It records the state entry itself. A route change alone leaves the candidate usable if the issue becomes eligible for that agent again at the same version. Re-entry advances the issue version, so an earlier candidate is stale. Use the same request ID and candidate to retry a claim after a lost response. An agent can hold multiple claims on its slot.
 
 Use `issue list --claimed` with a run key to list your outstanding claims in acquisition order. The CLI sends one request to `GET /v1/issues` at the deployment origin, with `run_id`, `execution_id`, `claimed=true`, and any list filters. The usual filters and JSON output still apply. Continue with `--claimed --cursor` and the same filters. Later pages stay within the first page's claim horizon: new claims do not appear, released claims disappear, and visible issue details reflect their current values. The server rejects a cursor for another execution, another filter, or an ordinary issue list.
 
@@ -619,8 +619,8 @@ Changing a duplicate can remove an issue or a dependent from an agent queue. An 
 The trusted executor-side client uses the run key in `SHUNT_API_KEY` and the injected `SHUNT_AGENT_RUN` and `SHUNT_AGENT_EXECUTION`. Keep the credential within the trusted command and its Shunt client. Set `issue_uuid` to an issue you want the new issue to block. Set `request_id` to a fresh UUID.
 
 ```bash
-SHUNT_SERVER="$url" "$bin" issue create --request-id "$request_id" \
-    --title 'Review this proposed prerequisite' --blocks "$issue_uuid"
+SHUNT_SERVER="$url" "$bin" issue create 'Review this proposed prerequisite' \
+    --request-id "$request_id" --blocks "$issue_uuid"
 ```
 
 Save the returned issue ID. Use `--blocked-by` for an existing prerequisite, or omit both flags for a standalone issue. Both flags accept an issue UUID, a bare number in the run’s project, or `INSTANCE/PROJECT/NUMBER` in that same project. Neither requires a claim. Retry with the same request ID and fields to recover the original issue while the run remains authorized.
@@ -645,7 +645,7 @@ Use the issue reference and version you observed. The command reads `SHUNT_AGENT
 
 A handoff records the effective blockers and releases that claim in one transaction, including when every blocker is in another project. The agent receipt lists only the blocker pairs visible in its project. If any pairs were omitted, the receipt includes `has_hidden_blocker: true`. An identical retry while the run remains active returns the same projected receipt after blockers clear. Owner history retains the full recorded proof. An ordinary finish credits the handoff as progress even if the process exits with an error. Inspect the claim’s `handoff` in `agent history` or `issue show --run`.
 
-Use `shunt --instance work agent history "$run_id"` to inspect the run’s stable `project_id`, requested model and effort, claim outcomes, logs, and settlement. `runner_name` and `harness` are launch-time values. The runner declares a bounded harness ID on each model/effort pair; the built-in local command declares `local-command`. This records the runner's configuration, not a verified provider identity or an executable path. The `issue show --run` response includes the same project ID in `run.project_id`. `issue show` lists up to 32 entries in `recent_claims`. Its `--run` option and `issue usage "$issue_id" --run "$run_id"` require that the run claimed that issue. Both accept the same project-qualified references and shell default as plain owner `issue show`. For a numbered issue reference, the CLI reads history in one request via `GET /v1/projects/{project}/issues/{number}/runs/{run_id}` and usage via the same path with `/usage` appended. Both reads require the issue and run to belong to that project and the run to have claimed that issue. Select the project for a UUID. The usage response returns `usage_scope: "agent_run"`, which identifies the run as the unit of reporting. The report's own `usage.scope` carries provider or harness measurement scope. A run with several claims can be inspected through each claimed issue. These reads return the same run-level report with no per-issue allocation. Usage is null unless a finish includes accepted usage. Unknown counters are null, and a reported zero remains zero. The original JSON is preserved in `usage.raw` and is limited to 16 KiB at ingestion.
+Use `shunt --instance work agent history "$run_id"` to inspect the run’s stable `project_id`, requested model and effort, claim outcomes, logs, and settlement. `runner_name` and `harness` are launch-time values. The runner declares a bounded harness ID on each model/effort pair; the built-in local command declares `local-command`. This records the runner's configuration, not a verified provider identity or an executable path. The `issue show --run` response includes the same project ID in `run.project_id`. `issue show` lists up to 32 entries in `recent_claims`. Its `--run` option and `issue usage "$issue_id" "$run_id"` require that the run claimed that issue. Both accept the same project-qualified references and shell default as plain owner `issue show`. For a numbered issue reference, the CLI reads history in one request via `GET /v1/projects/{project}/issues/{number}/runs/{run_id}` and usage via the same path with `/usage` appended. Both reads require the issue and run to belong to that project and the run to have claimed that issue. Select the project for a UUID. The usage response returns `usage_scope: "agent_run"`, which identifies the run as the unit of reporting. The report's own `usage.scope` carries provider or harness measurement scope. A run with several claims can be inspected through each claimed issue. These reads return the same run-level report with no per-issue allocation. Usage is null unless a finish includes accepted usage. Unknown counters are null, and a reported zero remains zero. The original JSON is preserved in `usage.raw` and is limited to 16 KiB at ingestion.
 
 The executor passes a fresh `SHUNT_USAGE_FILE` path to the trusted command for each attempt. Write the complete JSON report there before the command exits, including on a nonzero exit. The executor reads the report and removes its temporary capture directory on normal exit. The daemon removes the attempt directory after it verifies that the execution tree has stopped. This also covers an executor killed while the daemon remains in control. A missing, invalid or oversized report leaves usage unknown. Keep credentials out of the report.
 
@@ -782,7 +782,7 @@ With `--capability manage-journals`, append and rewrite retain the named integra
 Add `--capability create-issue` when setting a grant to allow that actor to create ordinary issues in the granted scope. The capability does not allow direct moves, changes to personal runner consent, or quarantine approval. Replacing the grant without `--capability create-issue` removes creation authority.
 
 ```sh
-shunt --project work/ops issue create --title "Check the scheduled build" --blocked-by work/ops/42
+shunt --project work/ops issue create "Check the scheduled build" --blocked-by work/ops/42
 ```
 
 The HTTP equivalent is `POST /v1/projects/{project}/issues`. Select a project explicitly and use references from that project. New issues start in the current initial state of its default workflow or the workflow selected by `workflow_id`. They do not enter quarantine. The request does not accept a requested state. A workflow cannot start in a terminal state, so this endpoint does not create done issues.

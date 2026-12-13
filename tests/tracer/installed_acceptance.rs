@@ -383,7 +383,7 @@ fn first_issue_requires_an_explicit_route_pair_and_completes_on_the_local_runner
         r#"package shunt.routing
 destination := {"kind":"agent"}"#,
     );
-    let issue = instance.issue(&["create", "--title", "Try a local runner"]);
+    let issue = instance.issue(&["create", "Try a local runner"]);
     let id = issue["issue_id"].as_str().unwrap();
     wait_until_named("bare agent route to be held", || {
         instance.issue(&["show", id])["route"] == json!({"kind":"held","reason":"invalid"})
@@ -398,7 +398,7 @@ destination := {"kind":"agent","pairs":[{"model":"local-command","effort":"fixed
     let command = r#"
         cat >/dev/null
         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)')
-        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+        "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
         actions=$("$SHUNT_AGENT_CLI" issue actions "$1")
         "$SHUNT_AGENT_CLI" issue transition "$1" complete \
           --base-version "$(printf '%s' "$actions" | jq -er .version)" \
@@ -459,15 +459,9 @@ fn installed_command_acceptance() {
             "scope":{"scope":"project","project_id":"default"},
             "payload":{"kind":"repository","source":repo,"reference":repo_revision,"checkout_dir":"source"}}}))
         .send().unwrap().error_for_status().unwrap();
-    let issue = service.issue(&["create", "--title", "Verify installed workflow"]);
+    let issue = service.issue(&["create", "Verify installed workflow"]);
     let id = issue["issue_id"].as_str().unwrap();
-    let dependent = service.issue(&[
-        "create",
-        "--title",
-        "Wait for verified stop",
-        "--blocked-by",
-        id,
-    ]);
+    let dependent = service.issue(&["create", "Wait for verified stop", "--blocked-by", id]);
     let dependent = dependent["issue_id"].as_str().unwrap();
     let (queue, events) = service.queue();
     assert_eq!(queue_frame(&events)["issues"], json!([]));
@@ -534,7 +528,7 @@ fn installed_command_acceptance() {
     let candidates = agent(&["queue"]);
     let candidate = &candidates[0];
     assert_eq!(candidate["issue"], id);
-    let claim = agent(&["claim", "--candidate", &candidate.to_string()]);
+    let claim = agent(&["claim", &candidate.to_string()]);
     let claim = claim.as_str().unwrap();
     let observation = agent(&["actions", id]);
     assert_eq!(observation["issue_id"], id);
@@ -777,7 +771,7 @@ fn installed_command_acceptance() {
         cat >/dev/null
         test "$(cat source/fixture)" = "$2"
         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)')
-        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+        "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
         observation=$("$SHUNT_AGENT_CLI" issue actions "$1")
         version=$(printf '%s' "$observation" | jq -er .version)
         revision=$(printf '%s' "$observation" | jq -er .workflow_revision)
@@ -809,7 +803,7 @@ fn installed_command_acceptance() {
     // The witness uses Starter's complete action. The accepted
     // issue and its dependent keep their installed rehearsal workflow.
     service.change_default_workflow(STARTER);
-    let witness = service.issue(&["create", "--title", "Complete after held restore"])["issue_id"]
+    let witness = service.issue(&["create", "Complete after held restore"])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -881,7 +875,7 @@ fn installed_command_acceptance() {
         cat >/dev/null
         test "$(cat source/fixture)" = "$2"
         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)')
-        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+        "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
         observation=$("$SHUNT_AGENT_CLI" issue actions "$1")
         version=$(printf '%s' "$observation" | jq -er .version)
         revision=$(printf '%s' "$observation" | jq -er .workflow_revision)

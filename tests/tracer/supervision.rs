@@ -9,7 +9,7 @@ const CLAIM: &str = r#"
     cat >/dev/null
     if test -e "$1"; then index=-1; else index=0; fi
     candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --argjson index "$index" '.[$index]')
-    "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+    "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
     issue=$(printf '%s' "$candidate" | jq -er .issue)
     version=$(printf '%s' "$candidate" | jq -er .version)
     complete() {
@@ -62,7 +62,7 @@ fn runner_reaps_the_executor_tree_after_executor_death() {
     "#,
         &[&markers],
     );
-    instance.issue(&["create", "--title", "observe local stop"]);
+    instance.issue(&["create", "observe local stop"]);
     wait_until(|| fs::read_to_string(&markers).is_ok_and(|s| s.split_whitespace().count() == 3));
     let ids: Vec<i32> = fs::read_to_string(&markers)
         .unwrap()
@@ -105,9 +105,9 @@ fn next_command_starts_after_orphan_from_successful_command_is_reaped() {
     "#,
         &[&marker],
     );
-    instance.issue(&["create", "--title", "background child"]);
+    instance.issue(&["create", "background child"]);
     let first_run = run_id(&marker, 0);
-    instance.issue(&["create", "--title", "next command"]);
+    instance.issue(&["create", "next command"]);
     let second_run = run_id(&marker, -1);
     wait_until(|| settled(&instance, &second_run));
     assert_eq!(
@@ -143,7 +143,7 @@ fn verified_stop_releases_capacity_after_interruption() {
             queue=$("$SHUNT_AGENT_CLI" issue queue | jq -ce 'select(length == 2)')
             candidates=$(printf '%s' "$queue" | jq -ce '.[]')
             while IFS= read -r pending; do
-                "$SHUNT_AGENT_CLI" issue claim --candidate "$pending" >/dev/null
+                "$SHUNT_AGENT_CLI" issue claim "$pending" >/dev/null
             done <<EOF
 $candidates
 EOF
@@ -344,7 +344,7 @@ fn finished_executor_keeps_server_slot_until_daemon_proves_stop() {
     "#,
         &[&marker, &gate],
     );
-    instance.issue(&["create", "--title", "pause supervisor"]);
+    instance.issue(&["create", "pause supervisor"]);
     let first_run = run_id(&marker, 0);
     wait_until(|| fs::read_to_string(&marker).is_ok_and(|s| s.trim().parse::<u32>().is_ok()));
     let handle = pidfd_open(Pid::from_child(&runner.0), PidfdFlags::empty()).unwrap();
@@ -357,7 +357,7 @@ fn finished_executor_keeps_server_slot_until_daemon_proves_stop() {
     });
     fs::write(&gate, "").unwrap();
     wait_until(|| instance.history(&first_run)["settlement"].is_object());
-    let queued = instance.issue(&["create", "--title", "hold reservation"]);
+    let queued = instance.issue(&["create", "hold reservation"]);
     let queued_id = queued["issue_id"].as_str().unwrap();
     assert_eq!(instance.history(&first_run)["stop_pending"], true);
     assert_eq!(holds(&instance.origin), json!([first_run]));
@@ -396,7 +396,7 @@ fn replacement_daemon_releases_settled_hold_without_claiming_verified_stop() {
     "#,
         &[&active, &release],
     );
-    instance.issue(&["create", "--title", "lose daemon"]);
+    instance.issue(&["create", "lose daemon"]);
     let run = run_id(&active, 0);
     wait_until(|| active.exists());
     drop(runner);
@@ -419,7 +419,7 @@ fn replacement_daemon_releases_settled_hold_without_claiming_verified_stop() {
     assert_eq!(holds(&instance.origin), json!([run]));
     drop(ordinary_reconnect);
 
-    instance.issue(&["create", "--title", "use recovered capacity"]);
+    instance.issue(&["create", "use recovered capacity"]);
     let next = root.path().join("replacement");
     let replacement = agent_runner(&instance, r#"touch "$1"; complete"#, &[&next]);
     let fresh_run = run_id(&next, 0);
@@ -460,7 +460,7 @@ fn startup_recovery_keeps_an_active_execution_charged() {
     let root = TempDir::new().unwrap();
     let (_server, instance) = NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
-    instance.issue(&["create", "--title", "live run"]);
+    instance.issue(&["create", "live run"]);
     let (_original, assignment) = instance.launch_default_agent();
     let run = assignment["run_id"].as_str().unwrap();
     let key = assignment["run_key"].as_str().unwrap();
@@ -542,7 +542,7 @@ destination := {"kind":"agent","pairs":[{"model":"fixture-a","effort":"high"},{"
             candidates=$("$SHUNT_AGENT_CLI" issue queue | jq -c '.[]')
             while IFS= read -r candidate; do
                 if test -n "$candidate" &&
-                    "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null 2>&1; then
+                    "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null 2>&1; then
                     break 2
                 fi
             done <<EOF

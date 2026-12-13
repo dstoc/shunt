@@ -59,7 +59,7 @@ stop() {
 }
 
 start
-id=$(cli issue create --title 'container persistence probe' | jq -er .issue_id)
+id=$(cli issue create 'container persistence probe' | jq -er .issue_id)
 stop
 start
 cli issue show "$id" | jq -e '.title == "container persistence probe"' >/dev/null

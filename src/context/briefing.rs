@@ -166,7 +166,7 @@ mod tests {
             "shunt issue queue",
             "shunt issue show ISSUE",
             "shunt issue comments ISSUE",
-            "shunt issue claim --candidate",
+            "shunt issue claim \"$CANDIDATE_JSON\"",
             "shunt issue actions ISSUE",
             "shunt issue transition ISSUE",
             "shunt issue comment ISSUE --body",

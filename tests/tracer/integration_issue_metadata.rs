@@ -77,7 +77,6 @@ fn scoped_integration_metadata_edits_preserve_versions_routes_and_audit() -> any
     .error_for_status()?;
     let issue = instance.issue(&[
         "create",
-        "--title",
         "Original title",
         "--description",
         "Preserved description",
@@ -90,7 +89,6 @@ fn scoped_integration_metadata_edits_preserve_versions_routes_and_audit() -> any
         "work/sibling",
         "issue",
         "create",
-        "--title",
         "Sibling title",
     ]))["issue_id"]
         .as_str()
@@ -397,14 +395,11 @@ fn integration_grants_do_not_cross_instance_boundaries() {
     );
 
     // Cross-instance issue and label writes are denied and leave the sibling issue unchanged.
-    let issue = success(work.cli().args([
-        "--project",
-        "lab/default",
-        "issue",
-        "create",
-        "--title",
-        "Lab title",
-    ]));
+    let issue =
+        success(
+            work.cli()
+                .args(["--project", "lab/default", "issue", "create", "Lab title"]),
+        );
     let path = format!(
         "{}/instances/lab/v1/projects/default/issues/{}",
         work.origin,

@@ -541,7 +541,7 @@ fn restore_workflow_fixture(source: &NamedInstance, root: &Path) -> (Process, Na
 }
 
 fn issue_id(instance: &NamedInstance, title: &str) -> String {
-    instance.issue(&["create", "--title", title])["issue_id"]
+    instance.issue(&["create", title])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned()
@@ -870,7 +870,6 @@ fn shared_workflow_deletion_follows_real_sibling_references_and_preserves_histor
         "work/ops",
         "issue",
         "create",
-        "--title",
         "Real sibling issue",
     ]));
     let issue = sibling["issue_id"].as_str().unwrap();
@@ -881,7 +880,6 @@ fn shared_workflow_deletion_follows_real_sibling_references_and_preserves_histor
             "issue",
             "move",
             "work/ops/1",
-            "--state",
             state,
             "--base-version",
             &before["version"].to_string(),

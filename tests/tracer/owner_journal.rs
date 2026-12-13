@@ -78,7 +78,7 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
     assert_eq!(first["version"], 1);
     assert_eq!(first["state_id"], state);
 
-    instance.issue(&["create", "--title", "read the shared live journal"]);
+    instance.issue(&["create", "read the shared live journal"]);
     let (stream, agent) = instance.launch_default_agent();
     let run = agent["run_id"].as_str().unwrap();
     let key = agent["run_key"].as_str().unwrap();

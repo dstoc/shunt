@@ -66,7 +66,6 @@ fn scoped_shared_reads_are_independent_and_use_current_grants() {
             &format!("work/{slug}"),
             "issue",
             "create",
-            "--title",
             title,
         ]))
     };
@@ -154,7 +153,6 @@ fn scoped_shared_reads_are_independent_and_use_current_grants() {
         "work/peer",
         "issue",
         "create",
-        "--title",
         "Alias for the sibling",
         "--duplicate-of",
         "1",

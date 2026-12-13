@@ -18,7 +18,7 @@ fn project(instance: &NamedInstance, args: &[&str]) -> Value {
 }
 
 fn create(instance: &NamedInstance, title: &str) -> String {
-    instance.issue(&["create", "--title", title])["issue_id"]
+    instance.issue(&["create", title])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned()
@@ -176,11 +176,7 @@ fn owner_controls_selected_project_pickup_without_enabling_sibling_dispatch() {
     );
     assert_eq!(project(&instance, &["show"]), default);
 
-    let created = scoped(
-        origin,
-        "work/ops-7",
-        &["issue", "create", "--title", "sibling work"],
-    );
+    let created = scoped(origin, "work/ops-7", &["issue", "create", "sibling work"]);
     let sibling = instance.issue(&["show", "work/ops-7/1"]);
     assert_eq!(sibling["issue_id"], created["issue_id"]);
     assert_eq!(sibling["hold_reason"], "project_pickup_paused");
@@ -542,13 +538,7 @@ fn default_workflow_changes_only_fresh_creates_and_preserves_original_receipts()
     let initial = project(&instance, &["show"]);
     let starter = initial["default_workflow_id"].as_str().unwrap();
     let request = Uuid::new_v4().to_string();
-    let create_args = [
-        "create",
-        "--title",
-        "original task",
-        "--request-id",
-        &request,
-    ];
+    let create_args = ["create", "original task", "--request-id", &request];
     let original = instance.issue(&create_args);
     let issue = original["issue_id"].as_str().unwrap();
     let (stream, registration) = instance.launch_default_agent();
@@ -813,7 +803,7 @@ fn project_archive_requires_verified_stop_and_unarchive_keeps_pickup_paused() {
         assert!(out.status.success(), "{out:?}");
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
-    let sibling_issue = scoped(&["issue", "create", "--title", "live sibling claim"]);
+    let sibling_issue = scoped(&["issue", "create", "live sibling claim"]);
     let repo = root.path().join("repo");
     fixture_repository(&repo);
     let repository = http()

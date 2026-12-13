@@ -16,7 +16,6 @@ fn mcp_lifecycle_grants_and_versions_do_not_imply_read_access() {
         "work/default",
         "issue",
         "create",
-        "--title",
         "Known work",
     ]));
     let (_mcp, url) = start(&instance, root.path(), &key);
@@ -75,7 +74,7 @@ fn mcp_direct_move_requires_its_grant_and_moves_without_a_named_transition() {
         "ci",
         &root.path().join("ci.key"),
     );
-    let issue = instance.issue(&["create", "--title", "Move through MCP"]);
+    let issue = instance.issue(&["create", "Move through MCP"]);
     let (_mcp, url) = start(&instance, root.path(), &key);
     let perform = || {
         call(

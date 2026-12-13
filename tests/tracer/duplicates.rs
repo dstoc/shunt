@@ -28,7 +28,6 @@ fn duplicate_chain_edits_commit_one_scoped_projection_per_changed_issue() {
     let request = Uuid::new_v4().to_string();
     let create = [
         "create",
-        "--title",
         "middle",
         "--duplicate-of",
         &root,
@@ -39,13 +38,12 @@ fn duplicate_chain_edits_commit_one_scoped_projection_per_changed_issue() {
         .as_str()
         .unwrap()
         .to_owned();
-    let leaf = named.issue(&["create", "--title", "leaf", "--duplicate-of", &middle])["issue_id"]
+    let leaf = named.issue(&["create", "leaf", "--duplicate-of", &middle])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();
     let d = named.issue(&[
         "create",
-        "--title",
         "dependent",
         "--blocked-by",
         &leaf,
@@ -255,18 +253,11 @@ fn duplicate_and_retarget_fence_observed_candidates_until_canonical_blockers_cle
         .unwrap();
     assert!(changed["run_id"].is_null());
 
-    let dependent = named.issue(&[
-        "create",
-        "--title",
-        "consumer",
-        "--blocked-by",
-        &a,
-        "--blocks",
-        &open,
-    ])["issue_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let dependent =
+        named.issue(&["create", "consumer", "--blocked-by", &a, "--blocks", &open])["issue_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
     assert_eq!(
         set(url, Method::DELETE, &open, &dependent, &named.owner),
         204
@@ -350,16 +341,14 @@ fn retarget_and_unblock_orders_preserve_live_claims_and_fence_stale_pickup() {
         named_routing(&named, 2, &["original root", "replacement root"]);
         let done = named_new_issue(&named, "original root");
         named_complete(&named, &actor, &done);
-        let alias =
-            named.issue(&["create", "--title", "alias", "--duplicate-of", &done])["issue_id"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-        let d =
-            named.issue(&["create", "--title", "dependent", "--blocked-by", &alias])["issue_id"]
-                .as_str()
-                .unwrap()
-                .to_owned();
+        let alias = named.issue(&["create", "alias", "--duplicate-of", &done])["issue_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let d = named.issue(&["create", "dependent", "--blocked-by", &alias])["issue_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let agent = Agent::admit(origin, named.launch_default_agent());
         let offered = agent.candidate(origin, &d);
         let request = agent.request(offered.clone());
@@ -424,7 +413,6 @@ fn initial_alias_and_blockers_share_a_receipt_and_keep_the_canonical_claim_indep
     let request = Uuid::new_v4().to_string();
     let args = [
         "create",
-        "--title",
         "alias",
         "--request-id",
         &request,
@@ -541,14 +529,7 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
         "--workflow-revision",
         &shunt::workflow::WORKFLOW_REVISION.to_string(),
     ]);
-    let sibling = owner(&[
-        "--project",
-        "work/ops",
-        "issue",
-        "create",
-        "--title",
-        "sibling",
-    ]);
+    let sibling = owner(&["--project", "work/ops", "issue", "create", "sibling"]);
     let sibling = sibling["issue_id"].as_str().unwrap();
     assert_eq!(qualified("ops"), 404);
     assert_eq!(named_view(&named, &other_alias), after);

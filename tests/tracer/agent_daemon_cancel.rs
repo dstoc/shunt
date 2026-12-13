@@ -23,7 +23,7 @@ fn canceled_live_agent_is_reaped_by_the_daemon_before_capacity_returns() {
     let script = r#"
         cat >/dev/null
         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
-        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+        "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
         sleep 60 &
         printf '%s %s %s
 ' "$SHUNT_AGENT_RUN" "$$" "$!" > "$1.tmp"
@@ -40,7 +40,7 @@ fn canceled_live_agent_is_reaped_by_the_daemon_before_capacity_returns() {
             .unwrap(),
     ));
 
-    let issue = instance.issue(&["create", "--title", "cancel a running agent"]);
+    let issue = instance.issue(&["create", "cancel a running agent"]);
     let issue = issue["issue_id"].as_str().unwrap();
     wait_until(|| marker.exists());
     let observed = fs::read_to_string(&marker).unwrap();

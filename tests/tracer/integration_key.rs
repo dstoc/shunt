@@ -166,11 +166,10 @@ fn rotation_preserves_grant_but_cuts_off_every_open_external_feed() {
         r#"package shunt.routing
 destination := {"kind":"external_actor","actor":"tracer"}"#,
     );
-    let before =
-        instance.issue(&["create", "--title", "configured authority before rotation"])["issue_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+    let before = instance.issue(&["create", "configured authority before rotation"])["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let in_ops = |args: &[&str]| {
         success(
             instance
@@ -180,11 +179,10 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
                 .args(args),
         )
     };
-    let qualified_issue =
-        in_ops(&["create", "--title", "qualified authority after rotation"])["issue_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+    let qualified_issue = in_ops(&["create", "qualified authority after rotation"])["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let configured_path =
         format!("/v1/integration/projects/default/issues/{before}/transition/complete");
     let qualification_path =
@@ -200,7 +198,7 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
         .status()
         .is_success()
     });
-    let issue = instance.issue(&["create", "--title", "integration rotation event"])["issue_id"]
+    let issue = instance.issue(&["create", "integration rotation event"])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();

@@ -107,7 +107,6 @@ fn new_issue(instance: &NamedInstance, project: &str, title: &str) -> String {
         &format!("work/{project}"),
         "issue",
         "create",
-        "--title",
         title,
     ]))["issue_id"]
         .as_str()

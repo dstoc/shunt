@@ -6,12 +6,14 @@ An issue belongs to a project and follows a workflow. A workflow defines the sta
 
 ```sh
 export SHUNT_PROJECT=work/default
-shunt issue create --title 'Review the checklist' --description 'Confirm the release steps.'
+shunt issue create 'Review the checklist' --description 'Confirm the release steps.'
 shunt issue list
 shunt issue list --search checklist --output table
 shunt issue show work/default/1
 shunt issue show 1
 ```
+
+Pass the title as one argument. If it starts with a dash, put options first and end them with `--`, for example `shunt issue create -- '- investigate the failure'`.
 
 An ordinary issue list hides duplicate and terminal issues. Use `--include-duplicates` and `--include-terminal` independently; an issue that is both needs both flags. The claimed and pending-proposal views do not apply these exclusions.
 
@@ -77,7 +79,7 @@ Set `action`, `version`, and `revision` from the same `issue actions` response: 
 
 Members can take eligible actions on work routed to them. Integration actions require both a current project grant and a matching route. An agent needs a live claim for that state visit. Backlog activation and terminal reopening use configured actions too, but do not require a route. An archived project or restore hold prevents new actions.
 
-`issue move ISSUE --state STATE_UUID --base-version VERSION` moves an issue to a different backlog, active, or terminal state. Add `--workflow-id UUID` to move into a different workflow in the same instance. The issue stays in its project.
+`issue move ISSUE STATE --base-version VERSION` moves an issue to a different backlog, active, or terminal state. Use the destination state's UUID or exact name. Add `--workflow-id UUID` to move into a different workflow in the same instance. The issue stays in its project.
 
 Only members and integrations granted `direct-move` can use this override. A move does not run an action or satisfy its evidence gates. Use `issue transition` to take a configured action, and approve a quarantined issue before moving it. Rejected issues cannot be moved.
 
@@ -85,7 +87,7 @@ A move starts a new state visit and revokes any live claim on that issue without
 
 ### Claim work during an agent run
 
-Within an admitted run, pass an item from `issue queue` unchanged as JSON to `issue claim --candidate JSON`. Listing an issue does not reserve it. Re-read the queue if the candidate is no longer available. Use `issue list --claimed` to see outstanding claims. A state-changing action releases the claim. If a prerequisite blocks progress, `issue handoff ISSUE --base-version VERSION` releases the claim without changing the workflow state and records why.
+Within an admitted run, pass an item from `issue queue` unchanged as JSON to `issue claim "$candidate"`. Listing an issue does not reserve it. Re-read the queue if the candidate is no longer available. Use `issue list --claimed` to see outstanding claims. A state-changing action releases the claim. If a prerequisite blocks progress, `issue handoff ISSUE --base-version VERSION` releases the claim without changing the workflow state and records why.
 
 ## Attach and use evidence
 

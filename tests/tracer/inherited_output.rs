@@ -4,7 +4,7 @@ use super::*;
 const PICK: &str = r#"
     if test -e "$1"; then index=-1; else index=0; fi
     candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --argjson index "$index" '.[$index]')
-    "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+    "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
     issue=$(printf '%s' "$candidate" | jq -er .issue)
     complete() {
         actions=$("$SHUNT_AGENT_CLI" issue actions "$issue")
@@ -58,8 +58,8 @@ fn inherited_writers_do_not_hold_the_executor_after_command_exit() {
     let (server, instance) = NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
     let marker = root.path().join("background-child");
-    let first = instance.issue(&["create", "--title", "leave both pipes open"]);
-    let next = instance.issue(&["create", "--title", "check cleanup"]);
+    let first = instance.issue(&["create", "leave both pipes open"]);
+    let next = instance.issue(&["create", "check cleanup"]);
     let mut sibling = Process(Command::new("/bin/sleep").arg("30").spawn().unwrap());
     let runner = instance.run_command(
         &instance.origin,
@@ -156,8 +156,8 @@ fn inherited_reader_cannot_block_a_large_launch_after_command_exit() {
         .unwrap()
         .error_for_status()
         .unwrap();
-    let first = instance.issue(&["create", "--title", "hold stdin"]);
-    let next = instance.issue(&["create", "--title", "read the complete launch"]);
+    let first = instance.issue(&["create", "hold stdin"]);
+    let next = instance.issue(&["create", "read the complete launch"]);
     let marker = root.path().join("stdin-holder");
     let runner = instance.run_command(
         &instance.origin,
@@ -253,7 +253,7 @@ fn sparse_log_upload_does_not_wait_for_harness_exit_or_split_unicode() {
     let root = tempfile::tempdir().unwrap();
     let (server, instance) = NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
-    instance.issue(&["create", "--title", "check capture while still running"]);
+    instance.issue(&["create", "check capture while still running"]);
     let (availability, assignment) = instance.launch_default_agent();
     let run = assignment["run_id"].as_str().unwrap();
     let gate = root.path().join("release");
@@ -310,7 +310,7 @@ fn executor_uses_legacy_format_without_stream_support_header() {
     let root = tempfile::tempdir().unwrap();
     let (server, instance) = NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
-    instance.issue(&["create", "--title", "check mixed-version settlement"]);
+    instance.issue(&["create", "check mixed-version settlement"]);
     let (availability, assignment) = instance.launch_default_agent();
     let run = assignment["run_id"].as_str().unwrap();
     // This HTTP fixture strips upstream response headers, simulating a

@@ -55,7 +55,7 @@ async fn drive(case: &str, ready: &Path, issue: &str) -> Result<u8> {
         .iter()
         .find(|candidate| candidate["issue"] == issue)
         .context("fixture issue missing from queue")?;
-    let claim = agent(&["claim", "--candidate", &candidate.to_string()])?;
+    let claim = agent(&["claim", &candidate.to_string()])?;
     ensure!(claim.is_string(), "missing claim receipt");
     let tmp = ready.with_extension("tmp");
     std::fs::write(&tmp, std::env::var("SHUNT_AGENT_RUN")?)?;

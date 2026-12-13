@@ -15,7 +15,7 @@ fn artifact_cli(instance: &NamedInstance, key: &str) -> Command {
 }
 
 fn issue(instance: &NamedInstance, title: &str) -> String {
-    instance.issue(&["create", "--title", title])["issue_id"]
+    instance.issue(&["create", title])["issue_id"]
         .as_str()
         .unwrap()
         .into()

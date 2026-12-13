@@ -58,7 +58,7 @@ When a harness command writes a JSON usage report to `SHUNT_USAGE_FILE`, Shunt p
 To inspect the usage recorded for a single run on an issue:
 
 ```sh
-shunt issue usage work/ops/42 --run "$run_id"
+shunt issue usage work/ops/42 "$run_id"
 ```
 
 To export settled run usage across a project for a Unix timestamp window (`--since` inclusive, `--until` exclusive):

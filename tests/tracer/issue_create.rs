@@ -16,14 +16,7 @@ fn with_description_input(
     instance
         .cli()
         .env("SHUNT_PROJECT", "work/default")
-        .args([
-            "issue",
-            "create",
-            "--title",
-            "Checklist",
-            "--description",
-            "-",
-        ])
+        .args(["issue", "create", "Checklist", "--description", "-"])
         .args(args)
         .stdin(input)
         .output()
@@ -86,12 +79,13 @@ fn issue_create_keeps_description_bytes_and_exact_receipt_after_title_edit() {
 
     let literal = instance.issue(&[
         "create",
-        "--title",
-        "Another issue",
         "--description",
         "@notes.md",
+        "--",
+        "- another issue",
     ]);
     let view = instance.issue(&["show", literal["issue_id"].as_str().unwrap()]);
+    assert_eq!(view["title"], "- another issue");
     assert_eq!(view["description"], "@notes.md");
 }
 
@@ -180,7 +174,6 @@ fn member_selects_live_workflow_once_and_retries_original_intent() {
             "create",
             "--workflow-id",
             &selected,
-            "--title",
             explicit["title"].as_str().unwrap(),
             "--request-id",
             explicit["request_id"].as_str().unwrap(),

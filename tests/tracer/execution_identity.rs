@@ -4,7 +4,7 @@ use super::deployment::NamedInstance;
 use super::*;
 
 fn issue_id(instance: &NamedInstance, title: &str) -> String {
-    instance.issue(&["create", "--title", title])["issue_id"]
+    instance.issue(&["create", title])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned()
@@ -26,7 +26,7 @@ fn competing_executors_keep_one_owner_through_reconnect_finish_and_stop() {
     let script = r#"
         cat >/dev/null
         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
-        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+        "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
         issue=$(printf '%s' "$candidate" | jq -er .issue)
         version=$(printf '%s' "$candidate" | jq -er .version)
         echo "$3" >> "$1"

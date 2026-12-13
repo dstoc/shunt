@@ -116,8 +116,8 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
             revision=$(printf '%s' "$observed" | jq -er .workflow_revision)
             agent transition "$1" complete --base-version "$base" --workflow-revision "$revision" >/dev/null
         }
-        agent claim --candidate "$(candidate "$2")" >/dev/null
-        child=$(agent create --title 'child needs evidence' | jq -er .issue_id)
+        agent claim "$(candidate "$2")" >/dev/null
+        child=$(agent create 'child needs evidence' | jq -er .issue_id)
         complete "$2"
         printf '%s\n' "$child" > "$1/proposed.tmp"
         mv "$1/proposed.tmp" "$1/proposed"
@@ -130,7 +130,7 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
         touch "$1/backlog-checked"
         for attempt in $(seq 1 300); do
             if selected=$(candidate "$child"); then
-                agent claim --candidate "$selected" >/dev/null
+                agent claim "$selected" >/dev/null
                 complete "$child"
                 exit 0
             fi
@@ -515,7 +515,7 @@ fn human_routed_sibling_actions_require_current_route_and_pin_evidence() {
     let ready = preview(url, member, 2);
     assert_eq!(ready["available_actions"], json!(["complete"]));
     let dependent = ready["issue_id"].as_str().unwrap();
-    let prerequisite = instance.issue(&["create", "--title", "Unfinished prerequisite"]);
+    let prerequisite = instance.issue(&["create", "Unfinished prerequisite"]);
     let prerequisite = prerequisite["issue_id"].as_str().unwrap();
     assert_eq!(
         super::blockers::set(url, reqwest::Method::PUT, dependent, prerequisite, owner),

@@ -26,7 +26,7 @@ fn connected_runner_waits_through_two_restored_boots_until_fenced_owner_activati
         "tracer",
         &root.path().join("integration.key"),
     );
-    let issue = source.issue(&["create", "--title", "record one fixture invocation"]);
+    let issue = source.issue(&["create", "record one fixture invocation"]);
     let issue = issue["issue_id"].as_str().unwrap();
     stop_server(server);
     let restored = root.path().join("restored");
@@ -100,9 +100,9 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
         "tracer",
         &root.path().join("integration.key"),
     );
-    let prerequisite = source.issue(&["create", "--title", "prerequisite"]);
+    let prerequisite = source.issue(&["create", "prerequisite"]);
     let issue = prerequisite["issue_id"].as_str().unwrap();
-    let dependent = source.issue(&["create", "--title", "dependent", "--blocked-by", issue]);
+    let dependent = source.issue(&["create", "dependent", "--blocked-by", issue]);
     let dependent = dependent["issue_id"].as_str().unwrap();
     let url = source.origin.as_str();
     let (stream, assignment) = source.launch_default_agent();

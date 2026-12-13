@@ -78,11 +78,7 @@ fn accepts_a_checked_shunt_documentation_commit() {
             .unwrap()
     };
     set_prompt(0, INSTRUCTION);
-    let created = cli(&[
-        "create",
-        "--title",
-        "Document disposable acceptance rehearsals",
-    ]);
+    let created = cli(&["create", "Document disposable acceptance rehearsals"]);
     let issue = created["issue_id"].as_str().unwrap().to_owned();
     let started = root.path().join("claimed-run");
     let mut runner = service.runner(
@@ -93,7 +89,7 @@ fn accepts_a_checked_shunt_documentation_commit() {
         printf '%s' "$input" | grep -Fq -- "$1"
         test "$(git -C work rev-parse HEAD)" = "$2"
         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg id "$3" '.[] | select(.issue == $id)')
-        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+        "$SHUNT_AGENT_CLI" issue claim "$candidate" >/dev/null
         before=$("$SHUNT_AGENT_CLI" issue actions "$3")
         base=$(printf '%s' "$before" | jq -er '.version')
         workflow=$(printf '%s' "$before" | jq -er '.workflow_revision')

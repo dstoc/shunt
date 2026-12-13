@@ -85,7 +85,6 @@ fn new_issue(url: &str, key: &str, instance: &str) -> Value {
                 &format!("{instance}/default"),
                 "issue",
                 "create",
-                "--title",
                 instance,
             ]),
     )
@@ -1105,7 +1104,7 @@ fn named_issue_collection_requires_a_project_except_for_admitted_run_listing() {
     let root = tempfile::tempdir().unwrap();
     let (server, instance) = NamedInstance::start(root.path(), "work");
     instance.configure_fixed_runner();
-    let created = instance.issue(&["create", "--title", "Explicit project"]);
+    let created = instance.issue(&["create", "Explicit project"]);
     let id = &created["issue_id"];
     let unqualified = format!("{}/v1/issues", instance.url);
     let response = get(&unqualified, &instance.owner);
@@ -1490,7 +1489,7 @@ fn restart_recovers_an_interrupted_sqlite_transaction() -> Result<()> {
     let database = instance.database();
     let title = format!("committed {}", "a".repeat(3000));
     for _ in 0..32 {
-        instance.issue(&["create", "--title", &title]);
+        instance.issue(&["create", &title]);
     }
     shutdown(server);
     let committed = std::fs::read(&database)?;
@@ -1548,7 +1547,7 @@ fn deployment_backup_and_restore_preserve_a_private_copy_and_report_live_work() 
             instance.configure_fixed_runner();
         }
         let task = "preserve issue through offline backup";
-        let issue = instance.issue(&["create", "--title", task]);
+        let issue = instance.issue(&["create", task]);
         let issue_id = issue["issue_id"].as_str().unwrap();
         let run = if has_claim {
             let agent =
@@ -1648,7 +1647,7 @@ fn qualified_run_references_require_the_authenticated_instance() {
     );
     let (server, instance) = NamedInstance::open(deployment, "work", owner);
     instance.configure_fixed_runner();
-    let local = instance.issue(&["create", "--title", "Local issue"]);
+    let local = instance.issue(&["create", "Local issue"]);
     let foreign = new_issue(&instance.origin, &instance.owner, "other");
     let local_detail = instance.issue(&["show", "1"]);
     assert_eq!(local_detail["issue_id"], local["issue_id"]);
@@ -1736,7 +1735,6 @@ fn qualified_run_references_require_the_authenticated_instance() {
         cli(&[
             "issue",
             "create",
-            "--title",
             "New dependency",
             "--blocked-by",
             blocked_by,
@@ -1761,7 +1759,6 @@ fn qualified_run_references_require_the_authenticated_instance() {
     let created = success(&mut cli(&[
         "issue",
         "create",
-        "--title",
         "New dependency",
         "--blocked-by",
         "work/default/1",
