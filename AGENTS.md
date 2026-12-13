@@ -1,8 +1,12 @@
 # Shunt contributor guidelines
 
-Read [the manifesto](manifesto.md) and [the proposal](docs/proposal.md) before substantial changes. The proposal defines the product boundary and first end-to-end milestone. Shunt is a greenfield project. Use the pinned Tines sources as optional engineering references. Resolve unspecified behavior from Shunt’s goals and invariants. During development, improve early contracts, schemas, and CLI behavior even when the change breaks compatibility. Update callers, tests, and documentation in the same change and remove superseded paths.
+Read [the manifesto](manifesto.md) and [the proposal](docs/proposal.md) before substantial changes. The proposal defines the product boundary and first end-to-end milestone. Shunt is a greenfield project. Use the pinned Tines sources as optional engineering references. Resolve unspecified behavior from Shunt’s goals and invariants. During development, improve early contracts and CLI behavior even when the change breaks compatibility. Update callers, tests, and documentation in the same change and remove superseded paths.
 
-Before 1.0.0, do not add database migrations or require older database formats to work.
+## Database schema migrations
+
+- Maintain forward upgrade paths between supported releases, including pre-1.0 releases. The first migration implementation must name the earliest supported source release. Unreleased development snapshots are not supported upgrade sources.
+- For every schema change, check whether the migration for the next release has shipped. If a pending migration has never shipped, update it in place when it still upgrades from the same released baseline. If no pending migration exists or the relevant migration has already shipped, add a new migration for the next release. Do not edit, renumber, or reuse a shipped migration.
+- In the PR, state whether it updates a pending migration or adds one, and name the supported source release. Test the upgrade with representative data from the latest supported release, and test a fresh database against the same resulting schema. Test any other supported upgrade paths the change affects.
 
 ## Design
 

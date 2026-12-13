@@ -1,6 +1,6 @@
 # First-release acceptance runbook
 
-Use one owner, one configured project, synthetic credentials, loopback networking, and disposable data. Run the [locked checks](verification.md#executable-checks) and the rehearsals below on the exact candidate. Use a fresh database initialized by that candidate, not one from an older Shunt build. Shunt provides no pre-1.0 database migrations. Use the matching binary to inspect historical evidence, backups, and databases.
+Use one owner, one configured project, synthetic credentials, loopback networking, and disposable data. Run the [locked checks](verification.md#executable-checks) and the rehearsals below on the exact candidate. Use a fresh database initialized by that candidate, not one from an older Shunt build. This fresh-database rehearsal does not verify upgrades. Verify released-schema upgrades separately under the [migration rules](../../AGENTS.md#database-schema-migrations). Use the matching binary for historical evidence or formats outside the supported upgrade path.
 
 ## First-release controls
 
