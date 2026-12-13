@@ -122,7 +122,8 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 const RUNNER_ID: &str = "11111111-1111-4111-8111-111111111111";
-pub(crate) const SCHEMA_VERSION: u32 = 91;
+const RELEASED_SCHEMA: u32 = 91; // v0.4.9
+pub(crate) const SCHEMA_VERSION: u32 = 92;
 
 #[cfg(test)]
 enum RunAccess {
@@ -328,6 +329,13 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
 }
 
 fn bootstrap_schema(tx: &mut Transaction<'_>) -> anyhow::Result<()> {
+    bootstrap_v91(tx)?;
+    migrate_v92(tx)
+}
+
+// Preserve the released schema verbatim. Fresh stores take the same final
+// step as upgraded stores, including all views, triggers and indexes.
+fn bootstrap_v91(tx: &mut Transaction<'_>) -> anyhow::Result<()> {
     tx.execute_batch(include_str!("schema.sql"))?;
     tx.execute(
         "INSERT INTO instance_users(id,active) VALUES ('user',1)",
@@ -350,10 +358,26 @@ fn bootstrap_schema(tx: &mut Transaction<'_>) -> anyhow::Result<()> {
     tx.execute_batch(include_str!("store/agent_routes.sql"))?;
     tx.execute_batch(include_str!("store/route_activity.sql"))?;
     tx.execute("INSERT INTO routing_policy VALUES (1,1,NULL)", [])?;
+    tx.pragma_update(None, "user_version", RELEASED_SCHEMA)?;
+    Ok(())
+}
+
+fn migrate_v92(tx: &Transaction<'_>) -> anyhow::Result<()> {
+    tx.execute_batch(include_str!("store/issue_hierarchy.sql"))?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
 
+fn startup_schema(db: &Connection) -> anyhow::Result<u32> {
+    let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    anyhow::ensure!(
+        matches!(version, RELEASED_SCHEMA | SCHEMA_VERSION),
+        "unrecognized Shunt schema"
+    );
+    Ok(version)
+}
+
+#[cfg(test)]
 pub(crate) fn require_current_schema(db: &Connection) -> anyhow::Result<()> {
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     anyhow::ensure!(version == SCHEMA_VERSION, "unrecognized Shunt schema");
@@ -439,7 +463,7 @@ impl Store {
         } else if !fresh {
             // Preserve legacy fixture reads while preventing a deployment file
             // from being started by itself and writing past the shared ledger.
-            require_current_schema(&db)?;
+            startup_schema(&db)?;
             let bound: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM deployment_instance_binding)",
                 [],
@@ -454,7 +478,23 @@ impl Store {
         if fresh {
             bootstrap_schema(&mut tx)?;
         } else {
-            require_current_schema(&tx)?;
+            if startup_schema(&tx)? == RELEASED_SCHEMA {
+                let mut reference = Connection::open_in_memory()?;
+                let mut released = reference.transaction()?;
+                bootstrap_v91(&mut released)?;
+                anyhow::ensure!(
+                    crate::backup::objects(&tx)? == crate::backup::objects(&released)?,
+                    "unrecognized Shunt schema"
+                );
+                anyhow::ensure!(
+                    tx.prepare("PRAGMA foreign_key_check")?
+                        .query([])?
+                        .next()?
+                        .is_none(),
+                    "unresolved database references"
+                );
+                migrate_v92(&tx)?;
+            }
             anyhow::ensure!(
                 tx.prepare("PRAGMA foreign_key_check(workflow_states)")?
                     .query([])?
@@ -1462,3 +1502,108 @@ pub(crate) use recovery_tests::project_backup_source;
 
 #[cfg(test)]
 mod agent_tests;
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    fn released(path: &Path) -> anyhow::Result<()> {
+        let mut db = Connection::open(path)?;
+        let mut tx = db.transaction()?;
+        bootstrap_v91(&mut tx)?;
+        for number in 1..=2 {
+            let id = Uuid::from_u128(number as u128).to_string();
+            tx.execute(
+                "INSERT INTO issues(number,id,request_id,task,create_task)
+                        VALUES(?1,?2,?3,'release fixture','release fixture')",
+                params![number, id, Uuid::new_v4().to_string()],
+            )?;
+            execution_access::initialize_issue(&tx, &id, Some("user"))?;
+            event(&tx, "issue_created", "user", &id, None)?;
+        }
+        tx.execute(
+            "INSERT INTO issue_blockers VALUES(?,?)",
+            params![
+                Uuid::from_u128(1).to_string(),
+                Uuid::from_u128(2).to_string()
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn open(path: &Path) -> anyhow::Result<Store> {
+        Store::open(
+            path,
+            Keys::new(&"ab".repeat(32), "test-user", "test-runner", None)?,
+            None,
+        )
+    }
+
+    #[test]
+    fn v049_upgrade_preserves_issues_and_matches_a_fresh_store() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("release.db");
+        released(&path)?;
+        let fresh = schema_reference()?;
+        let old = Connection::open(&path)?;
+        assert!(crate::backup::validate(&old, &fresh).is_err());
+        assert_eq!(startup_schema(&old)?, 91);
+        drop(old);
+        for _ in 0..2 {
+            let store = open(&path)?;
+            let db = &store.db;
+            assert_eq!(startup_schema(db)?, 92);
+            assert_eq!(crate::backup::objects(db)?, crate::backup::objects(&fresh)?);
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM issues WHERE task='release fixture'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                2
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM direct_blockers WHERE kind='explicit' AND NOT complete",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                1
+            );
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM issue_parents", [], |r| r
+                    .get::<_, i64>(0))?,
+                0
+            );
+            crate::backup::validate(db, &fresh)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_or_invalid_upgrade_rolls_back() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for (sql, version) in [
+            ("PRAGMA user_version=90", 90),
+            ("PRAGMA user_version=93", 93),
+            ("CREATE TABLE unexpected(v TEXT)", 91),
+            ("DELETE FROM recovery_clock", 91),
+        ] {
+            let path = dir.path().join(Uuid::new_v4().to_string());
+            released(&path)?;
+            let db = Connection::open(&path)?;
+            db.execute_batch(sql)?;
+            let before = crate::backup::objects(&db)?;
+            drop(db);
+            assert!(open(&path).is_err(), "{sql}");
+            let db = Connection::open(&path)?;
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?,
+                version
+            );
+            assert_eq!(crate::backup::objects(&db)?, before);
+        }
+        Ok(())
+    }
+}
