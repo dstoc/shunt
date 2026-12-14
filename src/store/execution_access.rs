@@ -181,6 +181,7 @@ mod tests {
                     description: None,
                     blocked_by: Default::default(),
                     blocks: Default::default(),
+                    parent: None,
                     duplicate_of: None,
                 },
                 "user",

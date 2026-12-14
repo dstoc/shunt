@@ -2259,6 +2259,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
 
                 blocked_by: Default::default(),
                 blocks: Default::default(),
+                parent: None,
                 duplicate_of: None,
             },
         )?;
@@ -2534,6 +2535,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
 
                     blocked_by: Default::default(),
                     blocks: Default::default(),
+                    parent: None,
                     duplicate_of: None,
                 },
             )
@@ -3469,6 +3471,7 @@ destination := {"kind":"agent","pairs":[{"model":"sol","effort":"medium"}]} if i
                         description: None,
                         blocked_by: Default::default(),
                         blocks: Default::default(),
+                        parent: None,
                         duplicate_of: None,
                     },
                 )?
@@ -3792,6 +3795,7 @@ destination := {"kind":"agent","pairs":[{"model":"sol","effort":"medium"}]} if i
                         description: None,
                         blocked_by: Default::default(),
                         blocks: Default::default(),
+                        parent: None,
                         duplicate_of: None,
                     },
                 )?
@@ -3806,6 +3810,7 @@ destination := {"kind":"agent","pairs":[{"model":"sol","effort":"medium"}]} if i
                     description: None,
                     blocked_by: Default::default(),
                     blocks: Default::default(),
+                    parent: None,
                     duplicate_of: None,
                 },
             )?;

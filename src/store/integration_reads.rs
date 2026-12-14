@@ -21,6 +21,18 @@ pub(super) enum PeerScope<'a> {
     Integration(&'a external_project_grants::GrantObservation),
 }
 
+fn visibility(scope: PeerScope<'_>) -> (&'static str, String) {
+    match scope {
+        PeerScope::Project(project) => ("i.project_id=?2", project.to_owned()),
+        PeerScope::Integration(grant) if grant.scope == GrantScope::All => ("1", String::new()),
+        PeerScope::Integration(grant) => (
+            "EXISTS(SELECT 1 FROM external_project_grant_members
+                    WHERE grant_id=?2 AND project_id=i.project_id)",
+            grant.grant_id.to_string(),
+        ),
+    }
+}
+
 fn visible_peers(
     tx: &Transaction<'_>,
     scope: PeerScope<'_>,
@@ -35,15 +47,7 @@ fn visible_peers(
     };
     // Filter before limiting. Keep the indexed relation lookup on the outer
     // side of the join, so SQLite can stop after the last visible peer.
-    let (predicate, binding) = match scope {
-        PeerScope::Project(project) => ("i.project_id=?2", project.to_owned()),
-        PeerScope::Integration(grant) if grant.scope == GrantScope::All => ("1", String::new()),
-        PeerScope::Integration(grant) => (
-            "EXISTS(SELECT 1 FROM external_project_grant_members
-                    WHERE grant_id=?2 AND project_id=i.project_id)",
-            grant.grant_id.to_string(),
-        ),
-    };
+    let (predicate, binding) = visibility(scope);
     let sql = format!(
         "SELECT p.peer,i.project_id FROM ({peers}) p
          CROSS JOIN issues i ON i.id=p.peer
@@ -76,6 +80,11 @@ fn canonical_in_project(tx: &Transaction<'_>, issue: &str, project: &str) -> Res
 
 #[derive(serde::Serialize, ts_rs::TS)]
 pub(super) struct DirectRelations {
+    parent: Option<String>,
+    children: Vec<String>,
+    children_truncated: bool,
+    blockers: Vec<blockers::Blocker>,
+    blockers_truncated: bool,
     blocked_by: Vec<BlockerRef>,
     blocked_by_truncated: bool,
     blocks: Vec<String>,
@@ -101,7 +110,38 @@ pub(super) fn direct_relations(
     let mut dependents = visible_peers(tx, scope, issue, Relation::Blocks, RELATION_PAGE + 1)?;
     let blocks_truncated = dependents.len() > RELATION_PAGE;
     dependents.truncate(RELATION_PAGE);
+    let (parent, children, children_truncated) = blockers::family(tx, issue)?;
+    let (predicate, binding) = visibility(scope);
+    // Parent and origin share the subject project. Apply scope to the
+    // declared prerequisite before limiting, then verify its alias chain.
+    let mut blockers = tx
+        .prepare(&format!(
+            "SELECT b.prerequisite,b.canonical,b.complete,b.withdrawn,b.kind,b.origin,i.project_id
+        FROM direct_blockers b JOIN issues i ON i.id=b.prerequisite
+        JOIN issues origin ON origin.id=b.origin JOIN issues subject ON subject.id=b.dependent
+        WHERE b.dependent=?1 AND origin.project_id=subject.project_id AND {predicate} ORDER BY b.prerequisite,b.kind,b.origin LIMIT ?3"
+        ))?
+        .query_map(params![issue, binding, RELATION_PAGE + 1], |r| {
+            Ok((blockers::blocker_row(r)?, r.get::<_, String>(6)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let blockers_truncated = blockers.len() > RELATION_PAGE;
+    blockers.truncate(RELATION_PAGE);
+    let blockers = blockers
+        .into_iter()
+        .map(|(b, project)| {
+            if canonical_in_project(tx, &b.issue_id, &project)? != b.canonical_issue_id {
+                return Err(Error::InvalidActivity);
+            }
+            Ok(b)
+        })
+        .collect::<Result<_>>()?;
     Ok(DirectRelations {
+        parent,
+        children,
+        children_truncated,
+        blockers,
+        blockers_truncated,
         blocked_by,
         blocked_by_truncated,
         blocks: dependents.into_iter().map(|(id, _)| id).collect(),
@@ -190,6 +230,11 @@ impl Store {
                     proposal_status: row.get(11)?,
                     labels: Vec::new(),
                     duplicate_of: None,
+                    parent: relations.parent,
+                    children: relations.children,
+                    children_truncated: relations.children_truncated,
+                    blockers: relations.blockers,
+                    blockers_truncated: relations.blockers_truncated,
                     blocked_by: relations.blocked_by,
                     blocked_by_truncated: relations.blocked_by_truncated,
                     blocks: relations.blocks,

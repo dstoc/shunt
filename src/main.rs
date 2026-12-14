@@ -40,8 +40,8 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use issue_reference::{ConfiguredProject, IssueReference, RunIssueScope};
 use shunt::protocol::{
-    ChangeDuplicate, ConfirmHandoff, CreateIssue, DirectMove, LifecycleAction, ProposeIssue,
-    Review, ReviewDecision, TakeClaimAction,
+    ChangeRelation, ConfirmHandoff, CreateIssue, DirectMove, LifecycleAction, ProposeIssue, Review,
+    ReviewDecision, TakeClaimAction,
 };
 use uuid::Uuid;
 
@@ -450,6 +450,9 @@ enum Issue {
         /// Direct duplicate target of the new issue.
         #[arg(long)]
         duplicate_of: Option<IssueReference>,
+        /// Parent issue in the same project.
+        #[arg(long)]
+        parent: Option<IssueReference>,
         /// Reuse this ID to retry the same creation.
         #[arg(long, default_value_t = Uuid::new_v4(), hide_default_value = true)]
         request_id: Uuid,
@@ -458,10 +461,15 @@ enum Issue {
     Block(BlockerArgs),
     /// Remove the first issue as a blocker of the second.
     Unblock(BlockerArgs),
+    /// Manage the parent of an issue.
+    Parent {
+        #[command(subcommand)]
+        command: RelationEdit,
+    },
     /// Manage declared duplicate relations.
     Duplicate {
         #[command(subcommand)]
-        command: Duplicate,
+        command: RelationEdit,
     },
     /// Show usage for a run that claimed the issue.
     Usage {
@@ -489,28 +497,28 @@ struct BlockerArgs {
 }
 
 #[derive(Subcommand)]
-enum Duplicate {
-    /// Mark an issue as a duplicate.
+enum RelationEdit {
+    /// Add the relation.
     Add {
-        /// Issue to mark as a duplicate.
+        /// Source issue.
         issue: IssueReference,
-        /// Duplicate target issue reference.
+        /// Target issue reference.
         target: IssueReference,
     },
-    /// Change the declared duplicate target.
+    /// Change the declared target.
     Move {
-        /// Issue currently marked as a duplicate.
+        /// Source issue.
         issue: IssueReference,
-        /// Current duplicate target issue reference.
+        /// Current target issue reference.
         from: IssueReference,
-        /// New duplicate target issue reference.
+        /// New target issue reference.
         to: IssueReference,
     },
-    /// Remove the link to the duplicate target.
+    /// Remove the link to the target.
     Remove {
-        /// Issue currently marked as a duplicate.
+        /// Source issue.
         issue: IssueReference,
-        /// Duplicate target issue reference.
+        /// Target issue reference.
         target: IssueReference,
     },
 }
@@ -719,6 +727,7 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
                     | Issue::Block(_)
                     | Issue::Unblock(_)
                     | Issue::Duplicate { .. }
+                    | Issue::Parent { .. }
                     | Issue::Show { run: Some(_), .. }
             }
         );
@@ -1287,6 +1296,7 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
                     blocked_by,
                     blocks,
                     duplicate_of,
+                    parent,
                 } => {
                     anyhow::ensure!(
                         workflow_id.is_none()
@@ -1304,12 +1314,14 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
                             "agent issue create does not accept --project or --duplicate-of"
                         );
                         let mut scope = RunIssueScope::default();
+                        let parent = parent.as_ref().map(|r| scope.wire(r)).transpose()?;
                         let mut run_relations = |refs: Vec<IssueReference>| {
                             refs.into_iter()
                                 .map(|reference| scope.wire(&reference))
                                 .collect::<Result<_>>()
                         };
                         let body = ProposeIssue {
+                            parent,
                             execution_id,
                             request_id,
                             title,
@@ -1329,6 +1341,10 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
                         workflow_id,
                         title,
                         description,
+                        parent: parent
+                            .as_ref()
+                            .map(|issue| project.wire_in_project(issue, &scope))
+                            .transpose()?,
                         duplicate_of: duplicate_of
                             .as_ref()
                             .map(|issue| project.wire_in_project(issue, &scope))
@@ -1424,16 +1440,21 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
                     client::request(run_scope.apply(request))?;
                     return Ok(());
                 }
-                Issue::Duplicate { command } => {
+                relation @ (Issue::Duplicate { .. } | Issue::Parent { .. }) => {
+                    let (command, endpoint) = match relation {
+                        Issue::Parent { command } => (command, "parent"),
+                        Issue::Duplicate { command } => (command, "duplicate"),
+                        _ => unreachable!(),
+                    };
                     let (issue, edit) = match command {
-                        Duplicate::Add { issue, target } => {
-                            (issue, ChangeDuplicate::Add { target })
+                        RelationEdit::Add { issue, target } => {
+                            (issue, ChangeRelation::Add { target })
                         }
-                        Duplicate::Move { issue, from, to } => {
-                            (issue, ChangeDuplicate::Move { from, to })
+                        RelationEdit::Move { issue, from, to } => {
+                            (issue, ChangeRelation::Move { from, to })
                         }
-                        Duplicate::Remove { issue, target } => {
-                            (issue, ChangeDuplicate::Remove { target })
+                        RelationEdit::Remove { issue, target } => {
+                            (issue, ChangeRelation::Remove { target })
                         }
                     };
                     let request = if agent_issue_selected() {
@@ -1441,7 +1462,7 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
                         let mut scope = RunIssueScope::default();
                         let (issue, selected) = scope.operand(&issue)?;
                         let selected = selected.unwrap_or(store::AUTO_PROJECT_ID);
-                        let path = format!("/v1/projects/{selected}/issues/{issue}/duplicate");
+                        let path = format!("/v1/projects/{selected}/issues/{issue}/{endpoint}");
                         let edit = edit.try_map(|reference| scope.wire(&reference))?;
                         scope.apply(
                             api.post(&path, &key, &edit)
@@ -1456,7 +1477,7 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
                                 if let Some(selected) = &selected {
                                     anyhow::ensure!(
                                         selected == &scope,
-                                        "duplicate references must use the same project"
+                                        "{endpoint} references must use the same project"
                                     );
                                 }
                                 selected = Some(scope);
@@ -1466,7 +1487,7 @@ fn run_cli(cli: Cli, explicit_instance: bool) -> Result<()> {
                         let issue = resolve(issue)?;
                         let edit = edit.try_map(resolve)?;
                         let collection = project.owner_collection_path(selected.as_deref())?;
-                        api.post(&format!("{collection}/{issue}/duplicate"), &key, &edit)
+                        api.post(&format!("{collection}/{issue}/{endpoint}"), &key, &edit)
                     };
                     client::request(request)?;
                     return Ok(());

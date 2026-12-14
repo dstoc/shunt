@@ -56,6 +56,13 @@ async fn relation_calls_use_only_the_explicit_qualified_operands() {
     let edge_path =
         "/instances/work/v1/issues/3/blockers/5?dependent_project=ops&prerequisite_project=queue";
     for (name, args, method, path, expected) in [
+        (
+            "change_issue_parent",
+            json!({"project":"ops","child":"3","edit":{"action":"add","target":"5"}}),
+            "POST",
+            "/instances/work/v1/projects/ops/issues/3/parent",
+            json!({"action":"add","target":"5"}),
+        ),
         (blocker, edge("add"), "PUT", edge_path, Value::Null),
         (blocker, edge("remove"), "DELETE", edge_path, Value::Null),
         (
@@ -120,7 +127,7 @@ async fn relation_calls_use_only_the_explicit_qualified_operands() {
     ] {
         assert_eq!(run(name, args).await.1["result"]["isError"], true);
     }
-    assert_eq!(hits.lock().unwrap().len(), 5);
+    assert_eq!(hits.lock().unwrap().len(), 6);
     for (issue, message) in [("8", "HTTP 409"), ("9", "outcome unknown")] {
         let r = run(
             duplicate,
@@ -137,6 +144,6 @@ async fn relation_calls_use_only_the_explicit_qualified_operands() {
         );
         assert!(!r.to_string().contains("private"));
     }
-    assert_eq!(hits.lock().unwrap().len(), 7);
+    assert_eq!(hits.lock().unwrap().len(), 8);
     task.abort();
 }

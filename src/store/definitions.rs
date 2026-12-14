@@ -963,6 +963,7 @@ mod tests {
             description: None,
             blocked_by: Default::default(),
             blocks: Default::default(),
+            parent: None,
             duplicate_of: None,
         };
         let project = Some(agent_work::PROJECT);

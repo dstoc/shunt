@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use super::*;
 
 pub(super) fn effective_blockers(db: &Connection, issue: &str) -> Result<Vec<HandoffBlocker>> {
-    Ok(blockers::direct(db, issue)?
+    let mut rows = blockers::direct(db, issue)?;
+    rows.dedup_by(|a, b| a.issue_id == b.issue_id);
+    Ok(rows
         .into_iter()
         .filter(blockers::Blocker::holds)
         .map(|b| HandoffBlocker {
@@ -171,6 +173,7 @@ impl Store {
                 [run],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional()?.ok_or(Error::MissingWorkflow)?;
+            let parent=body.parent.as_deref().map(|id|issues::resolve_scoped_issue(tx,&project,id)).transpose()?.map(|id|id.to_string());
             let blocked_by = resolve_create_links(tx, &project, &body.blocked_by)?;
             let blocks = resolve_create_links(tx, &project, &body.blocks)?;
             let relation_intent = serde_json::to_string(&(&blocked_by, &blocks))?;
@@ -185,7 +188,7 @@ impl Store {
                         r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?, r.get::<_, bool>(4)?)),
             ).optional()?;
             if let Some((child, title, description, links, attributed)) = existing {
-                if !attributed || title != body.title || description != body.description || links != relation_intent {
+                if blockers::birth_parent(tx,&child)?!=parent || !attributed || title != body.title || description != body.description || links != relation_intent {
                     return Err(Error::Conflict("request ID already used for a different proposal"));
                 }
                 return Ok(Created { issue_id: parse_id(&child)? });
@@ -218,7 +221,9 @@ impl Store {
             for peer in blocked_by.union(&blocks) {
                 blockers::related(tx, sequence, &peer.to_string(), "blocking_relations_added", None)?;
             }
+            blockers::attach_at_birth(tx,sequence,&child,parent.as_deref())?;
             for dependent in blocks {
+                blockers::inherited_changed(tx,sequence,&dependent.to_string())?;
                 blockers::record_blocked_reservation(tx, &dependent.to_string(), "server")?;
             }
             Ok(Created { issue_id })

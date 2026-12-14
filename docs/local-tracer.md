@@ -234,7 +234,7 @@ The same flags apply to issues created by runs. `issue show` exposes both fields
 
 The same project selection applies to `issue create`. The HTTP form is `POST /v1/projects/{project_id}/issues`. A direct member can pass `--workflow-id UUID` (JSON `workflow_id`) to start an issue in another active workflow in the instance. Omit it to use the project default. Creation uses the initial state of the current definition; it does not accept a revision override. An exact retry returns the original issue even if the default or definition changes. An unknown project returns HTTP 404 before the server looks up a receipt or creates an issue.
 
-For `--blocked-by`, `--blocks`, and `--duplicate-of`, a bare number refers to the project where the issue is created. Qualified numbers and issue UUIDs must identify issues in that same project.
+For `--parent`, `--blocked-by`, `--blocks`, and `--duplicate-of`, a bare number refers to the project where the issue is created. Qualified numbers and issue UUIDs must identify issues in that same project.
 
 ## Edit an issue title
 

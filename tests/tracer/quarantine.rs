@@ -205,6 +205,7 @@ fn quarantine_guards_creation_and_accepts_both_link_directions_without_a_claim()
     let owner = &instance.owner;
     let dependent = create_named(&instance, "depends on proposal");
     let prerequisite = create_named(&instance, "blocks proposal");
+    let parent = create_named(&instance, "proposal parent");
     let default: Value = http()
         .get(format!("{url}/v1/projects/default/pickup"))
         .bearer_auth(owner)
@@ -238,7 +239,7 @@ fn quarantine_guards_creation_and_accepts_both_link_directions_without_a_claim()
     let request_id = Uuid::new_v4();
     let description = "  **Prerequisite** 📝\r\n\n";
     let body = json!({"request_id":request_id,"execution_id":execution,"title":"new issue",
-                      "description":description,
+                      "description":description,"parent":parent,
                       "blocks":[dependent],"blocked_by":[prerequisite]});
     let (_, integration) = register_actor_with(
         instance.instance_cli(),
@@ -277,6 +278,8 @@ fn quarantine_guards_creation_and_accepts_both_link_directions_without_a_claim()
                 description,
                 "--request-id",
                 &request_id.to_string(),
+                "--parent",
+                "3",
                 "--blocks",
                 "1",
                 "--blocked-by",
@@ -299,6 +302,14 @@ fn quarantine_guards_creation_and_accepts_both_link_directions_without_a_claim()
         .output()
         .unwrap());
     assert_eq!(run_view["title"], "new issue");
+    assert_eq!(run_view["parent"], parent);
+    assert_eq!(
+        instance.issue(&["show", &parent])["blockers"][0]["kind"],
+        "child"
+    );
+    let mut no_parent = body.clone();
+    no_parent.as_object_mut().unwrap().remove("parent");
+    assert_eq!(post(&endpoint, key, no_parent).status(), 409);
     assert_eq!(run_view["description"], description);
     assert!(held["state_entry_version"].is_null());
     assert_eq!(held["blocks"], json!([dependent]));

@@ -200,7 +200,7 @@ impl Store {
              LEFT JOIN runs private_run
              ON a.actor=a.run_id AND private_run.id=a.run_id AND (
                  a.kind IN ('comment_added','artifact_published')
-                 OR (a.kind IN ('blocking_relations_added','blocking_relations_removed','duplicate_changed')
+                 OR (a.kind IN ('blocking_relations_added','blocking_relations_removed','duplicate_changed','parent_changed')
                      AND coalesce(private_run.issue_id,claimed.issue_id)<>a.issue_id)
              )
              WHERE a.sequence>?1 AND a.sequence<=?2 AND a.issue_id=?3
@@ -334,6 +334,7 @@ mod tests {
                     description: None,
                     blocked_by: Default::default(),
                     blocks: Default::default(),
+                    parent: None,
                     duplicate_of: None,
                 },
             )?

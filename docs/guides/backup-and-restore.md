@@ -2,6 +2,18 @@
 
 An offline backup includes the deployment registry and every named instance. It includes all database-stored artifact versions and their bytes. It does not include the server seed, key files, or Git repositories. Back those up separately. Restrict access to the bundle: databases can contain task text, comments, logs, policy, and execution history.
 
+## Upgrade from v0.4.9
+
+The tested and supported upgrade starts from v0.4.9. Startup checks the schema version and database definitions. Other releases, including v0.4.8, share the schema 91 fingerprint. Compatibility with their actual data is unverified.
+
+1. Stop the server. Use v0.4.9 to [create and verify a backup](#create-and-verify-a-backup) of the entire deployment. Keep the backup and the v0.4.9 binary together.
+2. Start the new server. Startup upgrades each instance from schema 91 to 92 in its own exclusive transaction. The registry schema stays unchanged. Wait for the server to report readiness.
+3. After a successful upgrade, stop the server and use the new binary to create and verify a new backup.
+
+If an instance fails during migration, startup exits before readiness. Its transaction rolls back. Earlier instances can already be at 92 while the failed instance and later instances remain at 91. Keep the deployment stopped, preserve the pre-upgrade backup and correct the cause of the failure. Retry startup with the new binary. It opens instances already at 92 and upgrades the remaining instances at 91.
+
+There is no automatic downgrade or backup format migration. Do not start v0.4.9 on a partially or fully upgraded deployment. To return to v0.4.9, restore the entire pre-upgrade backup in isolation with v0.4.9 and follow the restore procedure below. That backup excludes later changes. To upgrade a restored v0.4.9 backup, start the new server on the restored deployment. Offline backup, verification and restore require the matching format.
+
 ## Create and verify a backup
 
 Stop the server and wait for it to exit. Use private operator-controlled directories for the deployment, the backup's parent, and temporary files. Keep those paths stable during maintenance. Use an unused destination for each backup or restore.

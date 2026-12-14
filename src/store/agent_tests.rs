@@ -107,6 +107,7 @@ fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Re
                     description: None,
                     blocked_by: Default::default(),
                     blocks: Default::default(),
+                    parent: None,
                     duplicate_of: None,
                 },
             )
@@ -577,6 +578,7 @@ fn owner_review_keeps_its_target_scope_and_updates_open_blocker_dependents() {
                 run,
                 &key,
                 ProposeIssue {
+                    parent: None,
                     execution_id: execution,
                     request_id: Uuid::new_v4(),
                     title: "review fixture".into(),
@@ -1956,6 +1958,7 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
         .claim_issue(run, &key, execution, request(sibling), |_, _| Ok(None))
         .unwrap();
     let requests = [false, true].map(|blocks_parent| ProposeIssue {
+        parent: None,
         execution_id: execution,
         request_id: Uuid::new_v4(),
 
@@ -2013,6 +2016,7 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
             run,
             &key,
             ProposeIssue {
+                parent: None,
                 execution_id: execution,
                 request_id: Uuid::new_v4(),
 
@@ -2543,6 +2547,7 @@ fn qualified_move_rolls_back_recovery_on_refusal_and_expires_before_success() ->
 
                 blocked_by: Default::default(),
                 blocks: Default::default(),
+                parent: None,
                 duplicate_of: None,
             },
         )?
@@ -2842,6 +2847,7 @@ fn pause_first_archive_is_read_only_after_restore_and_leaves_sibling_open() -> a
         description: None,
         blocked_by: Default::default(),
         blocks: Default::default(),
+        parent: None,
         duplicate_of: None,
     };
     store.install_destination(
@@ -3093,6 +3099,7 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
                 description: None,
                 blocked_by: Default::default(),
                 blocks: Default::default(),
+                parent: None,
                 duplicate_of: None,
             },
         )?
@@ -3533,6 +3540,7 @@ fn run_issue_watch_filters_peer_claim_and_consent_and_binds_cursor_to_execution(
                 description: None,
                 blocked_by: Default::default(),
                 blocks: Default::default(),
+                parent: None,
                 duplicate_of: None,
             },
         )?
@@ -4132,5 +4140,68 @@ fn admitted_launch_pins_briefing_and_older_records_do_not_acquire_it_retroactive
     let bundle = fixture.path().with_file_name("legacy-briefing-backup");
     crate::backup::backup(&fixture.path(), &bundle, &reference)?;
     crate::backup::verify(&bundle, &reference)?;
+    Ok(())
+}
+
+#[test]
+fn hierarchy_keeps_claims_and_attributes_parent_edits_to_the_claimed_endpoint() -> anyhow::Result<()>
+{
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let parent = issue(&mut store);
+    let child = issue(&mut store);
+    let other = issue(&mut store);
+    let (run, key, execution) = launch(&mut store);
+    let claim = store.claim_issue(run, &key, execution, request(parent), |_, _| Ok(None))?;
+    let edit = |store: &mut Store, edit| {
+        store.change_agent_relation_references(
+            &key,
+            (run, execution),
+            Some("default"),
+            &child.to_string(),
+            RelationKind::Parent,
+            edit,
+        )
+    };
+    let add = |target: Uuid| ChangeRelation::Add {
+        target: target.to_string(),
+    };
+    assert!(matches!(
+        edit(&mut store, add(other)),
+        Err(Error::Unauthorized)
+    ));
+    edit(&mut store, add(parent))?;
+    assert!(matches!(
+        edit(
+            &mut store,
+            ChangeRelation::Move {
+                from: parent.to_string(),
+                to: other.to_string()
+            }
+        ),
+        Err(Error::Unauthorized)
+    ));
+    let view = serde_json::to_value(store.show_for_agent(&key, (run, execution), parent)?)?;
+    assert_eq!(view["children"], json!([child]));
+    assert_eq!(view["blockers"][0]["kind"], "child");
+    assert_eq!(view["claimed"], true);
+    let witness: String = store.db.query_row(
+        "SELECT claim_id FROM activity WHERE kind='parent_changed'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(witness, claim.to_string());
+    crate::backup::verify_persisted_runs(&store.db)?;
+    let tx = store.db.transaction()?;
+    tx.execute("UPDATE issue_parents SET parent=?", [other.to_string()])?;
+    assert!(blockers::verify_project_endpoints(&tx).is_err());
+    assert!(crate::backup::validate(&tx, &schema_reference()?).is_err());
+    tx.rollback()?;
+    drop(store);
+    let reopened = fixture.open();
+    assert_eq!(
+        blockers::family(&reopened.db, &child.to_string())?.0,
+        Some(parent.to_string())
+    );
     Ok(())
 }

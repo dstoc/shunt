@@ -186,13 +186,13 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
            WHEN EXISTS (
              SELECT 1 FROM archives a JOIN issues i ON i.project_id=a.project_id
              JOIN activity_related r ON r.issue_id=i.id
-             WHERE r.kind IN ('blocking_relations_added','blocking_relations_removed',
+             WHERE r.kind IN ('blocking_relations_added','blocking_relations_removed','parent_changed',
                               'blocker_completed','blocker_reopened','blocker_resolution_changed')
                AND r.sequence>a.sequence AND (a.unarchived IS NULL OR r.sequence<a.unarchived)
            ) OR EXISTS (
              SELECT 1 FROM archives a JOIN issues i ON i.project_id=a.project_id
              JOIN activity edit ON edit.issue_id=i.id
-             WHERE edit.kind IN ('blocking_relations_added','blocking_relations_removed')
+             WHERE edit.kind IN ('blocking_relations_added','blocking_relations_removed','parent_changed')
                AND edit.sequence>a.sequence AND (a.unarchived IS NULL OR edit.sequence<a.unarchived)
            ) THEN 'blocker activity changed an archived issue'
            WHEN EXISTS (

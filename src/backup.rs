@@ -57,7 +57,7 @@ pub struct RestoreInfo {
     pub restored_sha256: String,
 }
 
-fn objects(db: &Connection) -> Result<Vec<(String, String, String)>> {
+pub(crate) fn objects(db: &Connection) -> Result<Vec<(String, String, String)>> {
     Ok(db.prepare("SELECT type,name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?)
