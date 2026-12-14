@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.5.0](https://github.com/dstoc/shunt/compare/v0.4.9...v0.5.0) (2026-12-14)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cli:** use positional operands for issue commands ([#387](https://github.com/dstoc/shunt/issues/387))
+
+### Features
+
+* **cli:** use positional operands for issue commands ([#387](https://github.com/dstoc/shunt/issues/387)) ([3b180d6](https://github.com/dstoc/shunt/commit/3b180d640e02ff9581354d27d72399bedc2b7e02))
+* **integrations:** authorize issue work on current routes ([723b5a4](https://github.com/dstoc/shunt/commit/723b5a45dc0d55aafa069b3c51339e2c4e0cfb25))
+* **issues:** add parent links and inherited blockers ([#389](https://github.com/dstoc/shunt/issues/389)) ([1789c89](https://github.com/dstoc/shunt/commit/1789c89f1f89d348f0f1e53954fc9de78ff0c3d1))
+
 ## [0.4.9](https://github.com/dstoc/shunt/compare/v0.4.8...v0.4.9) (2026-12-11)
 
 
